@@ -1,0 +1,1504 @@
+//! Contextual capability registry.
+//!
+//! Given a selection of detected files, this module determines which operations
+//! are available. Mixed selections receive the *exact intersection* of per-file
+//! capabilities. Empty selections produce no actions.
+
+use serde::{Deserialize, Serialize};
+
+use crate::detection::{DetectedFile, FileKind};
+use crate::jobs::ConvertFormat;
+
+// ---------------------------------------------------------------------------
+// OperationId
+// ---------------------------------------------------------------------------
+
+/// Uniquely identifies a user-visible operation.
+///
+/// Only operations with real planned backends are listed. The discriminant
+/// values are stable across versions for serialisation and config references.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OperationId {
+    Convert,
+    Compress,
+    ChangeBitrate,
+    Resize,
+    Crop,
+    Rotate,
+    RemoveMetadata,
+    Trim,
+    ExtractAudio,
+    ExtractFrames,
+    RemoveAudio,
+    Inspect,
+    Merge,
+    Split,
+    OrganizePdf,
+    ExtractPages,
+    CreateArchive,
+    ExtractArchive,
+    Rename,
+    FindDuplicates,
+}
+
+impl OperationId {
+    /// All variants in canonical display order.
+    pub const ALL: &[OperationId] = &[
+        OperationId::Convert,
+        OperationId::Compress,
+        OperationId::ChangeBitrate,
+        OperationId::Resize,
+        OperationId::Crop,
+        OperationId::Rotate,
+        OperationId::RemoveMetadata,
+        OperationId::Trim,
+        OperationId::ExtractAudio,
+        OperationId::ExtractFrames,
+        OperationId::RemoveAudio,
+        OperationId::Inspect,
+        OperationId::Merge,
+        OperationId::Split,
+        OperationId::OrganizePdf,
+        OperationId::ExtractPages,
+        OperationId::CreateArchive,
+        OperationId::ExtractArchive,
+        OperationId::Rename,
+        OperationId::FindDuplicates,
+    ];
+}
+
+// ---------------------------------------------------------------------------
+// LossClass
+// ---------------------------------------------------------------------------
+
+/// Whether an operation can lose information.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LossClass {
+    /// Output is provably identical in content (e.g. lossless repack).
+    Lossless,
+    /// Output may discard data (e.g. lossy compress, trim, crop).
+    Lossy,
+    /// Loss depends on user-chosen options (e.g. convert to JPEG is lossy,
+    /// convert to PNG is lossless).
+    Configurable,
+}
+
+// ---------------------------------------------------------------------------
+// Capability
+// ---------------------------------------------------------------------------
+
+/// A single action that can be offered to the user for the current selection.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+pub struct Capability {
+    pub operation: OperationId,
+    /// Human-readable label, e.g. `"Convert"`.
+    pub label: &'static str,
+    /// Symbolic icon name (Adwaita/freedesktop namespace).
+    pub icon: &'static str,
+    /// Whether the operation is lossless, lossy, or configurable.
+    pub loss: LossClass,
+}
+
+// ---------------------------------------------------------------------------
+// Three Independent Wheels & Wheel Items
+// ---------------------------------------------------------------------------
+
+/// The three primary interaction wheels corresponding to modifier keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WheelCategory {
+    /// Shift + Drag: displays target output formats for conversion.
+    Conversion,
+    /// Ctrl + Drag: displays processing tools (compression, resize, crop, rotate, trim, organize PDF).
+    ProcessingTools,
+    /// Alt + Drag: displays file actions (copy, move, duplicate, copy path, inspect, find duplicates).
+    FileActions,
+}
+
+impl WheelCategory {
+    /// Canonical display title for center hub and accessible labels.
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::Conversion => "CONVERT (Shift)",
+            Self::ProcessingTools => "TOOLS (Ctrl)",
+            Self::FileActions => "FILE ACTIONS (Alt)",
+        }
+    }
+
+    /// User-facing modifier hint.
+    pub fn shortcut_hint(&self) -> &'static str {
+        match self {
+            Self::Conversion => "Shift + Drag",
+            Self::ProcessingTools => "Ctrl + Drag",
+            Self::FileActions => "Alt + Drag",
+        }
+    }
+}
+
+/// Action represented by an item on one of the radial wheels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WheelAction {
+    /// Convert to a specific target format.
+    Convert(ConvertFormat),
+    /// Execute a core processing operation.
+    Tool(OperationId),
+    /// Execute a file management action.
+    FileAction(FileManagementAction),
+    /// Overflow wedge if more than 8 actions.
+    More,
+}
+
+/// File management actions (Alt + Drag).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FileManagementAction {
+    Copy,
+    Move,
+    Duplicate,
+    CopyPath,
+    Inspect,
+    FindDuplicates,
+    Rename,
+}
+
+/// An individual item / wedge on any of the three radial wheels.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WheelItem {
+    pub action: WheelAction,
+    pub label: &'static str,
+    pub icon: &'static str,
+    pub loss: LossClass,
+    pub description: &'static str,
+}
+// ---------------------------------------------------------------------------
+// CapabilityProvider
+// ---------------------------------------------------------------------------
+
+/// Trait for querying capabilities supported for a file selection.
+pub trait CapabilityProvider: Send + Sync {
+    fn capabilities(&self, selection: &[DetectedFile]) -> Vec<Capability>;
+}
+
+/// Default capability provider using content-aware common capabilities.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultCapabilityProvider;
+
+impl CapabilityProvider for DefaultCapabilityProvider {
+    fn capabilities(&self, selection: &[DetectedFile]) -> Vec<Capability> {
+        common_capabilities(selection)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-kind capability tables
+// ---------------------------------------------------------------------------
+
+fn image_capabilities() -> Vec<Capability> {
+    vec![
+        Capability {
+            operation: OperationId::Convert,
+            label: "Convert",
+            icon: "document-save-as-symbolic",
+            loss: LossClass::Configurable,
+        },
+        Capability {
+            operation: OperationId::Compress,
+            label: "Compress",
+            icon: "edit-cut-symbolic",
+            loss: LossClass::Configurable,
+        },
+        Capability {
+            operation: OperationId::Resize,
+            label: "Resize",
+            icon: "view-fullscreen-symbolic",
+            loss: LossClass::Lossy,
+        },
+        Capability {
+            operation: OperationId::Crop,
+            label: "Crop",
+            icon: "image-crop-symbolic",
+            loss: LossClass::Lossy,
+        },
+        Capability {
+            operation: OperationId::Rotate,
+            label: "Rotate",
+            icon: "object-rotate-right-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::RemoveMetadata,
+            label: "Remove Metadata",
+            icon: "edit-clear-symbolic",
+            loss: LossClass::Lossy,
+        },
+        Capability {
+            operation: OperationId::Inspect,
+            label: "Inspect",
+            icon: "dialog-information-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::Rename,
+            label: "Rename",
+            icon: "document-edit-symbolic",
+            loss: LossClass::Lossless,
+        },
+    ]
+}
+
+fn video_capabilities() -> Vec<Capability> {
+    vec![
+        Capability {
+            operation: OperationId::Convert,
+            label: "Convert",
+            icon: "document-save-as-symbolic",
+            loss: LossClass::Configurable,
+        },
+        Capability {
+            operation: OperationId::Compress,
+            label: "Compress",
+            icon: "edit-cut-symbolic",
+            loss: LossClass::Lossy,
+        },
+        Capability {
+            operation: OperationId::Trim,
+            label: "Trim",
+            icon: "media-playlist-consecutive-symbolic",
+            loss: LossClass::Lossy,
+        },
+        Capability {
+            operation: OperationId::ExtractAudio,
+            label: "Extract Audio",
+            icon: "audio-x-generic-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::ExtractFrames,
+            label: "Extract Frames",
+            icon: "view-grid-symbolic",
+            loss: LossClass::Lossy,
+        },
+        Capability {
+            operation: OperationId::RemoveAudio,
+            label: "Remove Audio",
+            icon: "audio-volume-muted-symbolic",
+            loss: LossClass::Lossy,
+        },
+        Capability {
+            operation: OperationId::Inspect,
+            label: "Inspect",
+            icon: "dialog-information-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::Rename,
+            label: "Rename",
+            icon: "document-edit-symbolic",
+            loss: LossClass::Lossless,
+        },
+    ]
+}
+
+fn audio_capabilities() -> Vec<Capability> {
+    vec![
+        Capability {
+            operation: OperationId::Convert,
+            label: "Convert",
+            icon: "document-save-as-symbolic",
+            loss: LossClass::Configurable,
+        },
+        Capability {
+            operation: OperationId::Compress,
+            label: "Compress",
+            icon: "edit-cut-symbolic",
+            loss: LossClass::Lossy,
+        },
+        Capability {
+            operation: OperationId::ChangeBitrate,
+            label: "Change Bitrate",
+            icon: "audio-volume-high-symbolic",
+            loss: LossClass::Lossy,
+        },
+        Capability {
+            operation: OperationId::Trim,
+            label: "Trim",
+            icon: "media-playlist-consecutive-symbolic",
+            loss: LossClass::Lossy,
+        },
+        Capability {
+            operation: OperationId::RemoveMetadata,
+            label: "Remove Metadata",
+            icon: "edit-clear-symbolic",
+            loss: LossClass::Lossy,
+        },
+        Capability {
+            operation: OperationId::Inspect,
+            label: "Inspect",
+            icon: "dialog-information-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::Rename,
+            label: "Rename",
+            icon: "document-edit-symbolic",
+            loss: LossClass::Lossless,
+        },
+    ]
+}
+
+fn pdf_capabilities() -> Vec<Capability> {
+    vec![
+        Capability {
+            operation: OperationId::Compress,
+            label: "Compress",
+            icon: "edit-cut-symbolic",
+            loss: LossClass::Configurable,
+        },
+        Capability {
+            operation: OperationId::Merge,
+            label: "Merge",
+            icon: "object-group-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::Split,
+            label: "Split",
+            icon: "edit-cut-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::OrganizePdf,
+            label: "Organize Pages",
+            icon: "view-list-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::ExtractPages,
+            label: "Extract Pages",
+            icon: "document-page-setup-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::RemoveMetadata,
+            label: "Remove Metadata",
+            icon: "edit-clear-symbolic",
+            loss: LossClass::Lossy,
+        },
+        Capability {
+            operation: OperationId::Inspect,
+            label: "Inspect",
+            icon: "dialog-information-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::Rename,
+            label: "Rename",
+            icon: "document-edit-symbolic",
+            loss: LossClass::Lossless,
+        },
+    ]
+}
+
+fn archive_capabilities() -> Vec<Capability> {
+    vec![
+        Capability {
+            operation: OperationId::ExtractArchive,
+            label: "Extract",
+            icon: "package-x-generic-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::Inspect,
+            label: "Inspect",
+            icon: "dialog-information-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::Rename,
+            label: "Rename",
+            icon: "document-edit-symbolic",
+            loss: LossClass::Lossless,
+        },
+    ]
+}
+
+fn directory_capabilities() -> Vec<Capability> {
+    vec![
+        Capability {
+            operation: OperationId::CreateArchive,
+            label: "Create Archive",
+            icon: "package-x-generic-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::FindDuplicates,
+            label: "Find Duplicates",
+            icon: "edit-find-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::Rename,
+            label: "Rename",
+            icon: "document-edit-symbolic",
+            loss: LossClass::Lossless,
+        },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Return the full set of capabilities for a single detected file.
+pub fn capabilities_for_file(file: &DetectedFile) -> Vec<Capability> {
+    match file.kind {
+        FileKind::Image => image_capabilities(),
+        FileKind::Video => video_capabilities(),
+        FileKind::Audio => audio_capabilities(),
+        FileKind::Pdf => pdf_capabilities(),
+        FileKind::Archive => archive_capabilities(),
+        FileKind::Directory => directory_capabilities(),
+        FileKind::Unknown => Vec::new(),
+    }
+}
+
+/// Compute the exact intersection of capabilities across all selected files.
+///
+/// This is the set of operations available to the user when multiple files are
+/// selected. An empty selection returns an empty list. If all files share a
+/// capability (matched by `OperationId`), it appears in the result.
+pub fn common_capabilities(files: &[DetectedFile]) -> Vec<Capability> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+
+    // Start with the first file's capabilities.
+    let mut common = capabilities_for_file(&files[0]);
+
+    for file in &files[1..] {
+        let other = capabilities_for_file(file);
+        // Retain only those operations also present in `other`.
+        common.retain(|cap| other.iter().any(|o| o.operation == cap.operation));
+    }
+
+    common
+}
+// ---------------------------------------------------------------------------
+// Three Independent Wheels Contextual Capability Generators
+// ---------------------------------------------------------------------------
+
+/// Generate contextual items for the Conversion Wheel (Shift + Drag).
+/// Displays target output formats supported for the dragged files.
+pub fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
+    if files.is_empty() {
+        return vec![
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::WebP),
+                label: "WebP",
+                icon: "image-x-generic-symbolic",
+                loss: LossClass::Configurable,
+                description: "Convert to WebP image",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Png),
+                label: "PNG",
+                icon: "image-x-generic-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert to lossless PNG",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Jpeg),
+                label: "JPEG",
+                icon: "image-x-generic-symbolic",
+                loss: LossClass::Lossy,
+                description: "Convert to JPEG",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Avif),
+                label: "AVIF",
+                icon: "image-x-generic-symbolic",
+                loss: LossClass::Lossy,
+                description: "Convert to modern AVIF",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Pdf),
+                label: "PDF",
+                icon: "x-office-document-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert to PDF document",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Mp4),
+                label: "MP4",
+                icon: "video-x-generic-symbolic",
+                loss: LossClass::Configurable,
+                description: "Convert to MP4 video",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Mp3),
+                label: "MP3",
+                icon: "audio-x-generic-symbolic",
+                loss: LossClass::Lossy,
+                description: "Convert to MP3 audio",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Wav),
+                label: "WAV",
+                icon: "audio-x-generic-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert to lossless WAV",
+            },
+        ];
+    }
+
+    let kinds: std::collections::HashSet<FileKind> = files.iter().map(|f| f.kind).collect();
+
+    if kinds.len() == 1 {
+        match kinds.iter().next().unwrap() {
+            FileKind::Image => vec![
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::WebP),
+                    label: "WebP",
+                    icon: "image-x-generic-symbolic",
+                    loss: LossClass::Configurable,
+                    description: "Convert to WebP image",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Png),
+                    label: "PNG",
+                    icon: "image-x-generic-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert to lossless PNG",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Jpeg),
+                    label: "JPEG",
+                    icon: "image-x-generic-symbolic",
+                    loss: LossClass::Lossy,
+                    description: "Convert to standard JPEG",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Avif),
+                    label: "AVIF",
+                    icon: "image-x-generic-symbolic",
+                    loss: LossClass::Lossy,
+                    description: "Convert to modern AVIF",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Tiff),
+                    label: "TIFF",
+                    icon: "image-x-generic-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert to uncompressed TIFF",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Bmp),
+                    label: "BMP",
+                    icon: "image-x-generic-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert to bitmap BMP",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Pdf),
+                    label: "PDF",
+                    icon: "x-office-document-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Assemble images into PDF",
+                },
+            ],
+            FileKind::Video => vec![
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Mp4),
+                    label: "MP4",
+                    icon: "video-x-generic-symbolic",
+                    loss: LossClass::Configurable,
+                    description: "Convert to MP4 (H.264/AAC)",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Webm),
+                    label: "WebM",
+                    icon: "video-x-generic-symbolic",
+                    loss: LossClass::Configurable,
+                    description: "Convert to WebM (VP9/Opus)",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Mkv),
+                    label: "MKV",
+                    icon: "video-x-generic-symbolic",
+                    loss: LossClass::Configurable,
+                    description: "Convert to Matroska MKV",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Gif),
+                    label: "GIF",
+                    icon: "image-x-generic-symbolic",
+                    loss: LossClass::Lossy,
+                    description: "Convert video to animated GIF",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Mp3),
+                    label: "Extract MP3",
+                    icon: "audio-x-generic-symbolic",
+                    loss: LossClass::Lossy,
+                    description: "Extract audio stream to MP3",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Wav),
+                    label: "Extract WAV",
+                    icon: "audio-x-generic-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Extract audio stream to lossless WAV",
+                },
+            ],
+            FileKind::Audio => vec![
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Mp3),
+                    label: "MP3",
+                    icon: "audio-x-generic-symbolic",
+                    loss: LossClass::Lossy,
+                    description: "Convert to MP3 audio",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Wav),
+                    label: "WAV",
+                    icon: "audio-x-generic-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert to uncompressed WAV",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Flac),
+                    label: "FLAC",
+                    icon: "audio-x-generic-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert to lossless FLAC",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Ogg),
+                    label: "OGG",
+                    icon: "audio-x-generic-symbolic",
+                    loss: LossClass::Lossy,
+                    description: "Convert to OGG Vorbis",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Opus),
+                    label: "Opus",
+                    icon: "audio-x-generic-symbolic",
+                    loss: LossClass::Lossy,
+                    description: "Convert to high-efficiency Opus",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Aac),
+                    label: "AAC",
+                    icon: "audio-x-generic-symbolic",
+                    loss: LossClass::Lossy,
+                    description: "Convert to AAC audio",
+                },
+            ],
+            FileKind::Pdf => vec![
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Png),
+                    label: "Render PNG",
+                    icon: "image-x-generic-symbolic",
+                    loss: LossClass::Lossy,
+                    description: "Render PDF pages to PNG images",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Jpeg),
+                    label: "Render JPEG",
+                    icon: "image-x-generic-symbolic",
+                    loss: LossClass::Lossy,
+                    description: "Render PDF pages to JPEG images",
+                },
+            ],
+            _ => Vec::new(),
+        }
+    } else if kinds
+        .iter()
+        .all(|k| matches!(k, FileKind::Video | FileKind::Audio))
+    {
+        vec![
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Mp4),
+                label: "MP4",
+                icon: "video-x-generic-symbolic",
+                loss: LossClass::Configurable,
+                description: "Convert media to MP4",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Webm),
+                label: "WebM",
+                icon: "video-x-generic-symbolic",
+                loss: LossClass::Configurable,
+                description: "Convert media to WebM",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Mp3),
+                label: "MP3",
+                icon: "audio-x-generic-symbolic",
+                loss: LossClass::Lossy,
+                description: "Extract/convert audio to MP3",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Wav),
+                label: "WAV",
+                icon: "audio-x-generic-symbolic",
+                loss: LossClass::Lossless,
+                description: "Extract/convert audio to WAV",
+            },
+        ]
+    } else {
+        // Fallback for mixed arbitrary kinds
+        vec![
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Pdf),
+                label: "PDF",
+                icon: "x-office-document-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert items to PDF",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Png),
+                label: "PNG",
+                icon: "image-x-generic-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert to PNG",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::WebP),
+                label: "WebP",
+                icon: "image-x-generic-symbolic",
+                loss: LossClass::Configurable,
+                description: "Convert to WebP",
+            },
+        ]
+    }
+}
+
+/// Generate contextual items for the Processing Tools Wheel (Ctrl + Drag).
+/// Displays operations such as compression, resizing, cropping, trimming, and PDF organization.
+pub fn processing_tools_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
+    if files.is_empty() {
+        return vec![
+            WheelItem {
+                action: WheelAction::Tool(OperationId::Compress),
+                label: "Compress",
+                icon: "view-dual-symbolic",
+                loss: LossClass::Configurable,
+                description: "Optimize or compress file size",
+            },
+            WheelItem {
+                action: WheelAction::Tool(OperationId::Resize),
+                label: "Resize",
+                icon: "view-fullscreen-symbolic",
+                loss: LossClass::Configurable,
+                description: "Resize dimensions",
+            },
+            WheelItem {
+                action: WheelAction::Tool(OperationId::Crop),
+                label: "Crop",
+                icon: "edit-cut-symbolic",
+                loss: LossClass::Lossy,
+                description: "Crop image bounds",
+            },
+            WheelItem {
+                action: WheelAction::Tool(OperationId::Rotate),
+                label: "Rotate",
+                icon: "object-rotate-right-symbolic",
+                loss: LossClass::Lossless,
+                description: "Rotate 90 degrees",
+            },
+            WheelItem {
+                action: WheelAction::Tool(OperationId::OrganizePdf),
+                label: "Organize PDF",
+                icon: "view-paged-symbolic",
+                loss: LossClass::Lossless,
+                description: "Visual PDF page organizer workspace",
+            },
+            WheelItem {
+                action: WheelAction::Tool(OperationId::Trim),
+                label: "Trim",
+                icon: "edit-cut-symbolic",
+                loss: LossClass::Lossy,
+                description: "Trim start and end duration",
+            },
+            WheelItem {
+                action: WheelAction::Tool(OperationId::RemoveMetadata),
+                label: "Strip Metadata",
+                icon: "edit-clear-symbolic",
+                loss: LossClass::Lossless,
+                description: "Remove EXIF and tracking metadata",
+            },
+        ];
+    }
+
+    let kinds: std::collections::HashSet<FileKind> = files.iter().map(|f| f.kind).collect();
+
+    if kinds.len() == 1 {
+        match kinds.iter().next().unwrap() {
+            FileKind::Image => vec![
+                WheelItem {
+                    action: WheelAction::Tool(OperationId::Compress),
+                    label: "Compress",
+                    icon: "view-dual-symbolic",
+                    loss: LossClass::Configurable,
+                    description: "Lossless optimization or lossy compression",
+                },
+                WheelItem {
+                    action: WheelAction::Tool(OperationId::Resize),
+                    label: "Resize",
+                    icon: "view-fullscreen-symbolic",
+                    loss: LossClass::Configurable,
+                    description: "Resize image dimensions",
+                },
+                WheelItem {
+                    action: WheelAction::Tool(OperationId::Crop),
+                    label: "Crop",
+                    icon: "edit-cut-symbolic",
+                    loss: LossClass::Lossy,
+                    description: "Crop image area",
+                },
+                WheelItem {
+                    action: WheelAction::Tool(OperationId::Rotate),
+                    label: "Rotate",
+                    icon: "object-rotate-right-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Rotate 90 degrees clockwise",
+                },
+                WheelItem {
+                    action: WheelAction::Tool(OperationId::RemoveMetadata),
+                    label: "Strip Metadata",
+                    icon: "edit-clear-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Scrub EXIF and metadata",
+                },
+            ],
+            FileKind::Video => vec![
+                WheelItem {
+                    action: WheelAction::Tool(OperationId::Compress),
+                    label: "Compress",
+                    icon: "view-dual-symbolic",
+                    loss: LossClass::Lossy,
+                    description: "Compress video stream",
+                },
+                WheelItem {
+                    action: WheelAction::Tool(OperationId::Trim),
+                    label: "Trim",
+                    icon: "edit-cut-symbolic",
+                    loss: LossClass::Lossy,
+                    description: "Trim video duration",
+                },
+                WheelItem {
+                    action: WheelAction::Tool(OperationId::ExtractAudio),
+                    label: "Extract Audio",
+                    icon: "audio-x-generic-symbolic",
+                    loss: LossClass::Configurable,
+                    description: "Extract audio soundtrack",
+                },
+                WheelItem {
+                    action: WheelAction::Tool(OperationId::RemoveAudio),
+                    label: "Mute Audio",
+                    icon: "audio-volume-muted-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Remove audio stream from video",
+                },
+                WheelItem {
+                    action: WheelAction::Tool(OperationId::ExtractFrames),
+                    label: "Extract Frames",
+                    icon: "camera-photo-symbolic",
+                    loss: LossClass::Lossy,
+                    description: "Extract still frames",
+                },
+            ],
+            FileKind::Audio => vec![
+                WheelItem {
+                    action: WheelAction::Tool(OperationId::Compress),
+                    label: "Compress",
+                    icon: "view-dual-symbolic",
+                    loss: LossClass::Lossy,
+                    description: "Compress audio bitrate",
+                },
+                WheelItem {
+                    action: WheelAction::Tool(OperationId::Trim),
+                    label: "Trim",
+                    icon: "edit-cut-symbolic",
+                    loss: LossClass::Lossy,
+                    description: "Trim audio clip",
+                },
+                WheelItem {
+                    action: WheelAction::Tool(OperationId::ChangeBitrate),
+                    label: "Bitrate",
+                    icon: "audio-volume-high-symbolic",
+                    loss: LossClass::Configurable,
+                    description: "Adjust audio bitrate",
+                },
+                WheelItem {
+                    action: WheelAction::Tool(OperationId::RemoveMetadata),
+                    label: "Strip Metadata",
+                    icon: "edit-clear-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Scrub ID3 and audio tags",
+                },
+            ],
+            FileKind::Pdf => {
+                let mut items = vec![
+                    WheelItem {
+                        action: WheelAction::Tool(OperationId::OrganizePdf),
+                        label: "Organize PDF",
+                        icon: "view-paged-symbolic",
+                        loss: LossClass::Lossless,
+                        description: "Visual page organizer workspace",
+                    },
+                    WheelItem {
+                        action: WheelAction::Tool(OperationId::Compress),
+                        label: "Optimize",
+                        icon: "view-dual-symbolic",
+                        loss: LossClass::Lossless,
+                        description: "Lossless PDF structure optimization",
+                    },
+                    WheelItem {
+                        action: WheelAction::Tool(OperationId::Rotate),
+                        label: "Rotate Pages",
+                        icon: "object-rotate-right-symbolic",
+                        loss: LossClass::Lossless,
+                        description: "Rotate document pages",
+                    },
+                    WheelItem {
+                        action: WheelAction::Tool(OperationId::Split),
+                        label: "Split",
+                        icon: "edit-cut-symbolic",
+                        loss: LossClass::Lossless,
+                        description: "Split PDF into pages or ranges",
+                    },
+                ];
+                if files.len() >= 2 {
+                    items.insert(
+                        1,
+                        WheelItem {
+                            action: WheelAction::Tool(OperationId::Merge),
+                            label: "Merge",
+                            icon: "list-add-symbolic",
+                            loss: LossClass::Lossless,
+                            description: "Combine PDFs into a single file",
+                        },
+                    );
+                }
+                items
+            }
+            FileKind::Archive => vec![
+                WheelItem {
+                    action: WheelAction::Tool(OperationId::ExtractArchive),
+                    label: "Extract",
+                    icon: "package-x-generic-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Extract archive safely",
+                },
+                WheelItem {
+                    action: WheelAction::Tool(OperationId::Inspect),
+                    label: "Inspect",
+                    icon: "dialog-information-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Inspect archive contents",
+                },
+            ],
+            FileKind::Directory => vec![WheelItem {
+                action: WheelAction::Tool(OperationId::CreateArchive),
+                label: "Create Archive",
+                icon: "package-x-generic-symbolic",
+                loss: LossClass::Lossless,
+                description: "Compress folder into archive",
+            }],
+            FileKind::Unknown => Vec::new(),
+        }
+    } else {
+        // Mixed files
+        let mut items = Vec::new();
+        if kinds.iter().all(|k| {
+            matches!(
+                k,
+                FileKind::Image | FileKind::Video | FileKind::Audio | FileKind::Pdf
+            )
+        }) {
+            items.push(WheelItem {
+                action: WheelAction::Tool(OperationId::Compress),
+                label: "Compress",
+                icon: "view-dual-symbolic",
+                loss: LossClass::Configurable,
+                description: "Compress selected files",
+            });
+            items.push(WheelItem {
+                action: WheelAction::Tool(OperationId::RemoveMetadata),
+                label: "Strip Metadata",
+                icon: "edit-clear-symbolic",
+                loss: LossClass::Lossless,
+                description: "Remove metadata from selection",
+            });
+        }
+        if kinds.contains(&FileKind::Pdf) {
+            items.push(WheelItem {
+                action: WheelAction::Tool(OperationId::OrganizePdf),
+                label: "Organize PDF",
+                icon: "view-paged-symbolic",
+                loss: LossClass::Lossless,
+                description: "Open PDF organizer",
+            });
+        }
+        items
+    }
+}
+
+/// Generate contextual items for the File Actions Wheel (Alt + Drag).
+/// Displays operations such as copying, moving, duplicating, copying paths, and other file-management actions.
+pub fn file_actions_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
+    let _ = files;
+    vec![
+        WheelItem {
+            action: WheelAction::FileAction(FileManagementAction::Duplicate),
+            label: "Duplicate",
+            icon: "document-new-symbolic",
+            loss: LossClass::Lossless,
+            description: "Create duplicate copy beside original",
+        },
+        WheelItem {
+            action: WheelAction::FileAction(FileManagementAction::CopyPath),
+            label: "Copy Path",
+            icon: "edit-paste-symbolic",
+            loss: LossClass::Lossless,
+            description: "Copy absolute file path to clipboard",
+        },
+        WheelItem {
+            action: WheelAction::FileAction(FileManagementAction::Copy),
+            label: "Copy",
+            icon: "edit-copy-symbolic",
+            loss: LossClass::Lossless,
+            description: "Copy file to target destination",
+        },
+        WheelItem {
+            action: WheelAction::FileAction(FileManagementAction::Move),
+            label: "Move",
+            icon: "edit-cut-symbolic",
+            loss: LossClass::Lossless,
+            description: "Move file to target destination",
+        },
+        WheelItem {
+            action: WheelAction::FileAction(FileManagementAction::Inspect),
+            label: "Inspect",
+            icon: "dialog-information-symbolic",
+            loss: LossClass::Lossless,
+            description: "Inspect file metadata, hashes, and size",
+        },
+        WheelItem {
+            action: WheelAction::FileAction(FileManagementAction::FindDuplicates),
+            label: "Find Duplicates",
+            icon: "edit-find-symbolic",
+            loss: LossClass::Lossless,
+            description: "Scan for identical files using BLAKE3",
+        },
+        WheelItem {
+            action: WheelAction::FileAction(FileManagementAction::Rename),
+            label: "Rename",
+            icon: "document-edit-symbolic",
+            loss: LossClass::Lossless,
+            description: "Batch rename or normalize filename",
+        },
+    ]
+}
+
+/// Return the wheel items for the given category and selection.
+pub fn wheel_items_for_category(category: WheelCategory, files: &[DetectedFile]) -> Vec<WheelItem> {
+    match category {
+        WheelCategory::Conversion => conversion_wheel_items(files),
+        WheelCategory::ProcessingTools => processing_tools_wheel_items(files),
+        WheelCategory::FileActions => file_actions_wheel_items(files),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detection::{DetectedFile, FileKind};
+    use std::path::PathBuf;
+
+    fn make_file(kind: FileKind) -> DetectedFile {
+        DetectedFile {
+            path: PathBuf::from(match kind {
+                FileKind::Image => "photo.png",
+                FileKind::Video => "clip.mp4",
+                FileKind::Audio => "track.mp3",
+                FileKind::Pdf => "doc.pdf",
+                FileKind::Archive => "bundle.zip",
+                FileKind::Directory => "folder",
+                FileKind::Unknown => "blob.xyz",
+            }),
+            kind,
+            mime: "test/test".to_owned(),
+            size: 1024,
+        }
+    }
+
+    // --- Single-file capabilities -------------------------------------------
+
+    #[test]
+    fn image_has_convert_compress_resize() {
+        let caps = capabilities_for_file(&make_file(FileKind::Image));
+        let ops: Vec<_> = caps.iter().map(|c| c.operation).collect();
+        assert!(ops.contains(&OperationId::Convert));
+        assert!(ops.contains(&OperationId::Compress));
+        assert!(ops.contains(&OperationId::Resize));
+        assert!(ops.contains(&OperationId::Crop));
+        assert!(ops.contains(&OperationId::Rotate));
+        assert!(ops.contains(&OperationId::RemoveMetadata));
+        assert!(ops.contains(&OperationId::Inspect));
+        assert!(ops.contains(&OperationId::Rename));
+        // Video-only ops must not appear.
+        assert!(!ops.contains(&OperationId::Trim));
+        assert!(!ops.contains(&OperationId::ExtractAudio));
+    }
+
+    #[test]
+    fn video_has_trim_and_extract_audio() {
+        let caps = capabilities_for_file(&make_file(FileKind::Video));
+        let ops: Vec<_> = caps.iter().map(|c| c.operation).collect();
+        assert!(ops.contains(&OperationId::Trim));
+        assert!(ops.contains(&OperationId::ExtractAudio));
+        assert!(ops.contains(&OperationId::ExtractFrames));
+        assert!(ops.contains(&OperationId::RemoveAudio));
+        // Image-only ops must not appear.
+        assert!(!ops.contains(&OperationId::Crop));
+        assert!(!ops.contains(&OperationId::Resize));
+    }
+
+    #[test]
+    fn audio_capabilities_correct() {
+        let caps = capabilities_for_file(&make_file(FileKind::Audio));
+        let ops: Vec<_> = caps.iter().map(|c| c.operation).collect();
+        assert!(ops.contains(&OperationId::Convert));
+        assert!(ops.contains(&OperationId::Compress));
+        assert!(ops.contains(&OperationId::ChangeBitrate));
+        assert!(ops.contains(&OperationId::Trim));
+        assert!(ops.contains(&OperationId::RemoveMetadata));
+        assert!(!ops.contains(&OperationId::Resize));
+        assert!(!ops.contains(&OperationId::ExtractAudio));
+    }
+
+    #[test]
+    fn pdf_capabilities_correct() {
+        let caps = capabilities_for_file(&make_file(FileKind::Pdf));
+        let ops: Vec<_> = caps.iter().map(|c| c.operation).collect();
+        assert!(ops.contains(&OperationId::Merge));
+        assert!(ops.contains(&OperationId::Split));
+        assert!(ops.contains(&OperationId::OrganizePdf));
+        assert!(ops.contains(&OperationId::ExtractPages));
+        assert!(!ops.contains(&OperationId::Convert));
+    }
+
+    #[test]
+    fn archive_capabilities_correct() {
+        let caps = capabilities_for_file(&make_file(FileKind::Archive));
+        let ops: Vec<_> = caps.iter().map(|c| c.operation).collect();
+        assert!(ops.contains(&OperationId::ExtractArchive));
+        assert!(ops.contains(&OperationId::Inspect));
+        assert!(!ops.contains(&OperationId::Compress));
+    }
+
+    #[test]
+    fn directory_capabilities_correct() {
+        let caps = capabilities_for_file(&make_file(FileKind::Directory));
+        let ops: Vec<_> = caps.iter().map(|c| c.operation).collect();
+        assert!(ops.contains(&OperationId::CreateArchive));
+        assert!(ops.contains(&OperationId::FindDuplicates));
+        assert!(ops.contains(&OperationId::Rename));
+    }
+
+    #[test]
+    fn unknown_has_no_capabilities() {
+        let caps = capabilities_for_file(&make_file(FileKind::Unknown));
+        assert!(caps.is_empty());
+    }
+
+    // --- Intersection (common_capabilities) ---------------------------------
+
+    #[test]
+    fn empty_selection_returns_empty() {
+        let caps = common_capabilities(&[]);
+        assert!(caps.is_empty());
+    }
+
+    #[test]
+    fn single_file_selection_returns_full_set() {
+        let file = make_file(FileKind::Image);
+        let single = capabilities_for_file(&file);
+        let common = common_capabilities(&[file]);
+        assert_eq!(
+            single.iter().map(|c| c.operation).collect::<Vec<_>>(),
+            common.iter().map(|c| c.operation).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn two_images_keep_all_image_ops() {
+        let a = make_file(FileKind::Image);
+        let b = make_file(FileKind::Image);
+        let common = common_capabilities(&[a, b]);
+        let image_caps = image_capabilities();
+        assert_eq!(common.len(), image_caps.len());
+    }
+
+    #[test]
+    fn image_and_video_intersection() {
+        let img = make_file(FileKind::Image);
+        let vid = make_file(FileKind::Video);
+        let common = common_capabilities(&[img, vid]);
+        let ops: Vec<_> = common.iter().map(|c| c.operation).collect();
+        // Both have Convert, Compress, Inspect, Rename.
+        assert!(ops.contains(&OperationId::Convert));
+        assert!(ops.contains(&OperationId::Compress));
+        assert!(ops.contains(&OperationId::Inspect));
+        assert!(ops.contains(&OperationId::Rename));
+        // Image-only Resize and Video-only Trim should not survive.
+        assert!(!ops.contains(&OperationId::Resize));
+        assert!(!ops.contains(&OperationId::Trim));
+    }
+
+    #[test]
+    fn image_and_unknown_gives_empty() {
+        let img = make_file(FileKind::Image);
+        let unk = make_file(FileKind::Unknown);
+        let common = common_capabilities(&[img, unk]);
+        assert!(common.is_empty());
+    }
+
+    #[test]
+    fn mixed_three_way_intersection() {
+        let img = make_file(FileKind::Image);
+        let vid = make_file(FileKind::Video);
+        let aud = make_file(FileKind::Audio);
+        let common = common_capabilities(&[img, vid, aud]);
+        let ops: Vec<_> = common.iter().map(|c| c.operation).collect();
+        // All three share Convert, Inspect, Rename.
+        assert!(ops.contains(&OperationId::Convert));
+        assert!(ops.contains(&OperationId::Inspect));
+        assert!(ops.contains(&OperationId::Rename));
+        // Compress is on all three.
+        assert!(ops.contains(&OperationId::Compress));
+        // RemoveMetadata is on Image and Audio but NOT Video.
+        assert!(!ops.contains(&OperationId::RemoveMetadata));
+        // ChangeBitrate is Audio only.
+        assert!(!ops.contains(&OperationId::ChangeBitrate));
+    }
+
+    #[test]
+    fn audio_and_video_intersection() {
+        let aud = make_file(FileKind::Audio);
+        let vid = make_file(FileKind::Video);
+        let common = common_capabilities(&[aud, vid]);
+        let ops: Vec<_> = common.iter().map(|c| c.operation).collect();
+        assert!(ops.contains(&OperationId::Convert));
+        assert!(ops.contains(&OperationId::Compress));
+        assert!(ops.contains(&OperationId::Trim));
+        assert!(ops.contains(&OperationId::Inspect));
+        assert!(ops.contains(&OperationId::Rename));
+        assert!(!ops.contains(&OperationId::ChangeBitrate));
+        assert!(!ops.contains(&OperationId::RemoveMetadata));
+        assert!(!ops.contains(&OperationId::ExtractAudio));
+        assert!(!ops.contains(&OperationId::ExtractFrames));
+        assert!(!ops.contains(&OperationId::RemoveAudio));
+    }
+
+    #[test]
+    fn multiple_audio_files_retain_change_bitrate() {
+        let aud1 = make_file(FileKind::Audio);
+        let aud2 = make_file(FileKind::Audio);
+        let common = common_capabilities(&[aud1, aud2]);
+        let ops: Vec<_> = common.iter().map(|c| c.operation).collect();
+        assert!(ops.contains(&OperationId::ChangeBitrate));
+        assert!(ops.contains(&OperationId::Convert));
+        assert!(ops.contains(&OperationId::Compress));
+        assert!(ops.contains(&OperationId::Trim));
+        assert!(ops.contains(&OperationId::RemoveMetadata));
+    }
+
+    #[test]
+    fn pdf_and_archive_intersection() {
+        let pdf = make_file(FileKind::Pdf);
+        let zip = make_file(FileKind::Archive);
+        let common = common_capabilities(&[pdf, zip]);
+        let ops: Vec<_> = common.iter().map(|c| c.operation).collect();
+        // Both share Inspect and Rename only.
+        assert!(ops.contains(&OperationId::Inspect));
+        assert!(ops.contains(&OperationId::Rename));
+        assert!(!ops.contains(&OperationId::Merge));
+        assert!(!ops.contains(&OperationId::ExtractArchive));
+    }
+
+    // --- Labels and icons are stable ----------------------------------------
+
+    #[test]
+    fn labels_not_empty() {
+        for kind in [
+            FileKind::Image,
+            FileKind::Video,
+            FileKind::Audio,
+            FileKind::Pdf,
+            FileKind::Archive,
+            FileKind::Directory,
+        ] {
+            for cap in capabilities_for_file(&make_file(kind)) {
+                assert!(!cap.label.is_empty(), "{:?} has empty label", cap.operation);
+                assert!(!cap.icon.is_empty(), "{:?} has empty icon", cap.operation);
+            }
+        }
+    }
+
+    // --- Loss class is explicit for all capabilities ------------------------
+
+    #[test]
+    fn all_caps_have_explicit_loss() {
+        for kind in [
+            FileKind::Image,
+            FileKind::Video,
+            FileKind::Audio,
+            FileKind::Pdf,
+            FileKind::Archive,
+            FileKind::Directory,
+        ] {
+            for cap in capabilities_for_file(&make_file(kind)) {
+                // This just ensures no Default-constructed LossClass sneaks in.
+                match cap.loss {
+                    LossClass::Lossless | LossClass::Lossy | LossClass::Configurable => {}
+                }
+            }
+        }
+    }
+
+    // --- OperationId serialisation round-trip --------------------------------
+
+    #[test]
+    fn operation_id_serde_round_trip() {
+        for &op in OperationId::ALL {
+            let json = serde_json::to_string(&op).unwrap();
+            let back: OperationId = serde_json::from_str(&json).unwrap();
+            assert_eq!(op, back);
+        }
+    }
+
+    // --- Capability serialization ------------------------------------------
+
+    #[test]
+    fn capability_serializes_for_ui_transport() {
+        let cap = Capability {
+            operation: OperationId::Convert,
+            label: "Convert",
+            icon: "document-save-as-symbolic",
+            loss: LossClass::Configurable,
+        };
+        let json = serde_json::to_string(&cap).unwrap();
+        assert!(json.contains("\"label\":\"Convert\""));
+        assert!(json.contains("\"operation\":\"Convert\""));
+    }
+
+    // --- CapabilityProvider trait test --------------------------------------
+
+    #[test]
+    fn default_capability_provider_matches_common_capabilities() {
+        let provider = DefaultCapabilityProvider;
+        let img = make_file(FileKind::Image);
+        let vid = make_file(FileKind::Video);
+        let selection = [img, vid];
+        assert_eq!(
+            provider.capabilities(&selection),
+            common_capabilities(&selection)
+        );
+    }
+    // --- Three Independent Wheels Tests -------------------------------------
+
+    #[test]
+    fn test_conversion_wheel_items_contextual() {
+        let img = make_file(FileKind::Image);
+        let items = conversion_wheel_items(&[img]);
+        assert!(!items.is_empty());
+        assert!(items.iter().any(|i| i.label == "WebP"));
+        assert!(items.iter().any(|i| i.label == "PNG"));
+        assert!(items.iter().any(|i| i.label == "JPEG"));
+        assert!(items.iter().any(|i| i.label == "PDF"));
+
+        let vid = make_file(FileKind::Video);
+        let vid_items = conversion_wheel_items(&[vid]);
+        assert!(vid_items.iter().any(|i| i.label == "MP4"));
+        assert!(vid_items.iter().any(|i| i.label == "WebM"));
+        assert!(vid_items.iter().any(|i| i.label == "GIF"));
+        assert!(vid_items.iter().any(|i| i.label == "Extract MP3"));
+
+        let aud = make_file(FileKind::Audio);
+        let aud_items = conversion_wheel_items(&[aud]);
+        assert!(aud_items.iter().any(|i| i.label == "MP3"));
+        assert!(aud_items.iter().any(|i| i.label == "FLAC"));
+        assert!(aud_items.iter().any(|i| i.label == "WAV"));
+
+        let pdf = make_file(FileKind::Pdf);
+        let pdf_items = conversion_wheel_items(&[pdf]);
+        assert!(pdf_items.iter().any(|i| i.label == "Render PNG"));
+        assert!(pdf_items.iter().any(|i| i.label == "Render JPEG"));
+
+        // Empty selection produces valid default formats
+        let empty_items = conversion_wheel_items(&[]);
+        assert!(!empty_items.is_empty());
+    }
+
+    #[test]
+    fn test_processing_tools_wheel_items_contextual() {
+        let img = make_file(FileKind::Image);
+        let items = processing_tools_wheel_items(&[img]);
+        assert!(items.iter().any(|i| i.label == "Compress"));
+        assert!(items.iter().any(|i| i.label == "Resize"));
+        assert!(items.iter().any(|i| i.label == "Crop"));
+        assert!(items.iter().any(|i| i.label == "Rotate"));
+        assert!(items.iter().any(|i| i.label == "Strip Metadata"));
+
+        let vid = make_file(FileKind::Video);
+        let vid_items = processing_tools_wheel_items(&[vid]);
+        assert!(vid_items.iter().any(|i| i.label == "Trim"));
+        assert!(vid_items.iter().any(|i| i.label == "Extract Audio"));
+        assert!(vid_items.iter().any(|i| i.label == "Mute Audio"));
+
+        let pdf = make_file(FileKind::Pdf);
+        let pdf_items = processing_tools_wheel_items(std::slice::from_ref(&pdf));
+        assert!(pdf_items.iter().any(|i| i.label == "Organize PDF"));
+        assert!(pdf_items.iter().any(|i| i.label == "Optimize"));
+        assert!(pdf_items.iter().any(|i| i.label == "Split"));
+
+        // When multiple PDFs selected, Merge is included
+        let pdf2 = make_file(FileKind::Pdf);
+        let multi_pdf = processing_tools_wheel_items(&[pdf, pdf2]);
+        assert!(multi_pdf.iter().any(|i| i.label == "Merge"));
+    }
+
+    #[test]
+    fn test_file_actions_wheel_items() {
+        let items = file_actions_wheel_items(&[]);
+        assert!(items.iter().any(|i| i.label == "Copy"));
+        assert!(items.iter().any(|i| i.label == "Move"));
+        assert!(items.iter().any(|i| i.label == "Duplicate"));
+        assert!(items.iter().any(|i| i.label == "Copy Path"));
+        assert!(items.iter().any(|i| i.label == "Inspect"));
+        assert!(items.iter().any(|i| i.label == "Find Duplicates"));
+        assert!(items.iter().any(|i| i.label == "Rename"));
+    }
+
+    #[test]
+    fn test_wheel_items_for_category_dispatch() {
+        let img = make_file(FileKind::Image);
+        let conv = wheel_items_for_category(WheelCategory::Conversion, std::slice::from_ref(&img));
+        let tools =
+            wheel_items_for_category(WheelCategory::ProcessingTools, std::slice::from_ref(&img));
+        let actions =
+            wheel_items_for_category(WheelCategory::FileActions, std::slice::from_ref(&img));
+
+        assert_ne!(conv, tools);
+        assert_ne!(tools, actions);
+        assert_eq!(WheelCategory::Conversion.title(), "CONVERT (Shift)");
+        assert_eq!(WheelCategory::ProcessingTools.title(), "TOOLS (Ctrl)");
+        assert_eq!(WheelCategory::FileActions.title(), "FILE ACTIONS (Alt)");
+    }
+}

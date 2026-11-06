@@ -1,0 +1,1573 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Preferences window implementation using Libadwaita.
+//!
+//! Provides [`present_settings`], an accessible preferences dialog that presents
+//! all persisted settings with live theme/color preview, inline validation for
+//! WCAG AA contrast and shortcut conflicts, and atomic commit on save.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use adw::prelude::*;
+
+use entropy_core::config::{
+    CollisionPolicy, CompressionPreset, HexColor, Settings, ThemeMode, WheelMode,
+};
+
+// ── WCAG Contrast Constants ──────────────────────────────────────────
+
+/// Minimum WCAG AA contrast ratio for normal text.
+pub const MIN_CONTRAST_NORMAL: f64 = 4.5;
+
+/// Minimum WCAG AA contrast ratio for large text and UI components.
+pub const MIN_CONTRAST_LARGE: f64 = 3.0;
+
+// ── Accelerator Parsing ──────────────────────────────────────────────
+
+const MOD_SHIFT: u32 = 1 << 0;
+const MOD_CTRL: u32 = 1 << 1;
+const MOD_ALT: u32 = 1 << 2;
+const MOD_SUPER: u32 = 1 << 3;
+const MOD_HYPER: u32 = 1 << 4;
+const MOD_META: u32 = 1 << 5;
+const MOD_MOD2: u32 = 1 << 6;
+const MOD_MOD5: u32 = 1 << 9;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedAccelerator {
+    modifiers: u32,
+    key: String,
+}
+
+fn parse_modifier(name: &str) -> Option<u32> {
+    match name.to_ascii_lowercase().as_str() {
+        "shift" => Some(MOD_SHIFT),
+        "ctrl" | "control" | "primary" => Some(MOD_CTRL),
+        "alt" | "mod1" => Some(MOD_ALT),
+        "super" | "mod4" => Some(MOD_SUPER),
+        "hyper" | "mod3" => Some(MOD_HYPER),
+        "meta" => Some(MOD_META),
+        "mod2" => Some(MOD_MOD2),
+        "mod5" => Some(MOD_MOD5),
+        _ => None,
+    }
+}
+
+fn normalize_key(key: &str) -> String {
+    let lower = key.to_ascii_lowercase();
+    match lower.as_str() {
+        "comma" => ",".to_string(),
+        "period" => ".".to_string(),
+        "slash" => "/".to_string(),
+        "semicolon" => ";".to_string(),
+        "colon" => ":".to_string(),
+        "minus" => "-".to_string(),
+        "plus" => "+".to_string(),
+        "equal" => "=".to_string(),
+        "esc" => "escape".to_string(),
+        _ => lower,
+    }
+}
+
+/// Deterministically parses and validates a GTK-style shortcut string without requiring GTK initialization.
+///
+/// Supports modifiers in angle brackets (e.g. `<Ctrl>`, `<Control>`, `<Alt>`, `<Shift>`, `<Super>`)
+/// followed by a nonempty key, or plain keys like `space` or `Escape`.
+fn parse_accelerator(s: &str) -> Option<ParsedAccelerator> {
+    let s = s.trim();
+    let mut remainder = s;
+    let mut modifiers = 0u32;
+
+    while remainder.starts_with('<') {
+        let close_pos = remainder.find('>')?;
+        let mod_name = &remainder[1..close_pos];
+        let flag = parse_modifier(mod_name)?;
+        modifiers |= flag;
+        remainder = &remainder[close_pos + 1..];
+    }
+
+    if remainder.is_empty()
+        || remainder.contains('<')
+        || remainder.contains('>')
+        || remainder.chars().any(|c| c.is_whitespace())
+    {
+        return None;
+    }
+
+    let char_count = remainder.chars().count();
+    if char_count == 1 {
+        let c = remainder.chars().next().unwrap();
+        if c.is_control() {
+            return None;
+        }
+    } else if !remainder
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+
+    Some(ParsedAccelerator {
+        modifiers,
+        key: normalize_key(remainder),
+    })
+}
+
+// ── SettingsState ───────────────────────────────────────────────────
+
+/// Internal mutable state backing the preferences UI.
+///
+/// Keeps user inputs as editable strings/values, performs inline validation,
+/// and converts back to a validated [`Settings`] upon save.
+#[derive(Debug, Clone)]
+pub struct SettingsState {
+    // Appearance
+    pub theme: ThemeMode,
+    pub accent_color: String,
+    pub text_color: String,
+    pub animations_enabled: bool,
+
+    // Wheel
+    pub wheel_mode: WheelMode,
+
+    // Shortcuts
+    pub shortcut_wheel: String,
+    pub shortcut_open: String,
+    pub shortcut_repeat: String,
+    pub shortcut_settings: String,
+    pub shortcut_cancel: String,
+    pub had_wheel_toggle: bool,
+    pub had_open_files: bool,
+    pub other_shortcuts: HashMap<String, String>,
+
+    // Output
+    pub output_directory: String,
+    pub naming_template: String,
+    pub collision_policy: CollisionPolicy,
+
+    // Processing
+    pub compression_preset: CompressionPreset,
+    pub concurrency: u32,
+
+    // History & Notifications
+    pub history_enabled: bool,
+    pub history_limit: u32,
+    pub notifications_enabled: bool,
+
+    // Validation state
+    pub accent_error: Option<String>,
+    pub text_error: Option<String>,
+    pub shortcut_errors: Vec<String>,
+    pub naming_error: Option<String>,
+    pub concurrency_error: Option<String>,
+    pub history_limit_error: Option<String>,
+    pub is_valid: bool,
+}
+
+impl SettingsState {
+    /// Populate state from existing settings.
+    pub fn from_settings(s: &Settings) -> Self {
+        let had_wheel_toggle = s.shortcuts.contains_key("wheel_toggle");
+        let had_open_files = s.shortcuts.contains_key("open_files");
+
+        let shortcut_wheel = s
+            .shortcuts
+            .get("wheel")
+            .or_else(|| s.shortcuts.get("wheel_toggle"))
+            .cloned()
+            .unwrap_or_else(|| "space".into());
+
+        let shortcut_open = s
+            .shortcuts
+            .get("open")
+            .or_else(|| s.shortcuts.get("open_files"))
+            .cloned()
+            .unwrap_or_else(|| "<Ctrl>o".into());
+
+        let shortcut_repeat = s
+            .shortcuts
+            .get("repeat")
+            .cloned()
+            .unwrap_or_else(|| "<Ctrl>r".into());
+
+        let shortcut_settings = s
+            .shortcuts
+            .get("settings")
+            .cloned()
+            .unwrap_or_else(|| "<Ctrl>comma".into());
+
+        let shortcut_cancel = s
+            .shortcuts
+            .get("cancel")
+            .cloned()
+            .unwrap_or_else(|| "Escape".into());
+
+        let mut other_shortcuts = s.shortcuts.clone();
+        other_shortcuts.remove("wheel");
+        other_shortcuts.remove("wheel_toggle");
+        other_shortcuts.remove("open");
+        other_shortcuts.remove("open_files");
+        other_shortcuts.remove("repeat");
+        other_shortcuts.remove("settings");
+        other_shortcuts.remove("cancel");
+
+        Self {
+            theme: s.theme,
+            accent_color: s.accent_color.to_string(),
+            text_color: s.text_color.to_string(),
+            animations_enabled: s.animations_enabled,
+            wheel_mode: s.wheel_mode,
+            shortcut_wheel,
+            shortcut_open,
+            shortcut_repeat,
+            shortcut_settings,
+            shortcut_cancel,
+            had_wheel_toggle,
+            had_open_files,
+            other_shortcuts,
+            output_directory: s.output_directory.clone(),
+            naming_template: s.naming_template.clone(),
+            collision_policy: s.collision_policy,
+            compression_preset: s.compression_preset,
+            concurrency: s.concurrency,
+            history_enabled: s.history_enabled,
+            history_limit: s.history_limit,
+            notifications_enabled: s.notifications_enabled,
+            accent_error: None,
+            text_error: None,
+            shortcut_errors: Vec::new(),
+            naming_error: None,
+            concurrency_error: None,
+            history_limit_error: None,
+            is_valid: true,
+        }
+    }
+
+    /// Convert state into a validated complete [`Settings`].
+    pub fn to_settings(&self) -> Result<Settings, Vec<String>> {
+        let mut errs = Vec::new();
+
+        let accent = match HexColor::parse(self.accent_color.trim()) {
+            Some(c) => c,
+            None => {
+                errs.push("Accent color must be a valid hex string like #3157D5".into());
+                HexColor { r: 0, g: 0, b: 0 }
+            }
+        };
+
+        let text = match HexColor::parse(self.text_color.trim()) {
+            Some(c) => c,
+            None => {
+                errs.push("Text color must be a valid hex string like #171A23".into());
+                HexColor { r: 0, g: 0, b: 0 }
+            }
+        };
+
+        let trimmed_template = self.naming_template.trim();
+        if trimmed_template.is_empty() || !trimmed_template.contains("{name}") {
+            errs.push("Naming template must be non-empty and contain \"{name}\"".into());
+        }
+
+        if self.concurrency < 1 || self.concurrency > 64 {
+            errs.push(format!("Concurrency {} is outside 1–64", self.concurrency));
+        }
+
+        if self.history_limit < 1 || self.history_limit > 100_000 {
+            errs.push(format!(
+                "History limit {} is outside 1–100000",
+                self.history_limit
+            ));
+        }
+
+        if !errs.is_empty() {
+            return Err(errs);
+        }
+
+        let mut shortcuts = self.other_shortcuts.clone();
+        let wheel_key = if self.had_wheel_toggle {
+            "wheel_toggle"
+        } else {
+            "wheel"
+        };
+        let open_key = if self.had_open_files {
+            "open_files"
+        } else {
+            "open"
+        };
+
+        shortcuts.insert(wheel_key.into(), self.shortcut_wheel.trim().into());
+        shortcuts.insert(open_key.into(), self.shortcut_open.trim().into());
+        shortcuts.insert("repeat".into(), self.shortcut_repeat.trim().into());
+        shortcuts.insert("settings".into(), self.shortcut_settings.trim().into());
+        shortcuts.insert("cancel".into(), self.shortcut_cancel.trim().into());
+
+        Ok(Settings {
+            theme: self.theme,
+            accent_color: accent,
+            text_color: text,
+            wheel_mode: self.wheel_mode,
+            shortcuts,
+            output_directory: self.output_directory.trim().into(),
+            naming_template: trimmed_template.into(),
+            collision_policy: self.collision_policy,
+            compression_preset: self.compression_preset,
+            concurrency: self.concurrency,
+            animations_enabled: self.animations_enabled,
+            history_enabled: self.history_enabled,
+            history_limit: self.history_limit,
+            notifications_enabled: self.notifications_enabled,
+        })
+    }
+
+    /// Re-validate all fields inline. Updates error states and returns `true` if valid.
+    pub fn validate(&mut self) -> bool {
+        self.accent_error = None;
+        self.text_error = None;
+        self.shortcut_errors.clear();
+        self.naming_error = None;
+        self.concurrency_error = None;
+        self.history_limit_error = None;
+        self.is_valid = true;
+
+        // Accent color format
+        let parsed_accent = HexColor::parse(self.accent_color.trim());
+        if parsed_accent.is_none() {
+            self.accent_error = Some("Accent color must be a valid hex code like #3157D5".into());
+            self.is_valid = false;
+        }
+
+        // Text color format
+        let parsed_text = HexColor::parse(self.text_color.trim());
+        if parsed_text.is_none() {
+            self.text_error = Some("Text color must be a valid hex code like #171A23".into());
+            self.is_valid = false;
+        }
+
+        // Contrast validation when both colors parse (for explicit Light or Dark themes)
+        if let (Some(accent), Some(text)) = (&parsed_accent, &parsed_text) {
+            let surface_hex = match self.theme {
+                ThemeMode::Light => Some("#F7F8FC"),
+                ThemeMode::Dark => Some("#17191F"),
+                ThemeMode::System => None,
+            };
+            if let Some(surf_hex) = surface_hex
+                && let Some(surface) = HexColor::parse(surf_hex)
+            {
+                let accent_surface_ratio = accent.contrast_ratio(&surface);
+                let text_surface_ratio = text.contrast_ratio(&surface);
+
+                if accent_surface_ratio < MIN_CONTRAST_LARGE {
+                    self.accent_error = Some(format!(
+                        "Accent contrast {accent_surface_ratio:.1}:1 on surface is below 3.0:1 minimum for controls"
+                    ));
+                    self.is_valid = false;
+                }
+
+                if text_surface_ratio < MIN_CONTRAST_NORMAL {
+                    self.text_error = Some(format!(
+                        "Text contrast {text_surface_ratio:.1}:1 on surface is below 4.5:1 minimum for normal text"
+                    ));
+                    self.is_valid = false;
+                }
+            }
+        }
+
+        // Shortcut accelerator format and non-empty check
+        let shortcuts_to_check = [
+            ("Open wheel", &self.shortcut_wheel),
+            ("Open files", &self.shortcut_open),
+            ("Repeat last action", &self.shortcut_repeat),
+            ("Settings", &self.shortcut_settings),
+            ("Cancel", &self.shortcut_cancel),
+        ];
+
+        let mut parsed_shortcuts: Vec<Option<ParsedAccelerator>> =
+            Vec::with_capacity(shortcuts_to_check.len());
+
+        for (name, accel) in &shortcuts_to_check {
+            let trimmed = accel.trim();
+            if trimmed.is_empty() {
+                self.shortcut_errors
+                    .push(format!("{name}: shortcut cannot be empty"));
+                self.is_valid = false;
+                parsed_shortcuts.push(None);
+            } else if let Some(parsed) = parse_accelerator(trimmed) {
+                parsed_shortcuts.push(Some(parsed));
+            } else {
+                self.shortcut_errors.push(format!(
+                    "{name}: \"{trimmed}\" is not a valid accelerator (use format like <Ctrl>o, <Alt>w, Space, Escape)"
+                ));
+                self.is_valid = false;
+                parsed_shortcuts.push(None);
+            }
+        }
+
+        // Conflict check among the 5 shortcuts
+        for i in 0..shortcuts_to_check.len() {
+            for j in (i + 1)..shortcuts_to_check.len() {
+                let (name_a, accel_a) = shortcuts_to_check[i];
+                let (name_b, accel_b) = shortcuts_to_check[j];
+                let t_a = accel_a.trim();
+                let t_b = accel_b.trim();
+                if t_a.is_empty() || t_b.is_empty() {
+                    continue;
+                }
+
+                let is_duplicate = match (&parsed_shortcuts[i], &parsed_shortcuts[j]) {
+                    (Some(p_a), Some(p_b)) => p_a == p_b,
+                    _ => t_a.eq_ignore_ascii_case(t_b),
+                };
+
+                if is_duplicate {
+                    self.shortcut_errors.push(format!(
+                        "Shortcut \"{t_a}\" is bound to both \"{name_a}\" and \"{name_b}\""
+                    ));
+                    self.is_valid = false;
+                }
+            }
+        }
+
+        // Conflict check against other shortcuts in the map
+        let mut other_shortcuts_sorted: Vec<_> = self.other_shortcuts.iter().collect();
+        other_shortcuts_sorted.sort_by_key(|(k, _)| *k);
+
+        for (i, (name, accel)) in shortcuts_to_check.iter().enumerate() {
+            let t = accel.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let parsed_a = &parsed_shortcuts[i];
+            for (other_name, other_accel) in &other_shortcuts_sorted {
+                let other_t = other_accel.trim();
+                if other_t.is_empty() {
+                    continue;
+                }
+                let is_duplicate = match (parsed_a, parse_accelerator(other_t)) {
+                    (Some(p_a), Some(p_b)) => *p_a == p_b,
+                    _ => t.eq_ignore_ascii_case(other_t),
+                };
+                if is_duplicate {
+                    self.shortcut_errors.push(format!(
+                        "Shortcut \"{t}\" is bound to both \"{name}\" and \"{other_name}\""
+                    ));
+                    self.is_valid = false;
+                }
+            }
+        }
+
+        // Naming template validation
+        let trimmed_template = self.naming_template.trim();
+        if trimmed_template.is_empty() || !trimmed_template.contains("{name}") {
+            self.naming_error =
+                Some("Naming template must be non-empty and contain \"{name}\"".into());
+            self.is_valid = false;
+        }
+
+        // Concurrency validation
+        if self.concurrency < 1 || self.concurrency > 64 {
+            self.concurrency_error =
+                Some(format!("Concurrency {} is outside 1–64", self.concurrency));
+            self.is_valid = false;
+        }
+
+        // History limit validation
+        if self.history_limit < 1 || self.history_limit > 100_000 {
+            self.history_limit_error = Some(format!(
+                "History limit {} is outside 1–100,000",
+                self.history_limit
+            ));
+            self.is_valid = false;
+        }
+
+        self.is_valid
+    }
+}
+
+// ── Live Preview Helpers ────────────────────────────────────────────
+
+/// Apply theme color scheme and CSS overrides for accent and text colors.
+fn apply_preview(
+    theme: ThemeMode,
+    accent: Option<&HexColor>,
+    text: Option<&HexColor>,
+    provider: &gtk::CssProvider,
+) {
+    let manager = adw::StyleManager::default();
+    match theme {
+        ThemeMode::Light => {
+            manager.set_color_scheme(adw::ColorScheme::ForceLight);
+            if let (Some(a), Some(t)) = (accent, text) {
+                let css = format!(
+                    "@define-color accent_color #{:02X}{:02X}{:02X};\n\
+                     @define-color accent_bg_color #{:02X}{:02X}{:02X};\n\
+                     @define-color window_fg_color #{:02X}{:02X}{:02X};",
+                    a.r, a.g, a.b, a.r, a.g, a.b, t.r, t.g, t.b,
+                );
+                provider.load_from_string(&css);
+            }
+        }
+        ThemeMode::Dark => {
+            manager.set_color_scheme(adw::ColorScheme::ForceDark);
+            if let (Some(a), Some(t)) = (accent, text) {
+                let css = format!(
+                    "@define-color accent_color #{:02X}{:02X}{:02X};\n\
+                     @define-color accent_bg_color #{:02X}{:02X}{:02X};\n\
+                     @define-color window_fg_color #{:02X}{:02X}{:02X};",
+                    a.r, a.g, a.b, a.r, a.g, a.b, t.r, t.g, t.b,
+                );
+                provider.load_from_string(&css);
+            }
+        }
+        ThemeMode::System => {
+            manager.set_color_scheme(adw::ColorScheme::Default);
+            provider.load_from_string("");
+        }
+    }
+}
+
+/// Restore original theme and color preview state.
+fn restore_preview(original: &Settings, provider: &gtk::CssProvider) {
+    apply_preview(
+        original.theme,
+        Some(&original.accent_color),
+        Some(&original.text_color),
+        provider,
+    );
+}
+
+/// Recursively find an [`adw::HeaderBar`] inside a widget hierarchy.
+fn find_header_bar(widget: &gtk::Widget) -> Option<adw::HeaderBar> {
+    if let Ok(hb) = widget.clone().downcast::<adw::HeaderBar>() {
+        return Some(hb);
+    }
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        if let Some(hb) = find_header_bar(&c) {
+            return Some(hb);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+// ── Public API ──────────────────────────────────────────────────────
+
+/// Present a preferences window with every persisted setting editable.
+///
+/// * Live previews theme and color changes on the running application.
+/// * Validates accent/text contrast and shortcut conflicts inline.
+/// * Disables save when any validation error exists, showing a corrective message.
+/// * Restores the original preview state on cancel or window close without save.
+/// * Invokes `on_save` only with a complete, validated [`Settings`].
+pub fn present_settings(
+    parent: &adw::ApplicationWindow,
+    current: Settings,
+    on_save: impl Fn(Settings) + 'static,
+) {
+    let state = Rc::new(RefCell::new(SettingsState::from_settings(&current)));
+    let original_for_cancel = current.clone();
+    let saved = Rc::new(Cell::new(false));
+    let on_save = Rc::new(on_save);
+
+    // CSS provider for live color preview
+    let css_provider = gtk::CssProvider::new();
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &css_provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+        );
+    }
+
+    // ── Window ──────────────────────────────────────────────────────
+    let window = adw::PreferencesWindow::builder()
+        .title("Preferences")
+        .transient_for(parent)
+        .modal(true)
+        .search_enabled(true)
+        .default_width(620)
+        .default_height(720)
+        .build();
+
+    // ── Action Buttons ──────────────────────────────────────────────
+    let cancel_btn = gtk::Button::builder()
+        .label("Cancel")
+        .tooltip_text("Discard changes and close")
+        .can_focus(true)
+        .build();
+
+    let save_btn = gtk::Button::builder()
+        .label("Save")
+        .tooltip_text("Save settings")
+        .css_classes(["suggested-action", "pill"])
+        .can_focus(true)
+        .build();
+
+    // ── Page 1: Appearance ──────────────────────────────────────────
+    let appearance_page = adw::PreferencesPage::builder()
+        .title("Appearance")
+        .icon_name("preferences-desktop-appearance-symbolic")
+        .build();
+
+    // Validation summary banner
+    let validation_group = adw::PreferencesGroup::new();
+    let validation_label = gtk::Label::builder()
+        .css_classes(["error"])
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .build();
+    validation_group.add(&validation_label);
+    appearance_page.add(&validation_group);
+
+    // Theme mode group
+    let theme_group = adw::PreferencesGroup::builder().title("Theme").build();
+
+    let theme_row = adw::ComboRow::builder()
+        .title("Color scheme")
+        .subtitle("Select system, light, or dark appearance")
+        .can_focus(true)
+        .build();
+    let theme_model = gtk::StringList::new(&["System", "Light", "Dark"]);
+    theme_row.set_model(Some(&theme_model));
+    theme_row.set_selected(match current.theme {
+        ThemeMode::System => 0,
+        ThemeMode::Light => 1,
+        ThemeMode::Dark => 2,
+    });
+    theme_group.add(&theme_row);
+    appearance_page.add(&theme_group);
+
+    // Colors group
+    let color_group = adw::PreferencesGroup::builder()
+        .title("Colors")
+        .description(
+            "Custom accent and text colors in #RRGGBB hex format. Validated for WCAG AA contrast.",
+        )
+        .build();
+
+    let accent_row = adw::EntryRow::builder()
+        .title("Accent color")
+        .text(current.accent_color.to_string())
+        .can_focus(true)
+        .build();
+    color_group.add(&accent_row);
+
+    let accent_error_label = gtk::Label::builder()
+        .css_classes(["error"])
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .build();
+    color_group.add(&accent_error_label);
+
+    let text_color_row = adw::EntryRow::builder()
+        .title("Text color")
+        .text(current.text_color.to_string())
+        .can_focus(true)
+        .build();
+    color_group.add(&text_color_row);
+
+    let text_error_label = gtk::Label::builder()
+        .css_classes(["error"])
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .build();
+    color_group.add(&text_error_label);
+
+    let contrast_info_label = gtk::Label::builder()
+        .css_classes(["caption", "dim-label"])
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    color_group.add(&contrast_info_label);
+    appearance_page.add(&color_group);
+
+    // Motion group
+    let motion_group = adw::PreferencesGroup::builder().title("Motion").build();
+
+    let animations_row = adw::SwitchRow::builder()
+        .title("Animations")
+        .subtitle("Enable smooth transitions and wheel motion")
+        .active(current.animations_enabled)
+        .can_focus(true)
+        .build();
+    motion_group.add(&animations_row);
+    appearance_page.add(&motion_group);
+
+    // ── Page 2: Input & Shortcuts ───────────────────────────────────
+    let input_page = adw::PreferencesPage::builder()
+        .title("Input")
+        .icon_name("input-keyboard-symbolic")
+        .build();
+
+    // Wheel mode group
+    let wheel_group = adw::PreferencesGroup::builder()
+        .title("Wheel Activation")
+        .build();
+
+    let wheel_mode_row = adw::ComboRow::builder()
+        .title("Activation mode")
+        .subtitle("Hold commits on shortcut release; Toggle commits on click or Enter")
+        .can_focus(true)
+        .build();
+    let wheel_mode_model = gtk::StringList::new(&["Hold", "Toggle"]);
+    wheel_mode_row.set_model(Some(&wheel_mode_model));
+    wheel_mode_row.set_selected(match current.wheel_mode {
+        WheelMode::Hold => 0,
+        WheelMode::Toggle => 1,
+    });
+    wheel_group.add(&wheel_mode_row);
+    input_page.add(&wheel_group);
+
+    // Shortcuts group
+    let shortcut_group = adw::PreferencesGroup::builder()
+        .title("Keyboard Shortcuts")
+        .description("GTK accelerator format (e.g. <Ctrl>o, <Alt>w, Space, Escape)")
+        .build();
+
+    let state_borrow = state.borrow();
+    let shortcut_wheel_row = adw::EntryRow::builder()
+        .title("Open wheel")
+        .text(&state_borrow.shortcut_wheel)
+        .can_focus(true)
+        .build();
+    shortcut_group.add(&shortcut_wheel_row);
+
+    let shortcut_open_row = adw::EntryRow::builder()
+        .title("Open files")
+        .text(&state_borrow.shortcut_open)
+        .can_focus(true)
+        .build();
+    shortcut_group.add(&shortcut_open_row);
+
+    let shortcut_repeat_row = adw::EntryRow::builder()
+        .title("Repeat last action")
+        .text(&state_borrow.shortcut_repeat)
+        .can_focus(true)
+        .build();
+    shortcut_group.add(&shortcut_repeat_row);
+
+    let shortcut_settings_row = adw::EntryRow::builder()
+        .title("Settings")
+        .text(&state_borrow.shortcut_settings)
+        .can_focus(true)
+        .build();
+    shortcut_group.add(&shortcut_settings_row);
+
+    let shortcut_cancel_row = adw::EntryRow::builder()
+        .title("Cancel")
+        .text(&state_borrow.shortcut_cancel)
+        .can_focus(true)
+        .build();
+    shortcut_group.add(&shortcut_cancel_row);
+    drop(state_borrow);
+
+    let shortcut_error_label = gtk::Label::builder()
+        .css_classes(["error"])
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .build();
+    shortcut_group.add(&shortcut_error_label);
+    input_page.add(&shortcut_group);
+
+    // ── Page 3: Output & Processing ─────────────────────────────────
+    let output_page = adw::PreferencesPage::builder()
+        .title("Output & Processing")
+        .icon_name("folder-symbolic")
+        .build();
+
+    // Output files group
+    let output_group = adw::PreferencesGroup::builder()
+        .title("Output Files")
+        .description("Leave output directory empty to write beside original files; naming template must contain {name}")
+        .build();
+
+    let output_dir_row = adw::EntryRow::builder()
+        .title("Output directory")
+        .tooltip_text("Leave empty to write beside original files")
+        .text(&current.output_directory)
+        .can_focus(true)
+        .build();
+    output_group.add(&output_dir_row);
+
+    let output_naming_row = adw::EntryRow::builder()
+        .title("Output file naming template")
+        .tooltip_text("Pattern for output filenames; must contain {name}")
+        .text(&current.naming_template)
+        .can_focus(true)
+        .build();
+    output_group.add(&output_naming_row);
+
+    let naming_error_label = gtk::Label::builder()
+        .css_classes(["error"])
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .build();
+    output_group.add(&naming_error_label);
+
+    let collision_row = adw::ComboRow::builder()
+        .title("File collision policy")
+        .subtitle("What to do when an output file already exists")
+        .can_focus(true)
+        .build();
+    let collision_model =
+        gtk::StringList::new(&["Rename (append number)", "Skip file", "Ask user"]);
+    collision_row.set_model(Some(&collision_model));
+    collision_row.set_selected(match current.collision_policy {
+        CollisionPolicy::Rename => 0,
+        CollisionPolicy::Skip => 1,
+        CollisionPolicy::Ask => 2,
+    });
+    output_group.add(&collision_row);
+    output_page.add(&output_group);
+
+    // Processing group
+    let processing_group = adw::PreferencesGroup::builder().title("Processing").build();
+
+    let compression_row = adw::ComboRow::builder()
+        .title("Compression preset")
+        .subtitle("Balance between execution speed and file size")
+        .can_focus(true)
+        .build();
+    let compression_model = gtk::StringList::new(&["Fast", "Balanced", "Maximum"]);
+    compression_row.set_model(Some(&compression_model));
+    compression_row.set_selected(match current.compression_preset {
+        CompressionPreset::Fast => 0,
+        CompressionPreset::Balanced => 1,
+        CompressionPreset::Max => 2,
+    });
+    processing_group.add(&compression_row);
+
+    let concurrency_row = adw::SpinRow::builder()
+        .title("Concurrency")
+        .subtitle("Maximum parallel worker tasks (1–64)")
+        .can_focus(true)
+        .build();
+    let concurrency_adj =
+        gtk::Adjustment::new(current.concurrency as f64, 1.0, 64.0, 1.0, 4.0, 0.0);
+    concurrency_row.set_adjustment(Some(&concurrency_adj));
+    processing_group.add(&concurrency_row);
+    output_page.add(&processing_group);
+
+    // History and notifications group
+    let data_group = adw::PreferencesGroup::builder()
+        .title("History & Notifications")
+        .build();
+
+    let history_row = adw::SwitchRow::builder()
+        .title("Keep operation history")
+        .subtitle("Record completed operations locally for audit and repeat")
+        .active(current.history_enabled)
+        .can_focus(true)
+        .build();
+    data_group.add(&history_row);
+
+    let history_limit_row = adw::SpinRow::builder()
+        .title("History limit")
+        .subtitle("Maximum history entries to retain (1–100,000)")
+        .can_focus(true)
+        .build();
+    let history_limit_adj = gtk::Adjustment::new(
+        current.history_limit as f64,
+        1.0,
+        100_000.0,
+        100.0,
+        1_000.0,
+        0.0,
+    );
+    history_limit_row.set_adjustment(Some(&history_limit_adj));
+    data_group.add(&history_limit_row);
+
+    let notifications_row = adw::SwitchRow::builder()
+        .title("Desktop notifications")
+        .subtitle("Notify when background tasks complete")
+        .active(current.notifications_enabled)
+        .can_focus(true)
+        .build();
+    data_group.add(&notifications_row);
+    output_page.add(&data_group);
+
+    // ── Add pages ───────────────────────────────────────────────────
+    window.add(&appearance_page);
+    window.add(&input_page);
+    window.add(&output_page);
+
+    // ── Header bar button placement ─────────────────────────────────
+    if let Some(header) = find_header_bar(window.upcast_ref()) {
+        header.pack_start(&cancel_btn);
+        header.pack_end(&save_btn);
+    } else {
+        // Fallback: append Save/Cancel group to appearance page
+        let save_group = adw::PreferencesGroup::new();
+        let save_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(12)
+            .halign(gtk::Align::End)
+            .margin_top(12)
+            .margin_bottom(12)
+            .build();
+        save_box.append(&cancel_btn);
+        save_box.append(&save_btn);
+        save_group.add(&save_box);
+        appearance_page.add(&save_group);
+    }
+
+    // ── Struct for UI callbacks ─────────────────────────────────────
+    struct Widgets {
+        theme_row: adw::ComboRow,
+        accent_row: adw::EntryRow,
+        accent_error_label: gtk::Label,
+        text_color_row: adw::EntryRow,
+        text_error_label: gtk::Label,
+        contrast_info_label: gtk::Label,
+        animations_row: adw::SwitchRow,
+        wheel_mode_row: adw::ComboRow,
+        shortcut_wheel_row: adw::EntryRow,
+        shortcut_open_row: adw::EntryRow,
+        shortcut_repeat_row: adw::EntryRow,
+        shortcut_settings_row: adw::EntryRow,
+        shortcut_cancel_row: adw::EntryRow,
+        shortcut_error_label: gtk::Label,
+        output_dir_row: adw::EntryRow,
+        output_naming_row: adw::EntryRow,
+        naming_error_label: gtk::Label,
+        collision_row: adw::ComboRow,
+        compression_row: adw::ComboRow,
+        concurrency_row: adw::SpinRow,
+        history_row: adw::SwitchRow,
+        history_limit_row: adw::SpinRow,
+        notifications_row: adw::SwitchRow,
+        save_btn: gtk::Button,
+        validation_label: gtk::Label,
+    }
+
+    let widgets = Rc::new(Widgets {
+        theme_row: theme_row.clone(),
+        accent_row: accent_row.clone(),
+        accent_error_label: accent_error_label.clone(),
+        text_color_row: text_color_row.clone(),
+        text_error_label: text_error_label.clone(),
+        contrast_info_label: contrast_info_label.clone(),
+        animations_row: animations_row.clone(),
+        wheel_mode_row: wheel_mode_row.clone(),
+        shortcut_wheel_row: shortcut_wheel_row.clone(),
+        shortcut_open_row: shortcut_open_row.clone(),
+        shortcut_repeat_row: shortcut_repeat_row.clone(),
+        shortcut_settings_row: shortcut_settings_row.clone(),
+        shortcut_cancel_row: shortcut_cancel_row.clone(),
+        shortcut_error_label: shortcut_error_label.clone(),
+        output_dir_row: output_dir_row.clone(),
+        output_naming_row: output_naming_row.clone(),
+        naming_error_label: naming_error_label.clone(),
+        collision_row: collision_row.clone(),
+        compression_row: compression_row.clone(),
+        concurrency_row: concurrency_row.clone(),
+        history_row: history_row.clone(),
+        history_limit_row: history_limit_row.clone(),
+        notifications_row: notifications_row.clone(),
+        save_btn: save_btn.clone(),
+        validation_label: validation_label.clone(),
+    });
+
+    // ── Sync & Validate ─────────────────────────────────────────────
+    let sync_and_validate = {
+        let state = Rc::clone(&state);
+        let widgets = Rc::clone(&widgets);
+        let provider = css_provider.clone();
+
+        move || {
+            let mut s = state.borrow_mut();
+
+            // Pull values from widgets
+            s.theme = match widgets.theme_row.selected() {
+                0 => ThemeMode::System,
+                1 => ThemeMode::Light,
+                2 => ThemeMode::Dark,
+                _ => ThemeMode::System,
+            };
+            s.accent_color = widgets.accent_row.text().to_string();
+            s.text_color = widgets.text_color_row.text().to_string();
+            s.animations_enabled = widgets.animations_row.is_active();
+
+            s.wheel_mode = match widgets.wheel_mode_row.selected() {
+                0 => WheelMode::Hold,
+                1 => WheelMode::Toggle,
+                _ => WheelMode::Hold,
+            };
+
+            s.shortcut_wheel = widgets.shortcut_wheel_row.text().to_string();
+            s.shortcut_open = widgets.shortcut_open_row.text().to_string();
+            s.shortcut_repeat = widgets.shortcut_repeat_row.text().to_string();
+            s.shortcut_settings = widgets.shortcut_settings_row.text().to_string();
+            s.shortcut_cancel = widgets.shortcut_cancel_row.text().to_string();
+
+            s.output_directory = widgets.output_dir_row.text().to_string();
+            s.naming_template = widgets.output_naming_row.text().to_string();
+
+            s.collision_policy = match widgets.collision_row.selected() {
+                0 => CollisionPolicy::Rename,
+                1 => CollisionPolicy::Skip,
+                2 => CollisionPolicy::Ask,
+                _ => CollisionPolicy::Rename,
+            };
+
+            s.compression_preset = match widgets.compression_row.selected() {
+                0 => CompressionPreset::Fast,
+                1 => CompressionPreset::Balanced,
+                2 => CompressionPreset::Max,
+                _ => CompressionPreset::Balanced,
+            };
+
+            s.concurrency = widgets.concurrency_row.value() as u32;
+            s.history_enabled = widgets.history_row.is_active();
+            s.history_limit = widgets.history_limit_row.value() as u32;
+            s.notifications_enabled = widgets.notifications_row.is_active();
+
+            // Validate
+            let valid = s.validate();
+
+            // Inline error display: Accent
+            if let Some(msg) = &s.accent_error {
+                widgets.accent_error_label.set_text(msg);
+                widgets.accent_error_label.set_visible(true);
+                widgets.accent_row.add_css_class("error");
+            } else {
+                widgets.accent_error_label.set_visible(false);
+                widgets.accent_row.remove_css_class("error");
+            }
+
+            // Inline error display: Text
+            if let Some(msg) = &s.text_error {
+                widgets.text_error_label.set_text(msg);
+                widgets.text_error_label.set_visible(true);
+                widgets.text_color_row.add_css_class("error");
+            } else {
+                widgets.text_error_label.set_visible(false);
+                widgets.text_color_row.remove_css_class("error");
+            }
+
+            // Contrast info display
+            let parsed_accent = HexColor::parse(s.accent_color.trim());
+            let parsed_text = HexColor::parse(s.text_color.trim());
+            if let ThemeMode::System = s.theme {
+                widgets
+                    .contrast_info_label
+                    .set_text("System theme uses native platform colors; custom colors apply only to Light or Dark modes.");
+            } else if let (Some(a), Some(t)) = (&parsed_accent, &parsed_text) {
+                let surface_hex = match s.theme {
+                    ThemeMode::Light => "#F7F8FC",
+                    ThemeMode::Dark => "#17191F",
+                    ThemeMode::System => "#17191F",
+                };
+                if let Some(surf) = HexColor::parse(surface_hex) {
+                    let a_ratio = a.contrast_ratio(&surf);
+                    let t_ratio = t.contrast_ratio(&surf);
+                    widgets.contrast_info_label.set_text(&format!(
+                        "Contrast on surface: Accent {a_ratio:.1}:1 (min 3:1), Text {t_ratio:.1}:1 (min 4.5:1)"
+                    ));
+                }
+            } else {
+                widgets.contrast_info_label.set_text("");
+            }
+
+            // Inline error display: Shortcuts
+            if s.shortcut_errors.is_empty() {
+                widgets.shortcut_error_label.set_visible(false);
+                widgets.shortcut_wheel_row.remove_css_class("error");
+                widgets.shortcut_open_row.remove_css_class("error");
+                widgets.shortcut_repeat_row.remove_css_class("error");
+                widgets.shortcut_settings_row.remove_css_class("error");
+                widgets.shortcut_cancel_row.remove_css_class("error");
+            } else {
+                widgets
+                    .shortcut_error_label
+                    .set_text(&s.shortcut_errors.join("\n"));
+                widgets.shortcut_error_label.set_visible(true);
+            }
+
+            // Inline error display: Naming template
+            if let Some(msg) = &s.naming_error {
+                widgets.naming_error_label.set_text(msg);
+                widgets.naming_error_label.set_visible(true);
+                widgets.output_naming_row.add_css_class("error");
+            } else {
+                widgets.naming_error_label.set_visible(false);
+                widgets.output_naming_row.remove_css_class("error");
+            }
+
+            // Summary banner & Save sensitivity
+            if valid {
+                widgets.validation_label.set_visible(false);
+                widgets.save_btn.set_sensitive(true);
+            } else {
+                let mut msgs: Vec<String> = Vec::new();
+                if let Some(msg) = &s.accent_error {
+                    msgs.push(msg.clone());
+                }
+                if let Some(msg) = &s.text_error {
+                    msgs.push(msg.clone());
+                }
+                if !s.shortcut_errors.is_empty() {
+                    msgs.push(s.shortcut_errors.join("; "));
+                }
+                if let Some(msg) = &s.naming_error {
+                    msgs.push(msg.clone());
+                }
+                if let Some(msg) = &s.concurrency_error {
+                    msgs.push(msg.clone());
+                }
+                if let Some(msg) = &s.history_limit_error {
+                    msgs.push(msg.clone());
+                }
+                widgets
+                    .validation_label
+                    .set_text(&format!("Cannot save: {}", msgs.join(" • ")));
+                widgets.validation_label.set_visible(true);
+                widgets.save_btn.set_sensitive(false);
+            }
+
+            // Live preview
+            apply_preview(
+                s.theme,
+                parsed_accent.as_ref(),
+                parsed_text.as_ref(),
+                &provider,
+            );
+        }
+    };
+
+    let sync_fn = Rc::new(sync_and_validate);
+
+    // ── Signal Connections ──────────────────────────────────────────
+    {
+        let f = Rc::clone(&sync_fn);
+        theme_row.connect_selected_notify(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        accent_row.connect_changed(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        text_color_row.connect_changed(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        animations_row.connect_active_notify(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        wheel_mode_row.connect_selected_notify(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        shortcut_wheel_row.connect_changed(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        shortcut_open_row.connect_changed(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        shortcut_repeat_row.connect_changed(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        shortcut_settings_row.connect_changed(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        shortcut_cancel_row.connect_changed(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        output_dir_row.connect_changed(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        output_naming_row.connect_changed(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        collision_row.connect_selected_notify(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        compression_row.connect_selected_notify(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        concurrency_adj.connect_value_changed(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        history_row.connect_active_notify(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        history_limit_adj.connect_value_changed(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        notifications_row.connect_active_notify(move |_| f());
+    }
+
+    // ── Save Button ─────────────────────────────────────────────────
+    {
+        let state = Rc::clone(&state);
+        let saved = Rc::clone(&saved);
+        let on_save = Rc::clone(&on_save);
+        let win = window.clone();
+        save_btn.connect_clicked(move |_| {
+            let s = state.borrow();
+            if s.is_valid
+                && let Ok(settings) = s.to_settings()
+            {
+                saved.set(true);
+                on_save(settings);
+                win.close();
+            }
+        });
+    }
+
+    // ── Cancel Button ───────────────────────────────────────────────
+    {
+        let original = original_for_cancel.clone();
+        let provider = css_provider.clone();
+        let win = window.clone();
+        cancel_btn.connect_clicked(move |_| {
+            restore_preview(&original, &provider);
+            win.close();
+        });
+    }
+
+    // ── Close Request (Escape / WM close) ───────────────────────────
+    {
+        let original = original_for_cancel;
+        let provider = css_provider.clone();
+        let saved = Rc::clone(&saved);
+        window.connect_close_request(move |_| {
+            if !saved.get() {
+                restore_preview(&original, &provider);
+            }
+            gtk::glib::Propagation::Proceed
+        });
+    }
+
+    // Initial validation and preview application
+    (sync_fn)();
+
+    // Present preferences dialog
+    window.present();
+}
+
+// ── Tests ───────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hex_colors() {
+        assert_eq!(
+            HexColor::parse("#FFFFFF"),
+            Some(HexColor {
+                r: 255,
+                g: 255,
+                b: 255
+            })
+        );
+        assert_eq!(
+            HexColor::parse("#3157D5"),
+            Some(HexColor {
+                r: 0x31,
+                g: 0x57,
+                b: 0xD5
+            })
+        );
+        assert_eq!(
+            HexColor::parse("#171A23"),
+            Some(HexColor {
+                r: 0x17,
+                g: 0x1A,
+                b: 0x23
+            })
+        );
+        assert!(HexColor::parse("").is_none());
+        assert!(HexColor::parse("nothex").is_none());
+        assert!(HexColor::parse("#12345").is_none());
+    }
+
+    #[test]
+    fn contrast_calculation() {
+        let white = HexColor {
+            r: 255,
+            g: 255,
+            b: 255,
+        };
+        let black = HexColor { r: 0, g: 0, b: 0 };
+        let ratio = white.contrast_ratio(&black);
+        assert!((ratio - 21.0).abs() < 0.1);
+
+        let same = HexColor {
+            r: 0x31,
+            g: 0x57,
+            b: 0xD5,
+        };
+        assert!((same.contrast_ratio(&same) - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn roundtrip_settings_through_state() {
+        let mut shortcuts: HashMap<String, String> = HashMap::new();
+        shortcuts.insert("wheel".into(), "<Alt>w".into());
+        shortcuts.insert("open".into(), "<Control>o".into());
+        shortcuts.insert("repeat".into(), "<Control>r".into());
+        shortcuts.insert("settings".into(), "<Control>comma".into());
+        shortcuts.insert("cancel".into(), "Escape".into());
+        shortcuts.insert("quit".into(), "<Control>q".into());
+
+        let original = Settings {
+            theme: ThemeMode::Dark,
+            accent_color: HexColor {
+                r: 0x6D,
+                g: 0x8B,
+                b: 0xFF,
+            },
+            text_color: HexColor {
+                r: 0xF5,
+                g: 0xF6,
+                b: 0xFA,
+            },
+            wheel_mode: WheelMode::Toggle,
+            shortcuts,
+            output_directory: "/tmp/processed".into(),
+            naming_template: "{name}_output".into(),
+            collision_policy: CollisionPolicy::Skip,
+            compression_preset: CompressionPreset::Max,
+            concurrency: 8,
+            animations_enabled: false,
+            history_enabled: false,
+            history_limit: 50_000,
+            notifications_enabled: false,
+        };
+
+        let state = SettingsState::from_settings(&original);
+        let recovered = state.to_settings().expect("conversion to Settings");
+
+        assert_eq!(recovered.theme, original.theme);
+        assert_eq!(recovered.accent_color, original.accent_color);
+        assert_eq!(recovered.text_color, original.text_color);
+        assert_eq!(recovered.wheel_mode, original.wheel_mode);
+        assert_eq!(recovered.shortcuts, original.shortcuts);
+        assert_eq!(recovered.output_directory, original.output_directory);
+        assert_eq!(recovered.naming_template, original.naming_template);
+        assert_eq!(recovered.collision_policy, original.collision_policy);
+        assert_eq!(recovered.compression_preset, original.compression_preset);
+        assert_eq!(recovered.concurrency, original.concurrency);
+        assert_eq!(recovered.animations_enabled, original.animations_enabled);
+        assert_eq!(recovered.history_enabled, original.history_enabled);
+        assert_eq!(recovered.history_limit, original.history_limit);
+        assert_eq!(
+            recovered.notifications_enabled,
+            original.notifications_enabled
+        );
+    }
+
+    #[test]
+    fn validation_accepts_valid_settings() {
+        let mut shortcuts: HashMap<String, String> = HashMap::new();
+        shortcuts.insert("wheel".into(), "<Alt>w".into());
+        shortcuts.insert("open".into(), "<Control>o".into());
+        shortcuts.insert("repeat".into(), "<Control>r".into());
+        shortcuts.insert("settings".into(), "<Control>comma".into());
+        shortcuts.insert("cancel".into(), "Escape".into());
+
+        let valid = Settings {
+            theme: ThemeMode::Dark,
+            accent_color: HexColor {
+                r: 0x6D,
+                g: 0x8B,
+                b: 0xFF,
+            },
+            text_color: HexColor {
+                r: 0xF5,
+                g: 0xF6,
+                b: 0xFA,
+            },
+            wheel_mode: WheelMode::Hold,
+            shortcuts,
+            output_directory: String::new(),
+            naming_template: "{name}".into(),
+            collision_policy: CollisionPolicy::Rename,
+            compression_preset: CompressionPreset::Balanced,
+            concurrency: 4,
+            animations_enabled: true,
+            history_enabled: true,
+            history_limit: 1000,
+            notifications_enabled: true,
+        };
+
+        let mut state = SettingsState::from_settings(&valid);
+        assert!(state.validate());
+        assert!(state.is_valid);
+        assert!(state.accent_error.is_none());
+        assert!(state.text_error.is_none());
+        assert!(state.shortcut_errors.is_empty());
+        assert!(state.naming_error.is_none());
+        assert!(state.concurrency_error.is_none());
+        assert!(state.history_limit_error.is_none());
+    }
+
+    #[test]
+    fn validation_rejects_invalid_hex() {
+        let mut shortcuts: HashMap<String, String> = HashMap::new();
+        shortcuts.insert("wheel".into(), "space".into());
+
+        let mut state = SettingsState::from_settings(&Settings::default());
+        state.accent_color = "not-a-color".into();
+        assert!(!state.validate());
+        assert!(state.accent_error.is_some());
+        assert!(
+            state
+                .accent_error
+                .as_ref()
+                .unwrap()
+                .contains("valid hex code")
+        );
+    }
+
+    #[test]
+    fn validation_rejects_low_contrast_accent() {
+        let mut state = SettingsState::from_settings(&Settings::default());
+        state.theme = ThemeMode::Light;
+        // Near-surface color (#F7F8FC) → contrast near 1.0 < 3.0
+        state.accent_color = "#F6F7FB".into();
+        assert!(!state.validate());
+        assert!(state.accent_error.is_some());
+        assert!(state.accent_error.as_ref().unwrap().contains("below 3.0:1"));
+    }
+
+    #[test]
+    fn validation_rejects_low_contrast_text() {
+        let mut state = SettingsState::from_settings(&Settings::default());
+        state.theme = ThemeMode::Light;
+        // Very light text on light surface → contrast < 4.5
+        state.text_color = "#E0E0E0".into();
+        assert!(!state.validate());
+        assert!(state.text_error.is_some());
+        assert!(state.text_error.as_ref().unwrap().contains("below 4.5:1"));
+    }
+
+    #[test]
+    fn validation_system_theme_ignores_stored_custom_colors() {
+        let mut state = SettingsState::from_settings(&Settings::default());
+        assert_eq!(state.theme, ThemeMode::System);
+        state.accent_color = "#F6F7FB".into();
+        state.text_color = "#E0E0E0".into();
+        assert!(state.validate());
+        assert!(state.accent_error.is_none());
+        assert!(state.text_error.is_none());
+    }
+
+    #[test]
+    fn validation_rejects_duplicate_shortcuts() {
+        let mut state = SettingsState::from_settings(&Settings::default());
+        state.shortcut_wheel = "<Control>o".into();
+        state.shortcut_open = "<Control>o".into();
+        assert!(!state.validate());
+        assert!(!state.shortcut_errors.is_empty());
+        assert!(state.shortcut_errors[0].contains("Open wheel"));
+        assert!(state.shortcut_errors[0].contains("Open files"));
+    }
+
+    #[test]
+    fn validation_rejects_invalid_accelerator() {
+        let mut state = SettingsState::from_settings(&Settings::default());
+        state.shortcut_wheel = "<InvalidModifiers>xyz".into();
+        assert!(!state.validate());
+        assert!(!state.shortcut_errors.is_empty());
+        assert!(state.shortcut_errors[0].contains("not a valid accelerator"));
+    }
+
+    #[test]
+    fn validation_rejects_empty_shortcut() {
+        let mut state = SettingsState::from_settings(&Settings::default());
+        state.shortcut_settings = "".into();
+        assert!(!state.validate());
+        assert!(!state.shortcut_errors.is_empty());
+        assert!(state.shortcut_errors[0].contains("cannot be empty"));
+    }
+
+    #[test]
+    fn validation_rejects_invalid_naming_template() {
+        let mut state = SettingsState::from_settings(&Settings::default());
+        state.naming_template = "no_tag_here".into();
+        assert!(!state.validate());
+        assert!(state.naming_error.is_some());
+        assert!(state.naming_error.as_ref().unwrap().contains("{name}"));
+
+        state.naming_template = "".into();
+        assert!(!state.validate());
+        assert!(state.naming_error.is_some());
+    }
+
+    #[test]
+    fn validation_rejects_concurrency_bounds() {
+        let mut state = SettingsState::from_settings(&Settings::default());
+        state.concurrency = 0;
+        assert!(!state.validate());
+        assert!(state.concurrency_error.is_some());
+
+        state.concurrency = 65;
+        assert!(!state.validate());
+        assert!(state.concurrency_error.is_some());
+    }
+
+    #[test]
+    fn validation_rejects_history_limit_bounds() {
+        let mut state = SettingsState::from_settings(&Settings::default());
+        state.history_limit = 0;
+        assert!(!state.validate());
+        assert!(state.history_limit_error.is_some());
+
+        state.history_limit = 100_001;
+        assert!(!state.validate());
+        assert!(state.history_limit_error.is_some());
+    }
+
+    #[test]
+    fn deterministic_accelerator_parser() {
+        assert!(parse_accelerator("<Ctrl>o").is_some());
+        assert!(parse_accelerator("<Control>o").is_some());
+        assert_eq!(
+            parse_accelerator("<Ctrl>o"),
+            parse_accelerator("<Control>o")
+        );
+        assert_eq!(
+            parse_accelerator("<Ctrl><Alt>w"),
+            parse_accelerator("<Alt><Ctrl>w")
+        );
+        assert_eq!(
+            parse_accelerator("<Control>comma"),
+            parse_accelerator("<Ctrl>,")
+        );
+        assert!(parse_accelerator("space").is_some());
+        assert!(parse_accelerator("Escape").is_some());
+        assert_eq!(parse_accelerator("escape"), parse_accelerator("Escape"));
+        assert!(parse_accelerator("<Shift><Control>Delete").is_some());
+
+        assert!(parse_accelerator("").is_none());
+        assert!(parse_accelerator("<>").is_none());
+        assert!(parse_accelerator("<Ctrl>").is_none());
+        assert!(parse_accelerator("<InvalidModifier>x").is_none());
+        assert!(parse_accelerator("<Ctrl>o<Alt>").is_none());
+        assert!(parse_accelerator("Ctrl+O").is_none());
+        assert!(parse_accelerator("<Ctrl> o").is_none());
+    }
+}

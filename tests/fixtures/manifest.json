@@ -1,0 +1,163 @@
+{
+  "description": "Entropy deterministic test fixtures manifest",
+  "fixtures": {
+    "archive.tar": {
+      "description": "Safe deterministic GNU TAR archive with text file and nested directory entry",
+      "entries": [
+        "hello.txt",
+        "nested/data.csv"
+      ],
+      "expected_rejection": false,
+      "filename": "archive.tar",
+      "role": "valid_archive",
+      "sha256": "c2ba25c46d84a722a0d2aa1662d527fde36860734998fc238f8ffaa53d4b8ad7",
+      "size_bytes": 10240,
+      "type": "application/x-tar"
+    },
+    "archive.zip": {
+      "description": "Safe deterministic ZIP archive containing a text file and nested directory entry",
+      "entries": [
+        "hello.txt",
+        "nested/data.csv"
+      ],
+      "expected_rejection": false,
+      "filename": "archive.zip",
+      "role": "valid_archive",
+      "sha256": "9cfa30f0110dac6f1e4cab0b0ca5cdcb427c379e8f3189b455b3518fec20a622",
+      "size_bytes": 259,
+      "type": "application/zip"
+    },
+    "quota_bomb.zip": {
+      "description": "Zip bomb with high compression ratio (10 MiB uncompressed into ~10 KiB)",
+      "entries": [
+        "quota_bomb_10mb.bin"
+      ],
+      "expected_rejection": true,
+      "filename": "quota_bomb.zip",
+      "rejection_reason": "Compression ratio / uncompressed quota limit exceeded",
+      "role": "malicious_archive",
+      "sha256": "457357f7ff7d956a46a2d98b49d003c6560bd07db64d975a9aafbed54946ccfa",
+      "size_bytes": 10339,
+      "type": "application/zip",
+      "uncompressed_bytes": 10485760
+    },
+    "sample.bmp": {
+      "bit_depth": 24,
+      "channels": 3,
+      "color_model": "BGR",
+      "description": "8x8 24-bit uncompressed Windows BMP image",
+      "filename": "sample.bmp",
+      "height": 8,
+      "role": "valid_media",
+      "sha256": "834588521ef011368cfc3c50ad42c233de915528e577ffb2b8b00e087ba5ff7d",
+      "size_bytes": 246,
+      "type": "image/bmp",
+      "width": 8
+    },
+    "sample.pdf": {
+      "description": "3-page vector/text PDF with distinct text markers and vector paths on each page",
+      "filename": "sample.pdf",
+      "page_count": 3,
+      "page_dimensions_pt": [
+        {
+          "height": 792,
+          "page": 1,
+          "width": 612
+        },
+        {
+          "height": 792,
+          "page": 2,
+          "width": 612
+        },
+        {
+          "height": 792,
+          "page": 3,
+          "width": 612
+        }
+      ],
+      "page_text_markers": [
+        {
+          "marker": "ENTROPY_PAGE_1_VECTOR_ALPHA",
+          "page": 1
+        },
+        {
+          "marker": "ENTROPY_PAGE_2_VECTOR_BETA",
+          "page": 2
+        },
+        {
+          "marker": "ENTROPY_PAGE_3_VECTOR_GAMMA",
+          "page": 3
+        }
+      ],
+      "role": "valid_document",
+      "sha256": "f7c9be6b24d68e7cdac96554242eda602694ff5eca3b9007655f66370368464c",
+      "size_bytes": 1261,
+      "type": "application/pdf"
+    },
+    "sample.png": {
+      "bit_depth": 8,
+      "channels": 4,
+      "color_model": "RGBA",
+      "description": "8x8 RGBA PNG image with deterministic raster pattern",
+      "filename": "sample.png",
+      "height": 8,
+      "role": "valid_media",
+      "sha256": "0cdc06e5c8f8f4b4ecf46d8b9fd6e86f917b4ba8a4af237b904be3c5b154f80f",
+      "size_bytes": 217,
+      "type": "image/png",
+      "width": 8
+    },
+    "sample.txt.gz": {
+      "description": "Deterministic single-file GZIP stream",
+      "expected_rejection": false,
+      "filename": "sample.txt.gz",
+      "inner_filename": "sample.txt",
+      "role": "valid_archive",
+      "sha256": "9c5c06cb3aae5e4723f2ba2c4473263a49e72eb4f15a02352156724e7ccd348d",
+      "size_bytes": 81,
+      "type": "application/gzip"
+    },
+    "sample.wav": {
+      "bits_per_sample": 16,
+      "channels": 1,
+      "description": "44.1kHz mono 16-bit PCM WAV (0.5s duration, 440Hz sine)",
+      "duration_seconds": 0.5,
+      "filename": "sample.wav",
+      "format": "PCM",
+      "role": "valid_media",
+      "sample_rate": 44100,
+      "sha256": "b3783f262231af7122c6ae554fdb49a8e7762ac381de872039e0d273e2c5f26c",
+      "size_bytes": 44144,
+      "total_samples": 22050,
+      "type": "audio/wav"
+    },
+    "symlink.tar": {
+      "description": "Malicious TAR archive containing symlinks pointing outside the destination directory",
+      "entries": [
+        "link_to_root",
+        "relative_link_escape"
+      ],
+      "expected_rejection": true,
+      "filename": "symlink.tar",
+      "rejection_reason": "Symlink targets absolute system path (/etc/shadow) or escapes root (../../../../etc/passwd)",
+      "role": "malicious_archive",
+      "sha256": "9c5d25176c8581242a74158f217a652b24d746e7657e8c456d25132a134d73be",
+      "size_bytes": 10240,
+      "type": "application/x-tar"
+    },
+    "traversal.zip": {
+      "description": "Malicious ZIP archive containing a relative traversal path (../../etc/passwd)",
+      "entries": [
+        "../../etc/passwd"
+      ],
+      "expected_rejection": true,
+      "filename": "traversal.zip",
+      "rejection_reason": "Path traversal attempt escaping extraction root",
+      "role": "malicious_archive",
+      "sha256": "d004d2a3dd868d953708cbfa4ff605a0e9a11dc9100a0903a33873471e81ebe5",
+      "size_bytes": 162,
+      "type": "application/zip"
+    }
+  },
+  "version": 1
+}

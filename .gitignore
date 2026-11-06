@@ -1,0 +1,13 @@
+/target/
+/.sysroot/
+/dist/
+/benchmarks/results/
+*.tmp
+*.partial
+__pycache__/
+*.py[cod]
+*.AppImage
+/staged-engines/
+/engines/
+/lib/engine-libraries/
+/lib/libpdfium.so

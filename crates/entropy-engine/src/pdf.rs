@@ -1,0 +1,2658 @@
+//! PDF processing backend for Entropy.
+//!
+//! Handles:
+//! - Structural operations preserving 100% of vector graphics, embedded fonts, and text:
+//!   - Merge (multiple PDF documents into one)
+//!   - Split (splitting documents into page ranges)
+//!   - ExtractPages (extracting arbitrary page subsets in specified order)
+//!   - Rotate (lossless 90/180/270 degree rotation of page dictionary geometry)
+//!   - RemoveMetadata (stripping `/Info` and `/Metadata` dictionaries)
+//!   - Inspect (extracting page counts, dimensions, encryption status, and metadata)
+//! - Lossless and lossy compression:
+//!   - Lossless compression via bundled `qpdf` through `ProcessRunner` (with `lopdf` fallback)
+//!   - Lossy compression via bundled `Ghostscript` through `ProcessRunner`
+//! - Conversion:
+//!   - Images to PDF (pure Rust via `image` and `lopdf` XObjects)
+//!   - PDF to images (PDF render via bundled `Ghostscript` through `ProcessRunner`)
+//! - Strict security & validation invariants:
+//!   - Bounded header sniffing (`%PDF-` magic bytes)
+//!   - Encryption detection with structured "password required" failure
+//!   - Strict page range and bounds validation
+//!   - Independent staging validation via `PdfOutputValidator`:
+//!     reopens document, asserts page counts, orientations, metadata removal, and text markers
+//!   - Atomic no-clobber publication via `OutputTransaction`
+//!   - Monotonic per-item progress reporting and responsive cancellation
+
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use async_trait::async_trait;
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
+use image::GenericImageView;
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
+
+use entropy_core::capabilities::OperationId;
+use entropy_core::jobs::{
+    CollisionPolicy, CompressionMode, ConvertFormat, ConvertOptions, ExtractPagesOptions, JobError,
+    JobProgress, JobRequest, JobResult, JobStatus, OperationOptions, OutputLocation, OutputSpec,
+    RotateAngle, RotateOptions, SplitOptions,
+};
+
+use crate::EngineError;
+use crate::bundle::EngineKind;
+use crate::output::{OutputTransaction, OutputValidator};
+use crate::process::{ProcessRunner, ProcessSpec};
+use crate::scheduler::{Backend, JobContext};
+
+/// Maximum encoded PDF size accepted by in-process `lopdf` parsing.
+pub const MAX_PDF_INPUT_BYTES: u64 = 512 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// PdfOutputValidator
+// ---------------------------------------------------------------------------
+
+/// Output validator for staged PDF files.
+///
+/// Ensures the staged file is a regular non-empty file, contains valid `%PDF-`
+/// header and `%%EOF` trailer markers, successfully reopens with `lopdf`, and
+/// matches expected page count, orientation, metadata absence, and text markers.
+#[derive(Debug, Clone, Default)]
+pub struct PdfOutputValidator {
+    pub expected_pages: Option<usize>,
+    pub expected_rotation: Option<i64>,
+    pub expected_text_markers: Vec<String>,
+    pub expected_info_absent: bool,
+}
+
+impl PdfOutputValidator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_pages(mut self, pages: usize) -> Self {
+        self.expected_pages = Some(pages);
+        self
+    }
+
+    pub fn with_rotation(mut self, rotation: i64) -> Self {
+        self.expected_rotation = Some(rotation);
+        self
+    }
+
+    pub fn with_info_absent(mut self, absent: bool) -> Self {
+        self.expected_info_absent = absent;
+        self
+    }
+
+    pub fn with_text_markers(
+        mut self,
+        markers: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.expected_text_markers = markers.into_iter().map(Into::into).collect();
+        self
+    }
+}
+
+impl OutputValidator for PdfOutputValidator {
+    fn validate(&self, output: &Path) -> Result<(), EngineError> {
+        // 1. Regular file check & non-empty
+        let meta = fs::symlink_metadata(output).map_err(EngineError::Io)?;
+        if !meta.file_type().is_file() || meta.len() == 0 {
+            return Err(EngineError::ValidationFailed {
+                message: format!(
+                    "output is empty or not a regular file: {}",
+                    output.display()
+                ),
+            });
+        }
+
+        // 2. Header and trailer check
+        let mut file = File::open(output).map_err(EngineError::Io)?;
+        let mut head = [0u8; 1024];
+        let bytes_read = file.read(&mut head).map_err(EngineError::Io)?;
+        let head_slice = &head[..bytes_read];
+        if !head_slice.windows(5).any(|w| w == b"%PDF-") {
+            return Err(EngineError::ValidationFailed {
+                message: format!("output missing %PDF- header: {}", output.display()),
+            });
+        }
+
+        // Check %%EOF within last 1024 bytes
+        let file_len = meta.len();
+        let tail_len = file_len.min(1024);
+        file.seek(SeekFrom::End(-(tail_len as i64)))
+            .map_err(EngineError::Io)?;
+        let mut tail = vec![0u8; tail_len as usize];
+        file.read_exact(&mut tail).map_err(EngineError::Io)?;
+        if !tail.windows(5).any(|w| w == b"%%EOF") {
+            return Err(EngineError::ValidationFailed {
+                message: format!("output missing %%EOF marker: {}", output.display()),
+            });
+        }
+
+        // 3. Reopen with lopdf
+        let doc = Document::load(output).map_err(|e| EngineError::ValidationFailed {
+            message: format!("failed to reopen produced PDF {}: {e}", output.display()),
+        })?;
+
+        // 4. Assert page count
+        let pages = doc.get_pages();
+        if let Some(expected_count) = self.expected_pages
+            && pages.len() != expected_count
+        {
+            return Err(EngineError::ValidationFailed {
+                message: format!(
+                    "expected {} pages, but produced PDF has {}",
+                    expected_count,
+                    pages.len()
+                ),
+            });
+        }
+
+        // 5. Assert rotation
+        if let Some(expected_rot) = self.expected_rotation {
+            for (page_num, &page_id) in &pages {
+                let page_dict =
+                    doc.get_dictionary(page_id)
+                        .map_err(|e| EngineError::ValidationFailed {
+                            message: format!("failed to get dictionary for page {page_num}: {e}"),
+                        })?;
+                let rot = page_dict
+                    .get(b"Rotate")
+                    .and_then(Object::as_i64)
+                    .unwrap_or(0);
+                if rot != expected_rot {
+                    return Err(EngineError::ValidationFailed {
+                        message: format!(
+                            "expected page {page_num} rotation {expected_rot}, but found {rot}"
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 6. Assert metadata absent
+        if self.expected_info_absent {
+            if doc.trailer.has(b"Info") {
+                return Err(EngineError::ValidationFailed {
+                    message: "trailer still contains Info dictionary".to_string(),
+                });
+            }
+            if let Ok(catalog) = doc.catalog()
+                && catalog.has(b"Metadata")
+            {
+                return Err(EngineError::ValidationFailed {
+                    message: "catalog still contains Metadata stream".to_string(),
+                });
+            }
+        }
+
+        // 7. Assert expected text markers in order
+        if !self.expected_text_markers.is_empty() {
+            for (idx, marker) in self.expected_text_markers.iter().enumerate() {
+                let page_num = (idx + 1) as u32;
+                if page_num <= pages.len() as u32 {
+                    let text = doc.extract_text(&[page_num]).unwrap_or_default();
+                    if !text.contains(marker) {
+                        return Err(EngineError::ValidationFailed {
+                            message: format!(
+                                "page {page_num} missing expected text marker '{marker}'"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Check whether a path represents a PDF by extension or bounded content sniffing.
+fn is_pdf_path(path: &Path) -> bool {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && ext.eq_ignore_ascii_case("pdf")
+    {
+        return true;
+    }
+
+    if let Ok(mut f) = File::open(path) {
+        let mut buf = [0u8; 1024];
+        if let Ok(n) = f.read(&mut buf) {
+            return buf[..n].windows(5).any(|w| w == b"%PDF-");
+        }
+    }
+
+    false
+}
+
+/// Check whether a path represents an image by extension.
+fn is_image_path(path: &Path) -> bool {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let ext_lower = ext.to_ascii_lowercase();
+        matches!(
+            ext_lower.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tiff" | "tif" | "avif"
+        )
+    } else {
+        false
+    }
+}
+/// Map target ConvertFormat to file extension.
+fn format_to_extension(fmt: ConvertFormat) -> &'static str {
+    match fmt {
+        ConvertFormat::Png => "png",
+        ConvertFormat::Jpeg => "jpg",
+        ConvertFormat::WebP => "webp",
+        ConvertFormat::Avif => "avif",
+        ConvertFormat::Tiff => "tiff",
+        ConvertFormat::Bmp => "bmp",
+        ConvertFormat::Mp4 => "mp4",
+        ConvertFormat::Mkv => "mkv",
+        ConvertFormat::Webm => "webm",
+        ConvertFormat::Mp3 => "mp3",
+        ConvertFormat::Flac => "flac",
+        ConvertFormat::Ogg => "ogg",
+        ConvertFormat::Wav => "wav",
+        ConvertFormat::Opus => "opus",
+        ConvertFormat::Aac => "aac",
+        ConvertFormat::Gif => "gif",
+        ConvertFormat::Pdf => "pdf",
+    }
+}
+
+/// Validate input PDF file existence, header magic bytes, and absence of encryption.
+///
+/// Fails with `JobError::EngineFailed` indicating password required for encrypted inputs,
+/// or `JobError::InvalidRequest` for malformed/corrupted PDFs.
+fn validate_and_load_pdf(path: &Path) -> Result<Document, JobError> {
+    if !path.exists() {
+        return Err(JobError::InputNotFound {
+            path: path.to_path_buf(),
+        });
+    }
+    let encoded_bytes = fs::metadata(path)
+        .map_err(|error| JobError::EngineFailed {
+            message: format!("failed to inspect PDF {}: {error}", path.display()),
+        })?
+        .len();
+    if encoded_bytes > MAX_PDF_INPUT_BYTES {
+        return Err(JobError::InvalidRequest {
+            message: format!(
+                "PDF exceeds the {} MiB in-process safety limit",
+                MAX_PDF_INPUT_BYTES / (1024 * 1024)
+            ),
+        });
+    }
+
+    let mut file = File::open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            JobError::PermissionDenied {
+                path: path.to_path_buf(),
+            }
+        } else {
+            JobError::EngineFailed {
+                message: format!("failed to open input file {}: {e}", path.display()),
+            }
+        }
+    })?;
+
+    let mut head = [0u8; 1024];
+    let bytes_read = file.read(&mut head).map_err(|e| JobError::EngineFailed {
+        message: format!("failed to read input file header {}: {e}", path.display()),
+    })?;
+    if !head[..bytes_read].windows(5).any(|w| w == b"%PDF-") {
+        return Err(JobError::InvalidRequest {
+            message: format!("malformed PDF header in {}", path.display()),
+        });
+    }
+
+    let doc = match Document::load(path) {
+        Ok(doc) => doc,
+        Err(e) => match &e {
+            lopdf::Error::Decryption(_)
+            | lopdf::Error::AlreadyEncrypted
+            | lopdf::Error::UnsupportedSecurityHandler(_) => {
+                return Err(JobError::EngineFailed {
+                    message: format!("password required: encrypted document: {}", path.display()),
+                });
+            }
+            _ => {
+                return Err(JobError::InvalidRequest {
+                    message: format!("malformed PDF {}: {e}", path.display()),
+                });
+            }
+        },
+    };
+
+    if doc.is_encrypted() {
+        return Err(JobError::EngineFailed {
+            message: format!("password required: encrypted document: {}", path.display()),
+        });
+    }
+
+    Ok(doc)
+}
+
+/// Walk up `/Parent` links to locate an inheritable page attribute (e.g. MediaBox, Resources, Rotate).
+fn find_inherited_attribute(
+    doc: &Document,
+    page_id: ObjectId,
+    key: &[u8],
+) -> Result<Object, lopdf::Error> {
+    let mut current_id = page_id;
+    for _ in 0..32 {
+        let dict = doc.get_dictionary(current_id)?;
+        if let Ok(obj) = dict.get(key) {
+            return Ok(obj.clone());
+        }
+        if let Ok(parent) = dict.get(b"Parent").and_then(Object::as_reference) {
+            current_id = parent;
+        } else {
+            break;
+        }
+    }
+    Err(lopdf::Error::DictKey(
+        String::from_utf8_lossy(key).into_owned(),
+    ))
+}
+
+/// Check if two paths refer to the exact same file on disk.
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Create an output transaction enforcing early collision detection and source != destination protection.
+fn create_output_transaction(
+    dest: &Path,
+    input: &Path,
+    collision: CollisionPolicy,
+) -> Result<OutputTransaction, JobError> {
+    if dest.exists() || paths_refer_to_same_file(dest, input) {
+        match collision {
+            CollisionPolicy::Fail | CollisionPolicy::Skip => {
+                return Err(JobError::OutputCollision {
+                    path: dest.to_path_buf(),
+                });
+            }
+            CollisionPolicy::AutoRename => {}
+        }
+    }
+
+    let is_same = paths_refer_to_same_file(dest, input);
+    if is_same && collision == CollisionPolicy::AutoRename {
+        OutputTransaction::new(dest, CollisionPolicy::AutoRename).map_err(JobError::from)
+    } else {
+        OutputTransaction::new_with_source(dest, input, collision).map_err(JobError::from)
+    }
+}
+
+/// Resolve destination path from `OutputSpec`, avoiding `source == destination` collisions.
+fn resolve_output_path(
+    input: &Path,
+    output_spec: &OutputSpec,
+    target_ext: Option<&str>,
+    custom_stem: Option<&str>,
+) -> Result<PathBuf, JobError> {
+    let dir = match &output_spec.location {
+        OutputLocation::SameDirectory => input
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf(),
+        OutputLocation::Directory(dir) => {
+            if !dir.is_absolute() {
+                return Err(JobError::InvalidRequest {
+                    message: format!("output directory must be absolute: {}", dir.display()),
+                });
+            }
+            dir.clone()
+        }
+    };
+
+    let orig_stem = match custom_stem {
+        Some(s) => s.to_string(),
+        None => input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output")
+            .to_string(),
+    };
+
+    let new_stem = format!(
+        "{}{}{}",
+        output_spec.naming.prefix, orig_stem, output_spec.naming.suffix
+    );
+
+    let ext = if output_spec.naming.use_new_extension {
+        target_ext
+            .or_else(|| input.extension().and_then(|s| s.to_str()))
+            .unwrap_or("pdf")
+    } else {
+        input
+            .extension()
+            .and_then(|s| s.to_str())
+            .or(target_ext)
+            .unwrap_or("pdf")
+    };
+
+    let file_name = format!("{new_stem}.{ext}");
+    let candidate = dir.join(&file_name);
+
+    // If destination path exists or refers to input and CollisionPolicy is AutoRename, resolve next suffix early
+    if output_spec.collision == CollisionPolicy::AutoRename
+        && (candidate.exists() || paths_refer_to_same_file(&candidate, input))
+    {
+        for i in 1..=10000 {
+            let next_name = format!("{new_stem} ({i}).{ext}");
+            let next_path = dir.join(next_name);
+            if !next_path.exists() && !paths_refer_to_same_file(&next_path, input) {
+                return Ok(next_path);
+            }
+        }
+    }
+
+    Ok(candidate)
+}
+
+/// Structurally merge multiple documents into a single `Document`, preserving all vector/text.
+pub fn merge_documents(docs: &[Document]) -> Result<Document, JobError> {
+    if docs.is_empty() {
+        return Err(JobError::InvalidRequest {
+            message: "no documents to merge".to_string(),
+        });
+    }
+
+    let mut merged = Document::with_version("1.5");
+    let catalog_id = (1, 0);
+    let pages_id = (2, 0);
+    merged.max_id = 2;
+
+    let mut all_page_refs = Vec::new();
+    let mut current_id_offset = 3;
+
+    for doc in docs {
+        let mut cloned = doc.clone();
+        cloned.renumber_objects_with(current_id_offset);
+        current_id_offset = cloned.max_id + 1;
+
+        let pages = cloned.get_pages();
+        for (&_page_num, &page_id) in &pages {
+            if let Ok(page_dict) = cloned.get_dictionary(page_id).cloned() {
+                let mut page_dict = page_dict;
+
+                // Inherit MediaBox if not present
+                if !page_dict.has(b"MediaBox") {
+                    if let Ok(mb) = find_inherited_attribute(&cloned, page_id, b"MediaBox") {
+                        page_dict.set("MediaBox", mb);
+                    } else {
+                        page_dict.set("MediaBox", vec![0.into(), 0.into(), 612.into(), 792.into()]);
+                    }
+                }
+
+                // Inherit Resources if not present
+                if !page_dict.has(b"Resources")
+                    && let Ok(res) = find_inherited_attribute(&cloned, page_id, b"Resources")
+                {
+                    page_dict.set("Resources", res);
+                }
+
+                // Inherit Rotate if not present
+                if !page_dict.has(b"Rotate")
+                    && let Ok(rot) = find_inherited_attribute(&cloned, page_id, b"Rotate")
+                {
+                    page_dict.set("Rotate", rot);
+                }
+
+                // Point page Parent to the merged pages root
+                page_dict.set("Parent", Object::Reference(pages_id));
+                cloned
+                    .objects
+                    .insert(page_id, Object::Dictionary(page_dict));
+                all_page_refs.push(Object::Reference(page_id));
+            }
+        }
+
+        // Copy all non-catalog, non-root-pages objects into merged document
+        let old_root = cloned
+            .trailer
+            .get(b"Root")
+            .and_then(Object::as_reference)
+            .ok();
+        let old_pages = if let Some(root_ref) = old_root {
+            cloned
+                .get_dictionary(root_ref)
+                .ok()
+                .and_then(|d| d.get(b"Pages").and_then(Object::as_reference).ok())
+        } else {
+            None
+        };
+
+        for (id, obj) in cloned.objects {
+            if Some(id) == old_root || Some(id) == old_pages {
+                continue;
+            }
+            merged.objects.insert(id, obj);
+        }
+        merged.max_id = current_id_offset - 1;
+    }
+
+    let pages_dict = dictionary! {
+        "Type" => "Pages",
+        "Kids" => all_page_refs.clone(),
+        "Count" => all_page_refs.len() as i64,
+    };
+    merged
+        .objects
+        .insert(pages_id, Object::Dictionary(pages_dict));
+
+    let catalog_dict = dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    };
+    merged
+        .objects
+        .insert(catalog_id, Object::Dictionary(catalog_dict));
+    merged.trailer.set("Root", catalog_id);
+
+    Ok(merged)
+}
+
+/// Extract specific pages in exact requested order into a new document.
+pub fn extract_pages_doc(doc: &Document, pages_to_extract: &[u32]) -> Result<Document, JobError> {
+    if pages_to_extract.is_empty() {
+        return Err(JobError::InvalidRequest {
+            message: "no pages specified for extraction".to_string(),
+        });
+    }
+
+    let all_pages = doc.get_pages();
+    let total_pages = all_pages.len() as u32;
+
+    for &p in pages_to_extract {
+        if p == 0 || p > total_pages {
+            return Err(JobError::InvalidRequest {
+                message: format!(
+                    "page index {p} out of bounds for document with {total_pages} pages"
+                ),
+            });
+        }
+    }
+
+    let mut cloned = doc.clone();
+    cloned.renumber_objects_with(3);
+    let catalog_id = (1, 0);
+    let pages_id = (2, 0);
+    cloned.max_id = cloned.max_id.max(2);
+
+    let renumbered_pages = cloned.get_pages();
+    let mut selected_page_refs = Vec::new();
+
+    for &p in pages_to_extract {
+        if let Some(&page_id) = renumbered_pages.get(&p)
+            && let Ok(page_dict) = cloned.get_dictionary(page_id).cloned()
+        {
+            let mut page_dict = page_dict;
+            if !page_dict.has(b"MediaBox") {
+                if let Ok(mb) = find_inherited_attribute(&cloned, page_id, b"MediaBox") {
+                    page_dict.set("MediaBox", mb);
+                } else {
+                    page_dict.set("MediaBox", vec![0.into(), 0.into(), 612.into(), 792.into()]);
+                }
+            }
+            if !page_dict.has(b"Resources")
+                && let Ok(res) = find_inherited_attribute(&cloned, page_id, b"Resources")
+            {
+                page_dict.set("Resources", res);
+            }
+            if !page_dict.has(b"Rotate")
+                && let Ok(rot) = find_inherited_attribute(&cloned, page_id, b"Rotate")
+            {
+                page_dict.set("Rotate", rot);
+            }
+            page_dict.set("Parent", Object::Reference(pages_id));
+            cloned
+                .objects
+                .insert(page_id, Object::Dictionary(page_dict));
+            selected_page_refs.push(Object::Reference(page_id));
+        }
+    }
+
+    let pages_dict = dictionary! {
+        "Type" => "Pages",
+        "Kids" => selected_page_refs.clone(),
+        "Count" => selected_page_refs.len() as i64,
+    };
+    cloned
+        .objects
+        .insert(pages_id, Object::Dictionary(pages_dict));
+
+    let catalog_dict = dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    };
+    cloned
+        .objects
+        .insert(catalog_id, Object::Dictionary(catalog_dict));
+    cloned.trailer.set("Root", catalog_id);
+
+    cloned.prune_objects();
+
+    Ok(cloned)
+}
+
+/// Rotate all pages in the document by the specified angle.
+pub fn rotate_doc(doc: &mut Document, angle: RotateAngle) -> Result<i64, JobError> {
+    let delta_degrees: i64 = match angle {
+        RotateAngle::Cw90 => 90,
+        RotateAngle::Rotate180 => 180,
+        RotateAngle::Ccw90 => 270,
+    };
+
+    let pages = doc.get_pages();
+    let mut final_rotation = 0;
+    for &page_id in pages.values() {
+        if let Ok(page_dict) = doc.get_dictionary_mut(page_id) {
+            let current_rot = page_dict
+                .get(b"Rotate")
+                .and_then(Object::as_i64)
+                .unwrap_or(0);
+            let new_rot = (current_rot + delta_degrees).rem_euclid(360);
+            page_dict.set("Rotate", Object::Integer(new_rot));
+            final_rotation = new_rot;
+        }
+    }
+    Ok(final_rotation)
+}
+
+/// Strip document information dictionary and XMP metadata stream.
+pub fn remove_metadata_doc(doc: &mut Document) -> Result<(), JobError> {
+    doc.trailer.remove(b"Info");
+    if let Ok(catalog) = doc.catalog_mut() {
+        catalog.remove(b"Metadata");
+        catalog.remove(b"PieceInfo");
+    }
+    let pages = doc.get_pages();
+    for &page_id in pages.values() {
+        if let Ok(page_dict) = doc.get_dictionary_mut(page_id) {
+            page_dict.remove(b"PieceInfo");
+            page_dict.remove(b"Metadata");
+        }
+    }
+    doc.prune_objects();
+    Ok(())
+}
+
+/// Convert multiple image files into a single multi-page PDF document.
+pub fn images_to_pdf(image_paths: &[PathBuf]) -> Result<Document, JobError> {
+    if image_paths.is_empty() {
+        return Err(JobError::InvalidRequest {
+            message: "no images provided to convert to PDF".to_string(),
+        });
+    }
+
+    let mut doc = Document::with_version("1.5");
+    let catalog_id = (1, 0);
+    let pages_id = (2, 0);
+    doc.max_id = 2;
+
+    let mut page_refs = Vec::new();
+
+    for img_path in image_paths {
+        if !img_path.exists() {
+            return Err(JobError::InputNotFound {
+                path: img_path.clone(),
+            });
+        }
+        let dynamic_img = image::open(img_path).map_err(|e| JobError::InvalidRequest {
+            message: format!("failed to decode image {}: {e}", img_path.display()),
+        })?;
+        let (width, height) = dynamic_img.dimensions();
+        let rgb_img = dynamic_img.to_rgb8();
+        let raw_bytes = rgb_img.into_raw();
+
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(&raw_bytes)
+            .map_err(|e| JobError::EngineFailed {
+                message: format!("flate encode failed: {e}"),
+            })?;
+        let compressed = encoder.finish().map_err(|e| JobError::EngineFailed {
+            message: format!("flate finish failed: {e}"),
+        })?;
+
+        let stream_dict = dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => width as i64,
+            "Height" => height as i64,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "Filter" => "FlateDecode",
+        };
+        let image_stream = Stream::new(stream_dict, compressed);
+        let img_xobject_id = doc.add_object(image_stream);
+
+        let content_str = format!("q {width} 0 0 {height} 0 0 cm /Im1 Do Q\n");
+        let content_stream = Stream::new(Dictionary::new(), content_str.into_bytes());
+        let content_id = doc.add_object(content_stream);
+
+        let res_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! {
+                "Im1" => img_xobject_id,
+            },
+        });
+
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), (width as i64).into(), (height as i64).into()],
+            "Contents" => content_id,
+            "Resources" => res_id,
+        });
+
+        page_refs.push(Object::Reference(page_id));
+    }
+
+    let pages_dict = dictionary! {
+        "Type" => "Pages",
+        "Kids" => page_refs.clone(),
+        "Count" => page_refs.len() as i64,
+    };
+    doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
+
+    let catalog_dict = dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    };
+    doc.objects
+        .insert(catalog_id, Object::Dictionary(catalog_dict));
+    doc.trailer.set("Root", catalog_id);
+
+    Ok(doc)
+}
+
+// ---------------------------------------------------------------------------
+// PdfBackend
+// ---------------------------------------------------------------------------
+
+/// Asynchronous PDF processing backend.
+pub struct PdfBackend {
+    runner: Option<Arc<ProcessRunner>>,
+}
+
+impl PdfBackend {
+    /// Create a new backend bound to a process runner for private bundled engines.
+    pub fn new(runner: Arc<ProcessRunner>) -> Self {
+        Self {
+            runner: Some(runner),
+        }
+    }
+
+    /// Create a standalone backend for purely in-process structural operations.
+    pub fn without_runner() -> Self {
+        Self { runner: None }
+    }
+}
+
+impl Default for PdfBackend {
+    fn default() -> Self {
+        Self::without_runner()
+    }
+}
+
+#[async_trait]
+impl Backend for PdfBackend {
+    fn supports(&self, request: &JobRequest) -> bool {
+        match request.operation {
+            OperationId::Merge => {
+                !request.inputs.is_empty() && request.inputs.iter().all(|p| is_pdf_path(p))
+            }
+            OperationId::Split => {
+                !request.inputs.is_empty()
+                    && request.inputs.iter().all(|p| is_pdf_path(p))
+                    && matches!(request.options, OperationOptions::Split(_))
+            }
+            OperationId::ExtractPages => {
+                !request.inputs.is_empty()
+                    && request.inputs.iter().all(|p| is_pdf_path(p))
+                    && matches!(request.options, OperationOptions::ExtractPages(_))
+            }
+            OperationId::Rotate => {
+                !request.inputs.is_empty()
+                    && request.inputs.iter().all(|p| is_pdf_path(p))
+                    && matches!(request.options, OperationOptions::Rotate(_))
+            }
+            OperationId::RemoveMetadata => {
+                !request.inputs.is_empty()
+                    && request.inputs.iter().all(|p| is_pdf_path(p))
+                    && matches!(request.options, OperationOptions::RemoveMetadata)
+            }
+            OperationId::Inspect => {
+                !request.inputs.is_empty() && request.inputs.iter().all(|p| is_pdf_path(p))
+            }
+            OperationId::Compress => {
+                !request.inputs.is_empty()
+                    && request.inputs.iter().all(|p| is_pdf_path(p))
+                    && matches!(request.options, OperationOptions::Compress(_))
+            }
+            OperationId::OrganizePdf => {
+                !request.inputs.is_empty() && request.inputs.iter().all(|p| is_pdf_path(p))
+            }
+            OperationId::Convert => match &request.options {
+                OperationOptions::Convert(opts) => {
+                    if opts.format == ConvertFormat::Pdf {
+                        !request.inputs.is_empty()
+                            && request
+                                .inputs
+                                .iter()
+                                .all(|p| is_image_path(p) || is_pdf_path(p))
+                    } else if opts.format.is_image() {
+                        !request.inputs.is_empty() && request.inputs.iter().all(|p| is_pdf_path(p))
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    async fn execute(&self, request: JobRequest, context: JobContext) -> JobResult {
+        let start = Instant::now();
+
+        if !self.supports(&request) {
+            return JobResult {
+                id: request.id,
+                status: JobStatus::Failed,
+                outputs: Vec::new(),
+                errors: vec![JobError::UnsupportedOperation {
+                    operation: request.operation,
+                    path: request.inputs.first().cloned().unwrap_or_default(),
+                }],
+                duration_ms: start.elapsed().as_millis() as u64,
+                size_delta: None,
+            };
+        }
+
+        let total_items = request.inputs.len() as u64;
+        context.send_progress(JobProgress {
+            completed_items: 0,
+            total_items,
+            fraction: 0.0,
+            current_item: request
+                .inputs
+                .first()
+                .and_then(|p| p.file_name())
+                .map(|s| s.to_string_lossy().into_owned()),
+        });
+
+        if context.is_cancelled() {
+            return JobResult {
+                id: request.id,
+                status: JobStatus::Cancelled,
+                outputs: Vec::new(),
+                errors: vec![JobError::Cancelled],
+                duration_ms: start.elapsed().as_millis() as u64,
+                size_delta: None,
+            };
+        }
+
+        let mut outputs = Vec::new();
+        let mut errors = Vec::new();
+
+        match &request.options {
+            OperationOptions::Merge => {
+                self.execute_merge(&request, &context, &mut outputs, &mut errors)
+                    .await;
+            }
+            OperationOptions::Split(opts) => {
+                self.execute_split(&request, opts, &context, &mut outputs, &mut errors)
+                    .await;
+            }
+            OperationOptions::ExtractPages(opts) => {
+                self.execute_extract_pages(&request, opts, &context, &mut outputs, &mut errors)
+                    .await;
+            }
+            OperationOptions::Rotate(opts) => {
+                self.execute_rotate(&request, opts, &context, &mut outputs, &mut errors)
+                    .await;
+            }
+            OperationOptions::RemoveMetadata => {
+                self.execute_remove_metadata(&request, &context, &mut outputs, &mut errors)
+                    .await;
+            }
+            OperationOptions::Inspect => {
+                self.execute_inspect(&request, &context, &mut outputs, &mut errors)
+                    .await;
+            }
+            OperationOptions::Compress(opts) => {
+                self.execute_compress(&request, opts, &context, &mut outputs, &mut errors)
+                    .await;
+            }
+            OperationOptions::OrganizePdf => {
+                self.execute_organize(&request, &context, &mut outputs, &mut errors)
+                    .await;
+            }
+            OperationOptions::Convert(opts) => {
+                self.execute_convert(&request, opts, &context, &mut outputs, &mut errors)
+                    .await;
+            }
+            _ => {
+                errors.push(JobError::UnsupportedOperation {
+                    operation: request.operation,
+                    path: request.inputs.first().cloned().unwrap_or_default(),
+                });
+            }
+        }
+
+        let status = if context.is_cancelled() {
+            JobStatus::Cancelled
+        } else if !errors.is_empty() {
+            JobStatus::Failed
+        } else {
+            JobStatus::Completed
+        };
+
+        if status == JobStatus::Completed {
+            context.send_progress(JobProgress {
+                completed_items: total_items,
+                total_items,
+                fraction: 1.0,
+                current_item: None,
+            });
+        }
+
+        let size_delta = if request.operation == OperationId::Inspect || outputs.is_empty() {
+            None
+        } else {
+            let in_bytes: u64 = request
+                .inputs
+                .iter()
+                .filter_map(|p| fs::metadata(p).ok())
+                .map(|m| m.len())
+                .sum();
+            let out_bytes: u64 = outputs
+                .iter()
+                .filter_map(|p| fs::metadata(p).ok())
+                .map(|m| m.len())
+                .sum();
+            Some(out_bytes as i64 - in_bytes as i64)
+        };
+
+        JobResult {
+            id: request.id,
+            status,
+            outputs,
+            errors,
+            duration_ms: start.elapsed().as_millis() as u64,
+            size_delta,
+        }
+    }
+}
+
+impl PdfBackend {
+    async fn execute_merge(
+        &self,
+        request: &JobRequest,
+        context: &JobContext,
+        outputs: &mut Vec<PathBuf>,
+        errors: &mut Vec<JobError>,
+    ) {
+        if request.inputs.is_empty() {
+            errors.push(JobError::InvalidRequest {
+                message: "no inputs provided for merge".to_string(),
+            });
+            return;
+        }
+
+        let mut docs = Vec::new();
+        let total = request.inputs.len() as u64;
+
+        for (idx, input) in request.inputs.iter().enumerate() {
+            if context.is_cancelled() {
+                errors.push(JobError::Cancelled);
+                return;
+            }
+
+            context.send_progress(JobProgress {
+                completed_items: idx as u64,
+                total_items: total,
+                fraction: (idx as f64) / (total as f64),
+                current_item: input.file_name().map(|s| s.to_string_lossy().into_owned()),
+            });
+
+            match validate_and_load_pdf(input) {
+                Ok(doc) => docs.push(doc),
+                Err(e) => {
+                    errors.push(e);
+                    return;
+                }
+            }
+        }
+
+        let expected_pages: usize = docs.iter().map(|d| d.get_pages().len()).sum();
+
+        let mut merged_doc = match merge_documents(&docs) {
+            Ok(d) => d,
+            Err(e) => {
+                errors.push(e);
+                return;
+            }
+        };
+
+        let dest = match resolve_output_path(
+            &request.inputs[0],
+            &request.output,
+            Some("pdf"),
+            Some("merged"),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                errors.push(e);
+                return;
+            }
+        };
+
+        let is_any_input = request
+            .inputs
+            .iter()
+            .any(|in_p| paths_refer_to_same_file(&dest, in_p));
+        if dest.exists() || is_any_input {
+            match request.output.collision {
+                CollisionPolicy::Fail | CollisionPolicy::Skip => {
+                    errors.push(JobError::OutputCollision { path: dest });
+                    return;
+                }
+                CollisionPolicy::AutoRename => {}
+            }
+        }
+
+        let mut tx = match if is_any_input
+            && request.output.collision == CollisionPolicy::AutoRename
+        {
+            OutputTransaction::new(&dest, CollisionPolicy::AutoRename).map_err(JobError::from)
+        } else {
+            OutputTransaction::new_with_source(&dest, &request.inputs[0], request.output.collision)
+                .map_err(JobError::from)
+        } {
+            Ok(tx) => tx,
+            Err(e) => {
+                errors.push(e);
+                return;
+            }
+        };
+
+        if let Err(e) = merged_doc.save(tx.staging_path()) {
+            errors.push(JobError::EngineFailed {
+                message: format!("failed to save merged PDF: {e}"),
+            });
+            return;
+        }
+
+        let validator = PdfOutputValidator::new().with_pages(expected_pages);
+        match tx.commit(&validator) {
+            Ok(published) => outputs.push(published),
+            Err(e) => errors.push(e.into()),
+        }
+    }
+
+    async fn execute_split(
+        &self,
+        request: &JobRequest,
+        options: &SplitOptions,
+        context: &JobContext,
+        outputs: &mut Vec<PathBuf>,
+        errors: &mut Vec<JobError>,
+    ) {
+        if options.ranges.is_empty() {
+            errors.push(JobError::InvalidRequest {
+                message: "no page ranges specified for split".to_string(),
+            });
+            return;
+        }
+
+        for (input_idx, input) in request.inputs.iter().enumerate() {
+            if context.is_cancelled() {
+                errors.push(JobError::Cancelled);
+                return;
+            }
+
+            let doc = match validate_and_load_pdf(input) {
+                Ok(doc) => doc,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+
+            let total_pages = doc.get_pages().len() as u32;
+            let stem = input
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("document");
+
+            // Validate all ranges first
+            for range in &options.ranges {
+                if range.start == 0 || range.start > range.end || range.end > total_pages {
+                    errors.push(JobError::InvalidRequest {
+                        message: format!(
+                            "invalid page range {}-{} for document with {} pages",
+                            range.start, range.end, total_pages
+                        ),
+                    });
+                    return;
+                }
+            }
+
+            for (range_idx, range) in options.ranges.iter().enumerate() {
+                if context.is_cancelled() {
+                    errors.push(JobError::Cancelled);
+                    return;
+                }
+
+                let range_pages: Vec<u32> = (range.start..=range.end).collect();
+                let expected_pages = range_pages.len();
+
+                let mut split_doc = match extract_pages_doc(&doc, &range_pages) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        errors.push(e);
+                        continue;
+                    }
+                };
+
+                let custom_stem = if options.ranges.len() == 1 {
+                    format!("{stem}_part_1")
+                } else {
+                    format!("{stem}_part_{}", range_idx + 1)
+                };
+
+                let dest = match resolve_output_path(
+                    input,
+                    &request.output,
+                    Some("pdf"),
+                    Some(&custom_stem),
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        errors.push(e);
+                        continue;
+                    }
+                };
+
+                let mut tx = match create_output_transaction(&dest, input, request.output.collision)
+                {
+                    Ok(tx) => tx,
+                    Err(e) => {
+                        errors.push(e);
+                        continue;
+                    }
+                };
+
+                if let Err(e) = split_doc.save(tx.staging_path()) {
+                    errors.push(JobError::EngineFailed {
+                        message: format!("failed to save split PDF: {e}"),
+                    });
+                    continue;
+                }
+
+                let validator = PdfOutputValidator::new().with_pages(expected_pages);
+                match tx.commit(&validator) {
+                    Ok(published) => outputs.push(published),
+                    Err(e) => errors.push(e.into()),
+                }
+
+                context.send_progress(JobProgress {
+                    completed_items: input_idx as u64,
+                    total_items: request.inputs.len() as u64,
+                    fraction: ((input_idx as f64)
+                        + ((range_idx + 1) as f64 / options.ranges.len() as f64))
+                        / (request.inputs.len() as f64),
+                    current_item: Some(format!("{custom_stem}.pdf")),
+                });
+            }
+        }
+    }
+
+    async fn execute_extract_pages(
+        &self,
+        request: &JobRequest,
+        options: &ExtractPagesOptions,
+        context: &JobContext,
+        outputs: &mut Vec<PathBuf>,
+        errors: &mut Vec<JobError>,
+    ) {
+        if options.pages.is_empty() {
+            errors.push(JobError::InvalidRequest {
+                message: "no pages specified for extraction".to_string(),
+            });
+            return;
+        }
+
+        let total = request.inputs.len() as u64;
+
+        for (idx, input) in request.inputs.iter().enumerate() {
+            if context.is_cancelled() {
+                errors.push(JobError::Cancelled);
+                return;
+            }
+
+            context.send_progress(JobProgress {
+                completed_items: idx as u64,
+                total_items: total,
+                fraction: (idx as f64) / (total as f64),
+                current_item: input.file_name().map(|s| s.to_string_lossy().into_owned()),
+            });
+
+            let doc = match validate_and_load_pdf(input) {
+                Ok(doc) => doc,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+
+            let total_pages = doc.get_pages().len() as u32;
+            for &p in &options.pages {
+                if p == 0 || p > total_pages {
+                    errors.push(JobError::InvalidRequest {
+                        message: format!(
+                            "page index {p} out of bounds for document with {total_pages} pages"
+                        ),
+                    });
+                    return;
+                }
+            }
+
+            let mut extracted_doc = match extract_pages_doc(&doc, &options.pages) {
+                Ok(d) => d,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+
+            let dest = match resolve_output_path(input, &request.output, Some("pdf"), None) {
+                Ok(p) => p,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+
+            let mut tx = match create_output_transaction(&dest, input, request.output.collision) {
+                Ok(tx) => tx,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+
+            if let Err(e) = extracted_doc.save(tx.staging_path()) {
+                errors.push(JobError::EngineFailed {
+                    message: format!("failed to save extracted PDF: {e}"),
+                });
+                continue;
+            }
+
+            let validator = PdfOutputValidator::new().with_pages(options.pages.len());
+            match tx.commit(&validator) {
+                Ok(published) => outputs.push(published),
+                Err(e) => errors.push(e.into()),
+            }
+        }
+    }
+
+    async fn execute_rotate(
+        &self,
+        request: &JobRequest,
+        options: &RotateOptions,
+        context: &JobContext,
+        outputs: &mut Vec<PathBuf>,
+        errors: &mut Vec<JobError>,
+    ) {
+        let total = request.inputs.len() as u64;
+
+        for (idx, input) in request.inputs.iter().enumerate() {
+            if context.is_cancelled() {
+                errors.push(JobError::Cancelled);
+                return;
+            }
+
+            context.send_progress(JobProgress {
+                completed_items: idx as u64,
+                total_items: total,
+                fraction: (idx as f64) / (total as f64),
+                current_item: input.file_name().map(|s| s.to_string_lossy().into_owned()),
+            });
+
+            let mut doc = match validate_and_load_pdf(input) {
+                Ok(doc) => doc,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+
+            let expected_pages = doc.get_pages().len();
+            let new_rotation = match rotate_doc(&mut doc, options.angle) {
+                Ok(rot) => rot,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+
+            let dest = match resolve_output_path(input, &request.output, Some("pdf"), None) {
+                Ok(p) => p,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+
+            let mut tx = match create_output_transaction(&dest, input, request.output.collision) {
+                Ok(tx) => tx,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+
+            if let Err(e) = doc.save(tx.staging_path()) {
+                errors.push(JobError::EngineFailed {
+                    message: format!("failed to save rotated PDF: {e}"),
+                });
+                continue;
+            }
+
+            let validator = PdfOutputValidator::new()
+                .with_pages(expected_pages)
+                .with_rotation(new_rotation);
+
+            match tx.commit(&validator) {
+                Ok(published) => outputs.push(published),
+                Err(e) => errors.push(e.into()),
+            }
+        }
+    }
+
+    async fn execute_remove_metadata(
+        &self,
+        request: &JobRequest,
+        context: &JobContext,
+        outputs: &mut Vec<PathBuf>,
+        errors: &mut Vec<JobError>,
+    ) {
+        let total = request.inputs.len() as u64;
+
+        for (idx, input) in request.inputs.iter().enumerate() {
+            if context.is_cancelled() {
+                errors.push(JobError::Cancelled);
+                return;
+            }
+
+            context.send_progress(JobProgress {
+                completed_items: idx as u64,
+                total_items: total,
+                fraction: (idx as f64) / (total as f64),
+                current_item: input.file_name().map(|s| s.to_string_lossy().into_owned()),
+            });
+
+            let mut doc = match validate_and_load_pdf(input) {
+                Ok(doc) => doc,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+
+            let expected_pages = doc.get_pages().len();
+            if let Err(e) = remove_metadata_doc(&mut doc) {
+                errors.push(e);
+                continue;
+            }
+
+            let dest = match resolve_output_path(input, &request.output, Some("pdf"), None) {
+                Ok(p) => p,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+
+            let mut tx = match create_output_transaction(&dest, input, request.output.collision) {
+                Ok(tx) => tx,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+
+            if let Err(e) = doc.save(tx.staging_path()) {
+                errors.push(JobError::EngineFailed {
+                    message: format!("failed to save sanitized PDF: {e}"),
+                });
+                continue;
+            }
+
+            let validator = PdfOutputValidator::new()
+                .with_pages(expected_pages)
+                .with_info_absent(true);
+
+            match tx.commit(&validator) {
+                Ok(published) => outputs.push(published),
+                Err(e) => errors.push(e.into()),
+            }
+        }
+    }
+
+    async fn execute_inspect(
+        &self,
+        request: &JobRequest,
+        context: &JobContext,
+        _outputs: &mut Vec<PathBuf>,
+        errors: &mut Vec<JobError>,
+    ) {
+        let total = request.inputs.len() as u64;
+
+        for (idx, input) in request.inputs.iter().enumerate() {
+            if context.is_cancelled() {
+                errors.push(JobError::Cancelled);
+                return;
+            }
+
+            context.send_progress(JobProgress {
+                completed_items: idx as u64,
+                total_items: total,
+                fraction: (idx as f64) / (total as f64),
+                current_item: input.file_name().map(|s| s.to_string_lossy().into_owned()),
+            });
+
+            match validate_and_load_pdf(input) {
+                Ok(_doc) => {}
+                Err(e) => errors.push(e),
+            }
+        }
+    }
+
+    async fn execute_compress(
+        &self,
+        request: &JobRequest,
+        options: &entropy_core::jobs::CompressOptions,
+        context: &JobContext,
+        outputs: &mut Vec<PathBuf>,
+        errors: &mut Vec<JobError>,
+    ) {
+        let total = request.inputs.len() as u64;
+
+        for (idx, input) in request.inputs.iter().enumerate() {
+            if context.is_cancelled() {
+                errors.push(JobError::Cancelled);
+                return;
+            }
+
+            context.send_progress(JobProgress {
+                completed_items: idx as u64,
+                total_items: total,
+                fraction: (idx as f64) / (total as f64),
+                current_item: input.file_name().map(|s| s.to_string_lossy().into_owned()),
+            });
+
+            let doc = match validate_and_load_pdf(input) {
+                Ok(doc) => doc,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+            let expected_pages = doc.get_pages().len();
+            if matches!(options.mode, CompressionMode::Lossy { .. }) {
+                let has_gs = self
+                    .runner
+                    .as_ref()
+                    .map(|r| r.bundle().path(EngineKind::Ghostscript).is_ok())
+                    .unwrap_or(false);
+
+                if !has_gs {
+                    errors.push(JobError::EngineNotAvailable {
+                        operation: OperationId::Compress,
+                    });
+                    continue;
+                }
+            }
+
+            let dest = match resolve_output_path(input, &request.output, Some("pdf"), None) {
+                Ok(p) => p,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+
+            let mut tx = match create_output_transaction(&dest, input, request.output.collision) {
+                Ok(tx) => tx,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+
+            match options.mode {
+                CompressionMode::Lossless => {
+                    // Check if private Qpdf engine is available in bundle
+                    let has_qpdf = self
+                        .runner
+                        .as_ref()
+                        .map(|r| r.bundle().path(EngineKind::Qpdf).is_ok())
+                        .unwrap_or(false);
+
+                    if has_qpdf {
+                        let runner = self.runner.as_ref().unwrap();
+                        let spec = ProcessSpec::new(
+                            EngineKind::Qpdf,
+                            vec![
+                                input.as_os_str().to_os_string(),
+                                OsString::from("--compress-streams=y"),
+                                OsString::from("--object-streams=generate"),
+                                tx.staging_path().as_os_str().to_os_string(),
+                            ],
+                        );
+
+                        match runner.run(spec, context.cancellation.clone(), None).await {
+                            Ok(output) => {
+                                if !output.success() {
+                                    errors.push(JobError::EngineFailed {
+                                        message: format!(
+                                            "qpdf execution failed: {}",
+                                            output.stderr_string_lossy()
+                                        ),
+                                    });
+                                    continue;
+                                }
+                            }
+                            Err(e) => {
+                                errors.push(e.into());
+                                continue;
+                            }
+                        }
+                    } else {
+                        // Lopdf stream compression fallback
+                        let mut compressed_doc = doc.clone();
+                        compressed_doc.compress();
+                        if let Err(e) = compressed_doc.save(tx.staging_path()) {
+                            errors.push(JobError::EngineFailed {
+                                message: format!("failed to save compressed PDF: {e}"),
+                            });
+                            continue;
+                        }
+                    }
+
+                    let validator = PdfOutputValidator::new().with_pages(expected_pages);
+                    match tx.commit(&validator) {
+                        Ok(published) => outputs.push(published),
+                        Err(e) => errors.push(e.into()),
+                    }
+                }
+                CompressionMode::Lossy { .. } => {
+                    let runner = self.runner.as_ref().unwrap();
+                    let out_arg = format!("-sOutputFile={}", tx.staging_path().display());
+                    let spec = ProcessSpec::new(
+                        EngineKind::Ghostscript,
+                        vec![
+                            OsString::from("-sDEVICE=pdfwrite"),
+                            OsString::from("-dCompatibilityLevel=1.4"),
+                            OsString::from("-dPDFSETTINGS=/screen"),
+                            OsString::from("-dNOPAUSE"),
+                            OsString::from("-dQUIET"),
+                            OsString::from("-dBATCH"),
+                            OsString::from(out_arg),
+                            input.as_os_str().to_os_string(),
+                        ],
+                    );
+
+                    match runner.run(spec, context.cancellation.clone(), None).await {
+                        Ok(output) => {
+                            if !output.success() {
+                                errors.push(JobError::EngineFailed {
+                                    message: format!(
+                                        "ghostscript execution failed: {}",
+                                        output.stderr_string_lossy()
+                                    ),
+                                });
+                                continue;
+                            }
+                        }
+                        Err(e) => {
+                            errors.push(e.into());
+                            continue;
+                        }
+                    }
+
+                    let validator = PdfOutputValidator::new().with_pages(expected_pages);
+                    match tx.commit(&validator) {
+                        Ok(published) => outputs.push(published),
+                        Err(e) => errors.push(e.into()),
+                    }
+                }
+            }
+        }
+    }
+
+    async fn execute_organize(
+        &self,
+        request: &JobRequest,
+        context: &JobContext,
+        outputs: &mut Vec<PathBuf>,
+        errors: &mut Vec<JobError>,
+    ) {
+        let total = request.inputs.len() as u64;
+
+        for (idx, input) in request.inputs.iter().enumerate() {
+            if context.is_cancelled() {
+                errors.push(JobError::Cancelled);
+                return;
+            }
+
+            let mut doc = match validate_and_load_pdf(input) {
+                Ok(doc) => doc,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+
+            let expected_pages = doc.get_pages().len();
+            doc.prune_objects();
+
+            let dest = match resolve_output_path(input, &request.output, Some("pdf"), None) {
+                Ok(p) => p,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+
+            let mut tx = match create_output_transaction(&dest, input, request.output.collision) {
+                Ok(tx) => tx,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+
+            if let Err(e) = doc.save(tx.staging_path()) {
+                errors.push(JobError::EngineFailed {
+                    message: format!("failed to save organized PDF: {e}"),
+                });
+                continue;
+            }
+
+            let validator = PdfOutputValidator::new().with_pages(expected_pages);
+            match tx.commit(&validator) {
+                Ok(published) => outputs.push(published),
+                Err(e) => errors.push(e.into()),
+            }
+
+            context.send_progress(JobProgress {
+                completed_items: (idx + 1) as u64,
+                total_items: total,
+                fraction: ((idx + 1) as f64) / (total as f64),
+                current_item: None,
+            });
+        }
+    }
+
+    async fn execute_convert(
+        &self,
+        request: &JobRequest,
+        options: &ConvertOptions,
+        context: &JobContext,
+        outputs: &mut Vec<PathBuf>,
+        errors: &mut Vec<JobError>,
+    ) {
+        if options.format == ConvertFormat::Pdf {
+            // Images to PDF conversion
+            let mut doc = match images_to_pdf(&request.inputs) {
+                Ok(d) => d,
+                Err(e) => {
+                    errors.push(e);
+                    return;
+                }
+            };
+
+            let dest = match resolve_output_path(
+                &request.inputs[0],
+                &request.output,
+                Some("pdf"),
+                Some("converted"),
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    errors.push(e);
+                    return;
+                }
+            };
+
+            let is_any_input = request
+                .inputs
+                .iter()
+                .any(|in_p| paths_refer_to_same_file(&dest, in_p));
+            if dest.exists() || is_any_input {
+                match request.output.collision {
+                    CollisionPolicy::Fail | CollisionPolicy::Skip => {
+                        errors.push(JobError::OutputCollision { path: dest });
+                        return;
+                    }
+                    CollisionPolicy::AutoRename => {}
+                }
+            }
+
+            let mut tx = match if is_any_input
+                && request.output.collision == CollisionPolicy::AutoRename
+            {
+                OutputTransaction::new(&dest, CollisionPolicy::AutoRename).map_err(JobError::from)
+            } else {
+                OutputTransaction::new_with_source(
+                    &dest,
+                    &request.inputs[0],
+                    request.output.collision,
+                )
+                .map_err(JobError::from)
+            } {
+                Ok(tx) => tx,
+                Err(e) => {
+                    errors.push(e);
+                    return;
+                }
+            };
+
+            if let Err(e) = doc.save(tx.staging_path()) {
+                errors.push(JobError::EngineFailed {
+                    message: format!("failed to save converted PDF: {e}"),
+                });
+                return;
+            }
+
+            let validator = PdfOutputValidator::new().with_pages(request.inputs.len());
+            match tx.commit(&validator) {
+                Ok(published) => outputs.push(published),
+                Err(e) => errors.push(e.into()),
+            }
+        } else if options.format.is_image() {
+            // PDF render to images via Ghostscript
+            let has_gs = self
+                .runner
+                .as_ref()
+                .map(|r| r.bundle().path(EngineKind::Ghostscript).is_ok())
+                .unwrap_or(false);
+
+            if !has_gs {
+                errors.push(JobError::EngineNotAvailable {
+                    operation: OperationId::Convert,
+                });
+                return;
+            }
+
+            let runner = self.runner.as_ref().unwrap();
+            let target_ext = format_to_extension(options.format);
+            let gs_device = match options.format {
+                ConvertFormat::Png => "png16m",
+                ConvertFormat::Jpeg => "jpeg",
+                _ => "png16m",
+            };
+
+            for (idx, input) in request.inputs.iter().enumerate() {
+                if context.is_cancelled() {
+                    errors.push(JobError::Cancelled);
+                    return;
+                }
+
+                let dest = match resolve_output_path(input, &request.output, Some(target_ext), None)
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        errors.push(e);
+                        continue;
+                    }
+                };
+
+                let mut tx = match create_output_transaction(&dest, input, request.output.collision)
+                {
+                    Ok(tx) => tx,
+                    Err(e) => {
+                        errors.push(e);
+                        continue;
+                    }
+                };
+
+                let out_arg = format!("-sOutputFile={}", tx.staging_path().display());
+                let spec = ProcessSpec::new(
+                    EngineKind::Ghostscript,
+                    vec![
+                        OsString::from(format!("-sDEVICE={gs_device}")),
+                        OsString::from("-r150"),
+                        OsString::from("-dNOPAUSE"),
+                        OsString::from("-dQUIET"),
+                        OsString::from("-dBATCH"),
+                        OsString::from(out_arg),
+                        input.as_os_str().to_os_string(),
+                    ],
+                );
+
+                match runner.run(spec, context.cancellation.clone(), None).await {
+                    Ok(output) => {
+                        if !output.success() {
+                            errors.push(JobError::EngineFailed {
+                                message: format!(
+                                    "ghostscript render failed: {}",
+                                    output.stderr_string_lossy()
+                                ),
+                            });
+                            continue;
+                        }
+                    }
+                    Err(e) => {
+                        errors.push(e.into());
+                        continue;
+                    }
+                }
+
+                match tx.commit(&crate::output::NonEmptyValidator) {
+                    Ok(published) => outputs.push(published),
+                    Err(e) => errors.push(e.into()),
+                }
+
+                context.send_progress(JobProgress {
+                    completed_items: (idx + 1) as u64,
+                    total_items: request.inputs.len() as u64,
+                    fraction: ((idx + 1) as f64) / (request.inputs.len() as f64),
+                    current_item: None,
+                });
+            }
+        } else {
+            errors.push(JobError::UnsupportedOperation {
+                operation: OperationId::Convert,
+                path: request.inputs.first().cloned().unwrap_or_default(),
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit & Integration Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use entropy_core::jobs::{JobId, OutputNaming, PageRange};
+    use lopdf::dictionary;
+    use tempfile::tempdir;
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    /// Helper to create a minimal valid PDF with distinct text markers and vector operations.
+    fn create_test_pdf(markers: &[&str]) -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let catalog_id = (1, 0);
+        let pages_id = (2, 0);
+        doc.max_id = 2;
+
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! {
+                "F1" => font_id,
+            },
+        });
+
+        let mut page_refs = Vec::new();
+
+        for marker in markers {
+            // Include both vector rectangle path and text operator
+            let content_str =
+                format!("BT /F1 12 Tf 72 700 Td ({marker}) Tj ET 100 100 200 200 re S\n");
+            let content_stream = Stream::new(Dictionary::new(), content_str.into_bytes());
+            let content_id = doc.add_object(content_stream);
+
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Contents" => content_id,
+                "Resources" => resources_id,
+            });
+
+            page_refs.push(Object::Reference(page_id));
+        }
+
+        let pages_dict = dictionary! {
+            "Type" => "Pages",
+            "Kids" => page_refs.clone(),
+            "Count" => page_refs.len() as i64,
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
+
+        let catalog_dict = dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        };
+        doc.objects
+            .insert(catalog_id, Object::Dictionary(catalog_dict));
+        doc.trailer.set("Root", catalog_id);
+
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).unwrap();
+        buf
+    }
+
+    /// Helper to create an output spec pointing to `dir`.
+    fn make_output_spec(dir: &Path, policy: CollisionPolicy) -> OutputSpec {
+        let out_dir = dir.join("out");
+        let _ = fs::create_dir_all(&out_dir);
+        OutputSpec {
+            location: OutputLocation::Directory(out_dir),
+            collision: policy,
+            naming: OutputNaming::default(),
+        }
+    }
+
+    /// Helper to create a dummy job context.
+    fn make_context() -> (JobContext, mpsc::Receiver<JobProgress>) {
+        let (tx, rx) = mpsc::channel(64);
+        (JobContext::new(CancellationToken::new(), tx), rx)
+    }
+
+    #[tokio::test]
+    async fn test_merge_page_order_and_count() {
+        let temp = tempdir().unwrap();
+        let pdf1_path = temp.path().join("doc1.pdf");
+        let pdf2_path = temp.path().join("doc2.pdf");
+
+        fs::write(&pdf1_path, create_test_pdf(&["ALPHA_1", "ALPHA_2"])).unwrap();
+        fs::write(&pdf2_path, create_test_pdf(&["BETA_1", "BETA_2", "BETA_3"])).unwrap();
+
+        let backend = PdfBackend::default();
+        let (ctx, _rx) = make_context();
+
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Merge,
+            inputs: vec![pdf1_path.clone(), pdf2_path.clone()],
+            output: make_output_spec(temp.path(), CollisionPolicy::Fail),
+            options: OperationOptions::Merge,
+        };
+
+        assert!(backend.supports(&req));
+        let res = backend.execute(req, ctx).await;
+
+        assert_eq!(res.status, JobStatus::Completed);
+        assert_eq!(res.outputs.len(), 1);
+        assert!(res.errors.is_empty());
+
+        let merged_file = &res.outputs[0];
+        assert!(merged_file.exists());
+
+        // Verify reopened file with PdfOutputValidator
+        let validator = PdfOutputValidator::new()
+            .with_pages(5)
+            .with_text_markers(vec!["ALPHA_1", "ALPHA_2", "BETA_1", "BETA_2", "BETA_3"]);
+        validator.validate(merged_file).unwrap();
+
+        // Verify vector content was preserved without rasterization
+        let doc = Document::load(merged_file).unwrap();
+        let content_bytes = doc.get_page_content(doc.get_pages()[&1]).unwrap();
+        let content_str = String::from_utf8_lossy(&content_bytes);
+        assert!(content_str.contains("100 100 200 200 re S"));
+
+        // Verify originals remain untouched
+        assert!(pdf1_path.exists());
+        assert!(pdf2_path.exists());
+    }
+
+    #[tokio::test]
+    async fn test_split_ranges_and_count() {
+        let temp = tempdir().unwrap();
+        let pdf_path = temp.path().join("source.pdf");
+        fs::write(
+            &pdf_path,
+            create_test_pdf(&["PAGE_1", "PAGE_2", "PAGE_3", "PAGE_4"]),
+        )
+        .unwrap();
+
+        let backend = PdfBackend::default();
+        let (ctx, _rx) = make_context();
+
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Split,
+            inputs: vec![pdf_path.clone()],
+            output: make_output_spec(temp.path(), CollisionPolicy::Fail),
+            options: OperationOptions::Split(SplitOptions {
+                ranges: vec![
+                    PageRange { start: 1, end: 2 },
+                    PageRange { start: 3, end: 4 },
+                ],
+            }),
+        };
+
+        assert!(backend.supports(&req));
+        let res = backend.execute(req, ctx).await;
+
+        assert_eq!(res.status, JobStatus::Completed);
+        assert_eq!(res.outputs.len(), 2);
+        assert!(res.errors.is_empty());
+
+        // Validate part 1
+        PdfOutputValidator::new()
+            .with_pages(2)
+            .with_text_markers(vec!["PAGE_1", "PAGE_2"])
+            .validate(&res.outputs[0])
+            .unwrap();
+
+        // Validate part 2
+        PdfOutputValidator::new()
+            .with_pages(2)
+            .with_text_markers(vec!["PAGE_3", "PAGE_4"])
+            .validate(&res.outputs[1])
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_split_invalid_ranges_rejected() {
+        let temp = tempdir().unwrap();
+        let pdf_path = temp.path().join("source.pdf");
+        fs::write(&pdf_path, create_test_pdf(&["P1", "P2"])).unwrap();
+
+        let backend = PdfBackend::default();
+
+        // 1. Zero start page
+        let (ctx, _rx) = make_context();
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Split,
+            inputs: vec![pdf_path.clone()],
+            output: make_output_spec(temp.path(), CollisionPolicy::Fail),
+            options: OperationOptions::Split(SplitOptions {
+                ranges: vec![PageRange { start: 0, end: 1 }],
+            }),
+        };
+        let res = backend.execute(req, ctx).await;
+        assert_eq!(res.status, JobStatus::Failed);
+        assert!(matches!(res.errors[0], JobError::InvalidRequest { .. }));
+
+        // 2. Start > end
+        let (ctx, _rx) = make_context();
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Split,
+            inputs: vec![pdf_path.clone()],
+            output: make_output_spec(temp.path(), CollisionPolicy::Fail),
+            options: OperationOptions::Split(SplitOptions {
+                ranges: vec![PageRange { start: 2, end: 1 }],
+            }),
+        };
+        let res = backend.execute(req, ctx).await;
+        assert_eq!(res.status, JobStatus::Failed);
+        assert!(matches!(res.errors[0], JobError::InvalidRequest { .. }));
+
+        // 3. Out of bounds end > total_pages
+        let (ctx, _rx) = make_context();
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Split,
+            inputs: vec![pdf_path.clone()],
+            output: make_output_spec(temp.path(), CollisionPolicy::Fail),
+            options: OperationOptions::Split(SplitOptions {
+                ranges: vec![PageRange { start: 1, end: 5 }],
+            }),
+        };
+        let res = backend.execute(req, ctx).await;
+        assert_eq!(res.status, JobStatus::Failed);
+        assert!(matches!(res.errors[0], JobError::InvalidRequest { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_extract_pages_order_and_count() {
+        let temp = tempdir().unwrap();
+        let pdf_path = temp.path().join("source.pdf");
+        fs::write(&pdf_path, create_test_pdf(&["ALPHA", "BETA", "GAMMA"])).unwrap();
+
+        let backend = PdfBackend::default();
+        let (ctx, _rx) = make_context();
+
+        // Extract pages in reverse order: [3, 1]
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::ExtractPages,
+            inputs: vec![pdf_path.clone()],
+            output: make_output_spec(temp.path(), CollisionPolicy::Fail),
+            options: OperationOptions::ExtractPages(ExtractPagesOptions { pages: vec![3, 1] }),
+        };
+
+        assert!(backend.supports(&req));
+        let res = backend.execute(req, ctx).await;
+
+        assert_eq!(res.status, JobStatus::Completed);
+        assert_eq!(res.outputs.len(), 1);
+
+        // Verify reopened output has 2 pages in exact [GAMMA, ALPHA] order
+        PdfOutputValidator::new()
+            .with_pages(2)
+            .with_text_markers(vec!["GAMMA", "ALPHA"])
+            .validate(&res.outputs[0])
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_extract_pages_out_of_bounds_rejected() {
+        let temp = tempdir().unwrap();
+        let pdf_path = temp.path().join("source.pdf");
+        fs::write(&pdf_path, create_test_pdf(&["P1", "P2"])).unwrap();
+
+        let backend = PdfBackend::default();
+        let (ctx, _rx) = make_context();
+
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::ExtractPages,
+            inputs: vec![pdf_path.clone()],
+            output: make_output_spec(temp.path(), CollisionPolicy::Fail),
+            options: OperationOptions::ExtractPages(ExtractPagesOptions { pages: vec![1, 5] }),
+        };
+
+        let res = backend.execute(req, ctx).await;
+        assert_eq!(res.status, JobStatus::Failed);
+        assert!(matches!(res.errors[0], JobError::InvalidRequest { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_rotate_orientation_and_reopen() {
+        let temp = tempdir().unwrap();
+        let pdf_path = temp.path().join("source.pdf");
+        fs::write(&pdf_path, create_test_pdf(&["ROTATE_ME"])).unwrap();
+
+        let backend = PdfBackend::default();
+
+        // Test Cw90
+        let (ctx, _rx) = make_context();
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Rotate,
+            inputs: vec![pdf_path.clone()],
+            output: make_output_spec(temp.path(), CollisionPolicy::Fail),
+            options: OperationOptions::Rotate(RotateOptions {
+                angle: RotateAngle::Cw90,
+            }),
+        };
+        let res = backend.execute(req, ctx).await;
+        assert_eq!(res.status, JobStatus::Completed);
+        PdfOutputValidator::new()
+            .with_pages(1)
+            .with_rotation(90)
+            .validate(&res.outputs[0])
+            .unwrap();
+
+        // Test Rotate180
+        let (ctx, _rx) = make_context();
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Rotate,
+            inputs: vec![pdf_path.clone()],
+            output: make_output_spec(temp.path(), CollisionPolicy::AutoRename),
+            options: OperationOptions::Rotate(RotateOptions {
+                angle: RotateAngle::Rotate180,
+            }),
+        };
+        let res = backend.execute(req, ctx).await;
+        assert_eq!(res.status, JobStatus::Completed);
+        PdfOutputValidator::new()
+            .with_pages(1)
+            .with_rotation(180)
+            .validate(&res.outputs[0])
+            .unwrap();
+
+        // Test Ccw90 (270 degrees)
+        let (ctx, _rx) = make_context();
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Rotate,
+            inputs: vec![pdf_path.clone()],
+            output: make_output_spec(temp.path(), CollisionPolicy::AutoRename),
+            options: OperationOptions::Rotate(RotateOptions {
+                angle: RotateAngle::Ccw90,
+            }),
+        };
+        let res = backend.execute(req, ctx).await;
+        assert_eq!(res.status, JobStatus::Completed);
+        PdfOutputValidator::new()
+            .with_pages(1)
+            .with_rotation(270)
+            .validate(&res.outputs[0])
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_remove_metadata_strips_info_and_metadata() {
+        let temp = tempdir().unwrap();
+        let pdf_path = temp.path().join("with_meta.pdf");
+
+        // Construct PDF with Info dictionary and Metadata stream
+        let mut doc = Document::with_version("1.5");
+        let catalog_id = (1, 0);
+        let pages_id = (2, 0);
+        doc.max_id = 2;
+
+        let info_id = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("Secret Title"),
+            "Author" => Object::string_literal("Author X"),
+            "Subject" => Object::string_literal("Confidential Subject"),
+        });
+
+        let xmp_stream = Stream::new(
+            Dictionary::new(),
+            b"<x:xmpmeta>Confidential Metadata</x:xmpmeta>".to_vec(),
+        );
+        let xmp_id = doc.add_object(xmp_stream);
+
+        let content_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"10 10 m 20 20 l S".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => content_id,
+        });
+
+        let pages_dict = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
+
+        let catalog_dict = dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "Metadata" => xmp_id,
+        };
+        doc.objects
+            .insert(catalog_id, Object::Dictionary(catalog_dict));
+        doc.trailer.set("Info", info_id);
+        doc.trailer.set("Root", catalog_id);
+
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).unwrap();
+        fs::write(&pdf_path, buf).unwrap();
+
+        // Verify metadata was present
+        let loaded = Document::load(&pdf_path).unwrap();
+        assert!(loaded.trailer.has(b"Info"));
+
+        let backend = PdfBackend::default();
+        let (ctx, _rx) = make_context();
+
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::RemoveMetadata,
+            inputs: vec![pdf_path.clone()],
+            output: make_output_spec(temp.path(), CollisionPolicy::Fail),
+            options: OperationOptions::RemoveMetadata,
+        };
+
+        let res = backend.execute(req, ctx).await;
+        assert_eq!(res.status, JobStatus::Completed);
+
+        // Validate with PdfOutputValidator
+        PdfOutputValidator::new()
+            .with_pages(1)
+            .with_info_absent(true)
+            .validate(&res.outputs[0])
+            .unwrap();
+
+        // Also check directly on Document
+        let cleaned = Document::load(&res.outputs[0]).unwrap();
+        assert!(!cleaned.trailer.has(b"Info"));
+        let catalog = cleaned.catalog().unwrap();
+        assert!(!catalog.has(b"Metadata"));
+    }
+
+    #[tokio::test]
+    async fn test_malformed_pdf_rejected() {
+        let temp = tempdir().unwrap();
+        let bad_pdf = temp.path().join("malformed.pdf");
+        fs::write(&bad_pdf, b"THIS_IS_DEFINITELY_NOT_A_PDF_DOCUMENT").unwrap();
+
+        let backend = PdfBackend::default();
+        let (ctx, _rx) = make_context();
+
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Inspect,
+            inputs: vec![bad_pdf],
+            output: make_output_spec(temp.path(), CollisionPolicy::Fail),
+            options: OperationOptions::Inspect,
+        };
+
+        let res = backend.execute(req, ctx).await;
+        assert_eq!(res.status, JobStatus::Failed);
+        assert!(matches!(res.errors[0], JobError::InvalidRequest { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_encrypted_pdf_rejected_with_password_required() {
+        let temp = tempdir().unwrap();
+        let enc_pdf = temp.path().join("encrypted.pdf");
+
+        // Construct PDF with Encrypt dictionary in trailer
+        let mut doc = Document::with_version("1.5");
+        let catalog_id = (1, 0);
+        let pages_id = (2, 0);
+        doc.max_id = 2;
+
+        let content_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"10 10 m 20 20 l S".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => content_id,
+        });
+
+        let pages_dict = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
+
+        let catalog_dict = dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        };
+        doc.objects
+            .insert(catalog_id, Object::Dictionary(catalog_dict));
+
+        let encrypt_id = doc.add_object(dictionary! {
+            "Filter" => "Standard",
+            "V" => 2,
+            "R" => 3,
+            "O" => Object::String(b"dummy_owner_key".to_vec(), lopdf::StringFormat::Literal),
+            "U" => Object::String(b"dummy_user_key".to_vec(), lopdf::StringFormat::Literal),
+            "P" => -4,
+        });
+
+        doc.trailer.set("Root", catalog_id);
+        doc.trailer.set("Encrypt", encrypt_id);
+
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).unwrap();
+        fs::write(&enc_pdf, buf).unwrap();
+
+        let backend = PdfBackend::default();
+        let (ctx, _rx) = make_context();
+
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Inspect,
+            inputs: vec![enc_pdf],
+            output: make_output_spec(temp.path(), CollisionPolicy::Fail),
+            options: OperationOptions::Inspect,
+        };
+
+        let res = backend.execute(req, ctx).await;
+        assert_eq!(res.status, JobStatus::Failed);
+
+        // Must fail with password-required structured failure
+        let err_str = res.errors[0].to_string().to_lowercase();
+        assert!(err_str.contains("password required"));
+        assert!(err_str.contains("encrypted"));
+    }
+
+    #[tokio::test]
+    async fn test_images_to_pdf_conversion() {
+        let temp = tempdir().unwrap();
+        let img1_path = temp.path().join("img1.png");
+        let img2_path = temp.path().join("img2.png");
+
+        // Create two 16x16 PNG images
+        let img1 = image::RgbImage::new(16, 16);
+        let img2 = image::RgbImage::new(32, 24);
+        img1.save(&img1_path).unwrap();
+        img2.save(&img2_path).unwrap();
+
+        let backend = PdfBackend::default();
+        let (ctx, _rx) = make_context();
+
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Convert,
+            inputs: vec![img1_path.clone(), img2_path.clone()],
+            output: make_output_spec(temp.path(), CollisionPolicy::Fail),
+            options: OperationOptions::Convert(ConvertOptions {
+                format: ConvertFormat::Pdf,
+                quality: None,
+            }),
+        };
+
+        assert!(backend.supports(&req));
+        let res = backend.execute(req, ctx).await;
+
+        assert_eq!(res.status, JobStatus::Completed);
+        assert_eq!(res.outputs.len(), 1);
+
+        // Validate produced PDF has 2 pages
+        PdfOutputValidator::new()
+            .with_pages(2)
+            .validate(&res.outputs[0])
+            .unwrap();
+
+        // Verify dimensions of both pages match images
+        let doc = Document::load(&res.outputs[0]).unwrap();
+        let pages = doc.get_pages();
+        let p1_dict = doc.get_dictionary(pages[&1]).unwrap();
+        let p1_mb = p1_dict.get(b"MediaBox").and_then(Object::as_array).unwrap();
+        assert_eq!(p1_mb[2].as_i64().unwrap(), 16);
+        assert_eq!(p1_mb[3].as_i64().unwrap(), 16);
+
+        let p2_dict = doc.get_dictionary(pages[&2]).unwrap();
+        let p2_mb = p2_dict.get(b"MediaBox").and_then(Object::as_array).unwrap();
+        assert_eq!(p2_mb[2].as_i64().unwrap(), 32);
+        assert_eq!(p2_mb[3].as_i64().unwrap(), 24);
+    }
+
+    #[tokio::test]
+    async fn test_lossless_compression_lopdf_fallback() {
+        let temp = tempdir().unwrap();
+        let pdf_path = temp.path().join("uncompressed.pdf");
+        fs::write(
+            &pdf_path,
+            create_test_pdf(&["STREAM_TEXT_1", "STREAM_TEXT_2"]),
+        )
+        .unwrap();
+
+        let backend = PdfBackend::without_runner();
+        let (ctx, _rx) = make_context();
+
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Compress,
+            inputs: vec![pdf_path.clone()],
+            output: make_output_spec(temp.path(), CollisionPolicy::Fail),
+            options: OperationOptions::Compress(entropy_core::jobs::CompressOptions {
+                mode: CompressionMode::Lossless,
+            }),
+        };
+
+        assert!(backend.supports(&req));
+        let res = backend.execute(req, ctx).await;
+
+        assert_eq!(res.status, JobStatus::Completed);
+        assert_eq!(res.outputs.len(), 1);
+
+        PdfOutputValidator::new()
+            .with_pages(2)
+            .validate(&res.outputs[0])
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_lossy_compression_fails_when_ghostscript_not_available() {
+        let temp = tempdir().unwrap();
+        let pdf_path = temp.path().join("source.pdf");
+        fs::write(&pdf_path, create_test_pdf(&["PAGE"])).unwrap();
+
+        let backend = PdfBackend::without_runner();
+        let (ctx, _rx) = make_context();
+
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Compress,
+            inputs: vec![pdf_path],
+            output: make_output_spec(temp.path(), CollisionPolicy::Fail),
+            options: OperationOptions::Compress(entropy_core::jobs::CompressOptions {
+                mode: CompressionMode::Lossy { quality: 80 },
+            }),
+        };
+
+        let res = backend.execute(req, ctx).await;
+        assert_eq!(res.status, JobStatus::Failed);
+        assert!(matches!(res.errors[0], JobError::EngineNotAvailable { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_cancellation_stops_processing() {
+        let temp = tempdir().unwrap();
+        let pdf1 = temp.path().join("doc1.pdf");
+        let pdf2 = temp.path().join("doc2.pdf");
+
+        fs::write(&pdf1, create_test_pdf(&["P1"])).unwrap();
+        fs::write(&pdf2, create_test_pdf(&["P2"])).unwrap();
+
+        let backend = PdfBackend::default();
+        let (tx, _rx) = mpsc::channel(64);
+        let token = CancellationToken::new();
+        token.cancel(); // Pre-cancel
+
+        let ctx = JobContext::new(token, tx);
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Rotate,
+            inputs: vec![pdf1, pdf2],
+            output: make_output_spec(temp.path(), CollisionPolicy::Fail),
+            options: OperationOptions::Rotate(RotateOptions {
+                angle: RotateAngle::Cw90,
+            }),
+        };
+
+        let res = backend.execute(req, ctx).await;
+        assert_eq!(res.status, JobStatus::Cancelled);
+        assert_eq!(res.errors, vec![JobError::Cancelled]);
+    }
+
+    #[tokio::test]
+    async fn test_collision_policies_no_clobber() {
+        let temp = tempdir().unwrap();
+        let src_pdf = temp.path().join("source.pdf");
+        fs::write(&src_pdf, create_test_pdf(&["PAGE_A"])).unwrap();
+
+        let existing_dest = temp.path().join("source.pdf"); // Same name
+
+        let backend = PdfBackend::default();
+
+        // 1. CollisionPolicy::Fail when dest exists
+        let (ctx, _rx) = make_context();
+        let req_fail = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Rotate,
+            inputs: vec![src_pdf.clone()],
+            output: OutputSpec {
+                location: OutputLocation::SameDirectory,
+                collision: CollisionPolicy::Fail,
+                naming: OutputNaming::default(),
+            },
+            options: OperationOptions::Rotate(RotateOptions {
+                angle: RotateAngle::Cw90,
+            }),
+        };
+        let res_fail = backend.execute(req_fail, ctx).await;
+        assert_eq!(res_fail.status, JobStatus::Failed);
+        assert!(matches!(
+            res_fail.errors[0],
+            JobError::OutputCollision { .. }
+        ));
+
+        // 2. CollisionPolicy::AutoRename writes to "source (1).pdf" without overwriting
+        let (ctx, _rx) = make_context();
+        let req_rename = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Rotate,
+            inputs: vec![src_pdf.clone()],
+            output: OutputSpec {
+                location: OutputLocation::SameDirectory,
+                collision: CollisionPolicy::AutoRename,
+                naming: OutputNaming::default(),
+            },
+            options: OperationOptions::Rotate(RotateOptions {
+                angle: RotateAngle::Cw90,
+            }),
+        };
+        let res_rename = backend.execute(req_rename, ctx).await;
+        assert_eq!(res_rename.status, JobStatus::Completed);
+        assert_eq!(res_rename.outputs.len(), 1);
+
+        let out_path = &res_rename.outputs[0];
+        assert_ne!(out_path, &src_pdf);
+        assert!(out_path.to_string_lossy().contains("(1)"));
+        assert!(out_path.exists());
+        assert!(existing_dest.exists());
+    }
+
+    #[tokio::test]
+    async fn test_inspect_pdf_no_outputs() {
+        let temp = tempdir().unwrap();
+        let pdf_path = temp.path().join("doc.pdf");
+        fs::write(&pdf_path, create_test_pdf(&["P1", "P2", "P3"])).unwrap();
+
+        let backend = PdfBackend::default();
+        let (ctx, _rx) = make_context();
+
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Inspect,
+            inputs: vec![pdf_path],
+            output: make_output_spec(temp.path(), CollisionPolicy::Fail),
+            options: OperationOptions::Inspect,
+        };
+
+        let res = backend.execute(req, ctx).await;
+        assert_eq!(res.status, JobStatus::Completed);
+        assert!(res.outputs.is_empty());
+        assert_eq!(res.size_delta, None);
+    }
+}

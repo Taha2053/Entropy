@@ -1,0 +1,634 @@
+//! Content-aware file detection.
+//!
+//! Reads bounded file headers (magic bytes) to determine the true type of a
+//! file. Extension is only a fallback when content sniffing is inconclusive.
+
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+// ---------------------------------------------------------------------------
+// FileKind
+// ---------------------------------------------------------------------------
+
+/// Broad category a file belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FileKind {
+    Image,
+    Video,
+    Audio,
+    Pdf,
+    Archive,
+    Directory,
+    Unknown,
+}
+
+// ---------------------------------------------------------------------------
+// DetectedFile
+// ---------------------------------------------------------------------------
+
+/// Result of successfully detecting a single filesystem entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedFile {
+    pub path: PathBuf,
+    pub kind: FileKind,
+    /// MIME type string, e.g. `"image/png"` or `"application/octet-stream"`.
+    pub mime: String,
+    /// Byte size (0 for directories).
+    pub size: u64,
+}
+
+// ---------------------------------------------------------------------------
+// DetectionError
+// ---------------------------------------------------------------------------
+
+/// Errors that prevent detection of a single path.
+#[derive(Debug, thiserror::Error)]
+pub enum DetectionError {
+    #[error("path does not exist: {}", path.display())]
+    NotFound { path: PathBuf },
+
+    #[error("permission denied: {}", path.display())]
+    PermissionDenied { path: PathBuf },
+
+    #[error("I/O error reading {}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("path is not a regular file or directory: {}", path.display())]
+    NotFileOrDirectory { path: PathBuf },
+}
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Maximum bytes read for magic-byte sniffing. The `infer` crate needs at most
+/// a few hundred bytes; 8 KiB is generous and bounds memory for adversarial
+/// files.
+const SNIFF_LIMIT: usize = 8192;
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Detect the kind and MIME type of a single path.
+///
+/// Directories are returned as `FileKind::Directory` with MIME
+/// `"inode/directory"`. Regular files are sniffed by content first; the
+/// extension is used as a fallback only when content detection is
+/// inconclusive.
+pub fn detect_file(path: &Path) -> Result<DetectedFile, DetectionError> {
+    let metadata = fs::symlink_metadata(path).map_err(|e| io_to_detection(path, e))?;
+
+    if metadata.is_symlink() {
+        // Follow symlinks: get the real metadata.
+        let metadata = fs::metadata(path).map_err(|e| io_to_detection(path, e))?;
+        return detect_with_metadata(path, &metadata);
+    }
+
+    detect_with_metadata(path, &metadata)
+}
+
+/// Detect every path in the slice, collecting successes and per-path errors.
+pub fn detect_paths(paths: &[PathBuf]) -> (Vec<DetectedFile>, Vec<DetectionError>) {
+    let mut files = Vec::with_capacity(paths.len());
+    let mut errors = Vec::new();
+    for p in paths {
+        match detect_file(p) {
+            Ok(f) => files.push(f),
+            Err(e) => errors.push(e),
+        }
+    }
+    (files, errors)
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+fn detect_with_metadata(
+    path: &Path,
+    metadata: &fs::Metadata,
+) -> Result<DetectedFile, DetectionError> {
+    if metadata.is_dir() {
+        return Ok(DetectedFile {
+            path: path.to_path_buf(),
+            kind: FileKind::Directory,
+            mime: "inode/directory".to_owned(),
+            size: 0,
+        });
+    }
+
+    if !metadata.is_file() {
+        return Err(DetectionError::NotFileOrDirectory {
+            path: path.to_path_buf(),
+        });
+    }
+
+    let size = metadata.len();
+
+    // Read bounded header.
+    let header = read_header(path)?;
+
+    // 1. Content-first detection via magic bytes.
+    if is_tiff(&header) {
+        return Ok(DetectedFile {
+            path: path.to_path_buf(),
+            kind: FileKind::Image,
+            mime: "image/tiff".to_owned(),
+            size,
+        });
+    }
+
+    if let Some(inferred) = infer::get(&header) {
+        let mime_str = inferred.mime_type();
+        let kind = mime_to_kind(mime_str);
+        return Ok(DetectedFile {
+            path: path.to_path_buf(),
+            kind,
+            mime: mime_str.to_owned(),
+            size,
+        });
+    }
+
+    // 2. Extension fallback via `mime_guess`.
+    if let Some(guessed) = mime_guess::from_path(path).first() {
+        let mime_str = guessed.as_ref();
+        let kind = mime_to_kind(mime_str);
+        return Ok(DetectedFile {
+            path: path.to_path_buf(),
+            kind,
+            mime: mime_str.to_owned(),
+            size,
+        });
+    }
+
+    // 3. Truly unknown.
+    Ok(DetectedFile {
+        path: path.to_path_buf(),
+        kind: FileKind::Unknown,
+        mime: "application/octet-stream".to_owned(),
+        size,
+    })
+}
+
+/// Read at most [`SNIFF_LIMIT`] bytes from the start of a file.
+fn read_header(path: &Path) -> Result<Vec<u8>, DetectionError> {
+    let mut file = fs::File::open(path).map_err(|e| io_to_detection(path, e))?;
+    let mut buf = vec![0u8; SNIFF_LIMIT];
+    let n = file.read(&mut buf).map_err(|e| io_to_detection(path, e))?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+/// Returns `true` if `buf` starts with the TIFF magic bytes for either
+/// little-endian (`II*\0`) or big-endian (`MM\0*`).
+fn is_tiff(buf: &[u8]) -> bool {
+    buf.starts_with(b"II*\0") || buf.starts_with(b"MM\0*")
+}
+
+/// Map a MIME type string to a [`FileKind`].
+fn mime_to_kind(mime: &str) -> FileKind {
+    // Primary type is the part before the slash.
+    let primary = mime.split('/').next().unwrap_or("");
+    match primary {
+        "image" => FileKind::Image,
+        "video" => FileKind::Video,
+        "audio" => FileKind::Audio,
+        _ => {
+            // Specific subtypes that don't follow the primary-type convention.
+            match mime {
+                "application/pdf" => FileKind::Pdf,
+                "application/zip"
+                | "application/x-zip-compressed"
+                | "application/gzip"
+                | "application/x-gzip"
+                | "application/x-tar"
+                | "application/x-bzip2"
+                | "application/x-xz"
+                | "application/x-7z-compressed"
+                | "application/x-rar-compressed"
+                | "application/vnd.rar"
+                | "application/x-compress"
+                | "application/zstd"
+                | "application/x-zstd" => FileKind::Archive,
+                _ => FileKind::Unknown,
+            }
+        }
+    }
+}
+
+/// Convert an [`io::Error`] into a [`DetectionError`], distinguishing
+/// not-found and permission errors.
+fn io_to_detection(path: &Path, e: io::Error) -> DetectionError {
+    match e.kind() {
+        io::ErrorKind::NotFound => DetectionError::NotFound {
+            path: path.to_path_buf(),
+        },
+        io::ErrorKind::PermissionDenied => DetectionError::PermissionDenied {
+            path: path.to_path_buf(),
+        },
+        _ => DetectionError::Io {
+            path: path.to_path_buf(),
+            source: e,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
+
+    /// Helper: write raw bytes into a file inside `dir`.
+    fn write_file(dir: &Path, name: &str, contents: &[u8]) -> PathBuf {
+        let p = dir.join(name);
+        fs::write(&p, contents).unwrap();
+        p
+    }
+
+    // --- PNG -----------------------------------------------------------------
+
+    #[test]
+    fn detect_png_by_content() {
+        let dir = TempDir::new().unwrap();
+        // Valid PNG header, but use a misleading `.txt` extension.
+        let png_header: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
+            0x00, 0x00, 0x00, 0x0D, // IHDR length
+            0x49, 0x48, 0x44, 0x52, // IHDR
+        ];
+        let p = write_file(dir.path(), "photo.txt", png_header);
+        let det = detect_file(&p).unwrap();
+        assert_eq!(det.kind, FileKind::Image);
+        assert_eq!(det.mime, "image/png");
+    }
+
+    // --- JPEG ----------------------------------------------------------------
+
+    #[test]
+    fn detect_jpeg_by_content() {
+        let dir = TempDir::new().unwrap();
+        // JPEG magic: FF D8 FF
+        let jpeg_header: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46];
+        let p = write_file(dir.path(), "image.bmp", jpeg_header);
+        let det = detect_file(&p).unwrap();
+        assert_eq!(det.kind, FileKind::Image);
+        assert!(det.mime.starts_with("image/jpeg"), "got: {}", det.mime);
+    }
+
+    // --- WebP ----------------------------------------------------------------
+
+    #[test]
+    fn detect_webp_by_content() {
+        let dir = TempDir::new().unwrap();
+        // RIFF....WEBP
+        let webp_header: &[u8] = &[
+            0x52, 0x49, 0x46, 0x46, // RIFF
+            0x00, 0x00, 0x00, 0x00, // size placeholder
+            0x57, 0x45, 0x42, 0x50, // WEBP
+        ];
+        let p = write_file(dir.path(), "file.xyz", webp_header);
+        let det = detect_file(&p).unwrap();
+        assert_eq!(det.kind, FileKind::Image);
+        assert_eq!(det.mime, "image/webp");
+    }
+
+    // --- TIFF ----------------------------------------------------------------
+
+    #[test]
+    fn detect_tiff_by_content() {
+        let dir = TempDir::new().unwrap();
+        // Little-endian TIFF: II 42 00
+        let tiff_header: &[u8] = &[0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00];
+        let p = write_file(dir.path(), "raw.bin", tiff_header);
+        let det = detect_file(&p).unwrap();
+        assert_eq!(det.kind, FileKind::Image);
+        assert_eq!(det.mime, "image/tiff");
+    }
+
+    #[test]
+    fn detect_tiff_minimal_little_endian() {
+        let dir = TempDir::new().unwrap();
+        // Minimal 4-byte little-endian TIFF magic: II*\0
+        let p = write_file(dir.path(), "minimal_le.bin", b"II*\0");
+        let det = detect_file(&p).unwrap();
+        assert_eq!(det.kind, FileKind::Image);
+        assert_eq!(det.mime, "image/tiff");
+    }
+
+    #[test]
+    fn detect_tiff_minimal_big_endian() {
+        let dir = TempDir::new().unwrap();
+        // Minimal 4-byte big-endian TIFF magic: MM\0*
+        let p = write_file(dir.path(), "minimal_be.txt", b"MM\0*");
+        let det = detect_file(&p).unwrap();
+        assert_eq!(det.kind, FileKind::Image);
+        assert_eq!(det.mime, "image/tiff");
+    }
+
+    #[test]
+    fn detect_tiff_big_endian_by_content() {
+        let dir = TempDir::new().unwrap();
+        // Big-endian TIFF: MM 00 42 with 8-byte header
+        let tiff_header: &[u8] = &[0x4D, 0x4D, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08];
+        let p = write_file(dir.path(), "photo.xyz", tiff_header);
+        let det = detect_file(&p).unwrap();
+        assert_eq!(det.kind, FileKind::Image);
+        assert_eq!(det.mime, "image/tiff");
+    }
+
+    #[test]
+    fn detect_tiff_mismatched_extension() {
+        let dir = TempDir::new().unwrap();
+        // TIFF content in files with misleading extensions
+        let p_le = write_file(
+            dir.path(),
+            "document.pdf",
+            b"II*\0\x08\x00\x00\x00extra data",
+        );
+        let det_le = detect_file(&p_le).unwrap();
+        assert_eq!(det_le.kind, FileKind::Image);
+        assert_eq!(det_le.mime, "image/tiff");
+
+        let p_be = write_file(dir.path(), "song.mp3", b"MM\0*\x00\x00\x00\x08extra data");
+        let det_be = detect_file(&p_be).unwrap();
+        assert_eq!(det_be.kind, FileKind::Image);
+        assert_eq!(det_be.mime, "image/tiff");
+    }
+
+    #[test]
+    fn tiff_extension_does_not_override_known_content() {
+        let dir = TempDir::new().unwrap();
+        // PNG header with .tiff extension must classify as PNG by content
+        let png_header: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52,
+        ];
+        let p = write_file(dir.path(), "fake.tiff", png_header);
+        let det = detect_file(&p).unwrap();
+        assert_eq!(det.kind, FileKind::Image);
+        assert_eq!(det.mime, "image/png");
+    }
+
+    // --- PDF -----------------------------------------------------------------
+
+    #[test]
+    fn detect_pdf_by_content() {
+        let dir = TempDir::new().unwrap();
+        let p = write_file(dir.path(), "document.jpg", b"%PDF-1.7\n");
+        let det = detect_file(&p).unwrap();
+        assert_eq!(det.kind, FileKind::Pdf);
+        assert_eq!(det.mime, "application/pdf");
+    }
+
+    // --- ZIP -----------------------------------------------------------------
+
+    #[test]
+    fn detect_zip_by_content() {
+        let dir = TempDir::new().unwrap();
+        // PK\x03\x04
+        let zip_header: &[u8] = &[0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00];
+        let p = write_file(dir.path(), "archive.png", zip_header);
+        let det = detect_file(&p).unwrap();
+        assert_eq!(det.kind, FileKind::Archive);
+        assert!(
+            det.mime.contains("zip"),
+            "expected zip mime, got: {}",
+            det.mime
+        );
+    }
+
+    // --- GZIP ----------------------------------------------------------------
+
+    #[test]
+    fn detect_gzip_by_content() {
+        let dir = TempDir::new().unwrap();
+        // Gzip magic: 1F 8B
+        let gz_header: &[u8] = &[0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let p = write_file(dir.path(), "data.csv", gz_header);
+        let det = detect_file(&p).unwrap();
+        assert_eq!(det.kind, FileKind::Archive);
+        assert!(
+            det.mime.contains("gzip") || det.mime.contains("gz"),
+            "expected gzip mime, got: {}",
+            det.mime
+        );
+    }
+    // --- TAR -----------------------------------------------------------------
+
+    #[test]
+    fn detect_tar_by_content() {
+        let dir = TempDir::new().unwrap();
+        // POSIX tar ustar magic at offset 257: "ustar\0" or "ustar  \0"
+        let mut tar_header = vec![0u8; 512];
+        tar_header[257..263].copy_from_slice(b"ustar\0");
+        let p = write_file(dir.path(), "archive.bin", &tar_header);
+        let det = detect_file(&p).unwrap();
+        assert_eq!(det.kind, FileKind::Archive);
+        assert!(
+            det.mime.contains("tar"),
+            "expected tar mime, got: {}",
+            det.mime
+        );
+    }
+
+    // --- Audio by content (FLAC) ---------------------------------------------
+
+    #[test]
+    fn detect_audio_by_content_flac() {
+        let dir = TempDir::new().unwrap();
+        // FLAC magic: "fLaC"
+        let flac_header: &[u8] = b"fLaC\x00\x00\x00\x22";
+        let p = write_file(dir.path(), "sound.xyz", flac_header);
+        let det = detect_file(&p).unwrap();
+        assert_eq!(det.kind, FileKind::Audio);
+        assert!(
+            det.mime.starts_with("audio/"),
+            "expected audio mime, got: {}",
+            det.mime
+        );
+    }
+
+    // --- Directory -----------------------------------------------------------
+
+    #[test]
+    fn detect_directory() {
+        let dir = TempDir::new().unwrap();
+        let sub = dir.path().join("subdir");
+        fs::create_dir(&sub).unwrap();
+        let det = detect_file(&sub).unwrap();
+        assert_eq!(det.kind, FileKind::Directory);
+        assert_eq!(det.mime, "inode/directory");
+        assert_eq!(det.size, 0);
+    }
+
+    // --- Unknown content → extension fallback --------------------------------
+
+    #[test]
+    fn fallback_to_extension_when_magic_unknown() {
+        let dir = TempDir::new().unwrap();
+        // Random bytes, not a valid magic header, but the extension is `.mp3`.
+        let p = write_file(dir.path(), "track.mp3", &[0x00, 0x01, 0x02, 0x03]);
+        let det = detect_file(&p).unwrap();
+        // mime_guess knows mp3 → audio/mpeg.
+        assert_eq!(det.kind, FileKind::Audio);
+        assert_eq!(det.mime, "audio/mpeg");
+    }
+
+    // --- Truly unknown -------------------------------------------------------
+
+    #[test]
+    fn fully_unknown_file() {
+        let dir = TempDir::new().unwrap();
+        let p = write_file(dir.path(), "blob.xyzzy", &[0x01, 0x02, 0x03, 0x04]);
+        let det = detect_file(&p).unwrap();
+        assert_eq!(det.kind, FileKind::Unknown);
+        assert_eq!(det.mime, "application/octet-stream");
+    }
+
+    // --- Mismatched extension follows content --------------------------------
+
+    #[test]
+    fn mismatched_extension_follows_content() {
+        let dir = TempDir::new().unwrap();
+        // File named .mp3 but content is a PNG.
+        let png_header: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52,
+        ];
+        let p = write_file(dir.path(), "song.mp3", png_header);
+        let det = detect_file(&p).unwrap();
+        assert_eq!(det.kind, FileKind::Image);
+        assert_eq!(det.mime, "image/png");
+    }
+
+    // --- Non-existent path ---------------------------------------------------
+
+    #[test]
+    fn nonexistent_path_is_error() {
+        let err = detect_file(Path::new("/nonexistent/path/file.txt")).unwrap_err();
+        assert!(matches!(err, DetectionError::NotFound { .. }));
+    }
+
+    // --- Not a regular file (symlink to missing, FIFO, etc.) -----------------
+
+    #[test]
+    fn dangling_symlink_is_not_found() {
+        let dir = TempDir::new().unwrap();
+        let link = dir.path().join("dangling");
+        symlink("/nonexistent/target", &link).unwrap();
+        let err = detect_file(&link).unwrap_err();
+        assert!(matches!(err, DetectionError::NotFound { .. }));
+    }
+
+    // --- detect_paths --------------------------------------------------------
+
+    #[test]
+    fn detect_paths_collects_successes_and_errors() {
+        let dir = TempDir::new().unwrap();
+        let good = write_file(dir.path(), "ok.txt", b"hello world");
+        let bad = dir.path().join("missing.txt");
+        let (files, errors) = detect_paths(&[good, bad]);
+        assert_eq!(files.len(), 1);
+        assert_eq!(errors.len(), 1);
+    }
+
+    // --- Empty file ----------------------------------------------------------
+
+    #[test]
+    fn empty_file_detected_as_unknown_or_by_extension() {
+        let dir = TempDir::new().unwrap();
+        // Empty file with no useful extension.
+        let p = write_file(dir.path(), "empty.xyzzy", &[]);
+        let det = detect_file(&p).unwrap();
+        // No magic, no known extension → unknown.
+        assert_eq!(det.kind, FileKind::Unknown);
+        assert_eq!(det.size, 0);
+    }
+
+    // --- Video by extension fallback -----------------------------------------
+
+    #[test]
+    fn video_extension_fallback() {
+        let dir = TempDir::new().unwrap();
+        // Random bytes with .mp4 extension; infer may or may not recognize the
+        // magic. With no valid ftyp box the content detection fails, so
+        // extension fallback kicks in.
+        let p = write_file(dir.path(), "clip.mp4", &[0x00; 16]);
+        let det = detect_file(&p).unwrap();
+        assert_eq!(det.kind, FileKind::Video);
+    }
+
+    // --- AVIF detection by content -------------------------------------------
+
+    #[test]
+    fn detect_avif_by_content() {
+        let dir = TempDir::new().unwrap();
+        // AVIF is an ISOBMFF container with ftyp "avif".
+        let mut avif_header = vec![0u8; 32];
+        // ftyp box: size(12) + "ftyp" + "avif"
+        avif_header[0..4].copy_from_slice(&[0x00, 0x00, 0x00, 0x20]); // box size 32
+        avif_header[4..8].copy_from_slice(b"ftyp");
+        avif_header[8..12].copy_from_slice(b"avif");
+        let p = write_file(dir.path(), "photo.xyz", &avif_header);
+        let det = detect_file(&p).unwrap();
+        assert_eq!(
+            det.kind,
+            FileKind::Image,
+            "AVIF should be Image, got {:?}",
+            det.kind
+        );
+    }
+
+    // --- BMP -----------------------------------------------------------------
+
+    #[test]
+    fn detect_bmp_by_content() {
+        let dir = TempDir::new().unwrap();
+        // BMP magic: "BM"
+        let mut bmp_header = vec![0u8; 54];
+        bmp_header[0] = b'B';
+        bmp_header[1] = b'M';
+        let p = write_file(dir.path(), "picture.doc", &bmp_header);
+        let det = detect_file(&p).unwrap();
+        assert_eq!(det.kind, FileKind::Image);
+        assert!(
+            det.mime.contains("bmp"),
+            "expected bmp mime, got: {}",
+            det.mime
+        );
+    }
+
+    // --- Symlink to valid file follows content -------------------------------
+
+    #[test]
+    fn symlink_follows_target_content() {
+        let dir = TempDir::new().unwrap();
+        let target = write_file(
+            dir.path(),
+            "real.png",
+            &[
+                0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+                0x44, 0x52,
+            ],
+        );
+        let link = dir.path().join("link.jpg");
+        symlink(&target, &link).unwrap();
+        let det = detect_file(&link).unwrap();
+        assert_eq!(det.kind, FileKind::Image);
+        assert_eq!(det.mime, "image/png");
+    }
+}

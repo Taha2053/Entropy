@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.entropy.Entropy</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-or-later</project_license>
+  <name>Entropy</name>
+  <summary>Local and offline file action workspace with radial controls</summary>
+  <description>
+    <p>
+      Entropy is a local, privacy-first file action workspace designed for fast,
+      keyboard- and pointer-driven workflows. Built natively with GTK 4 and Libadwaita,
+      Entropy operates strictly offline on your local machine with zero network calls,
+      zero telemetry, and no external service dependencies.
+    </p>
+    <p>
+      The signature interface features a restrained, high-precision radial action wheel
+      that determines available actions from content-aware file inspection rather than
+      file extensions alone. When multiple files are selected, the workspace calculates
+      the exact intersection of compatible operations.
+    </p>
+    <p>Current foundation features include:</p>
+    <ul>
+      <li>Fast content-based file detection and MIME sniffing for images, audio, video, PDF documents, and archives</li>
+      <li>Interactive radial action wheel with dead-zone cancellation, hold-and-release, and toggle modes</li>
+      <li>Full keyboard navigation with arrow-key wedge selection, Enter confirmation, and Escape cancellation</li>
+      <li>Unified selection model accepting files via standard file choosers and drag-and-drop</li>
+      <li>Configurable local preferences for system, light, or dark appearance, accent styling, concurrency limits, and reduced motion</li>
+      <li>Complete local privacy: files never leave your local system and no usage data is collected</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.entropy.Entropy.desktop</launchable>
+  <branding>
+    <color type="primary" scheme_preference="light">#3157D5</color>
+    <color type="primary" scheme_preference="dark">#6D8BFF</color>
+  </branding>
+  <url type="homepage">https://example.invalid/entropy</url>
+  <url type="bugtracker">https://example.invalid/entropy/issues</url>
+  <url type="vcs-browser">https://example.invalid/entropy</url>
+  <developer id="io.entropy">
+    <name>Entropy Contributors</name>
+  </developer>
+  <content_rating type="oars-1.1" />
+  <categories>
+    <category>Utility</category>
+    <category>Graphics</category>
+    <category>AudioVideo</category>
+  </categories>
+  <provides>
+    <binary>entropy</binary>
+    <mediatype>image/png</mediatype>
+    <mediatype>image/jpeg</mediatype>
+    <mediatype>image/webp</mediatype>
+    <mediatype>image/avif</mediatype>
+    <mediatype>image/gif</mediatype>
+    <mediatype>image/tiff</mediatype>
+    <mediatype>image/bmp</mediatype>
+    <mediatype>image/svg+xml</mediatype>
+    <mediatype>application/pdf</mediatype>
+    <mediatype>audio/mpeg</mediatype>
+    <mediatype>audio/ogg</mediatype>
+    <mediatype>audio/flac</mediatype>
+    <mediatype>audio/wav</mediatype>
+    <mediatype>audio/aac</mediatype>
+    <mediatype>video/mp4</mediatype>
+    <mediatype>video/webm</mediatype>
+    <mediatype>video/x-matroska</mediatype>
+    <mediatype>video/quicktime</mediatype>
+    <mediatype>application/zip</mediatype>
+    <mediatype>application/x-tar</mediatype>
+    <mediatype>application/gzip</mediatype>
+  </provides>
+  <releases>
+    <release version="0.1.0" date="2026-11-05">
+      <description>
+        <p>Initial foundation release providing the desktop shell, content detection, contextual radial wheel interface, and local settings.</p>
+      </description>
+    </release>
+  </releases>
+</component>

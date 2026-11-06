@@ -1,0 +1,218 @@
+/*
+ * Entropy design tokens
+ * See docs/DESIGN.md for rationale.
+ */
+
+
+/* ── Focus visibility ────────────────────────────────────── */
+
+:focus-visible {
+    outline: 2px solid @accent_bg_color;
+    outline-offset: 2px;
+}
+
+/* ── Window and workspace ────────────────────────────────── */
+
+.entropy-window {
+    background-color: @window_bg_color;
+}
+
+.workspace {
+    padding: 24px 36px;
+}
+
+/* ── Empty state ─────────────────────────────────────────── */
+
+.empty-state {
+    padding: 48px 24px;
+}
+
+.empty-state-title {
+    font-size: 20px;
+    font-weight: 600;
+    color: @window_fg_color;
+    margin-bottom: 8px;
+}
+
+.empty-state-subtitle {
+    font-size: 14px;
+    color: alpha(@window_fg_color, 0.72);
+    margin-bottom: 24px;
+}
+
+/* ── Drop target ─────────────────────────────────────────── */
+
+.drop-target {
+    border: 2px dashed alpha(@window_fg_color, 0.20);
+    border-radius: 12px;
+    padding: 36px 24px;
+    transition: border-color 150ms ease-in-out,
+                background-color 150ms ease-in-out;
+}
+
+.drop-target.drop-active {
+    border-color: @accent_bg_color;
+    background-color: alpha(@accent_bg_color, 0.08);
+}
+
+/* ── Selection strip ─────────────────────────────────────── */
+
+.selection-strip {
+    padding: 6px 0;
+}
+
+.selection-item {
+    padding: 8px 16px;
+    border-radius: 8px;
+    background-color: alpha(@window_fg_color, 0.04);
+    margin: 3px 0;
+}
+
+.selection-item:hover {
+    background-color: alpha(@window_fg_color, 0.07);
+}
+
+.selection-item-name {
+    font-size: 14px;
+    font-weight: 500;
+    color: @window_fg_color;
+    font-feature-settings: "tnum";
+}
+
+.selection-item-meta {
+    font-size: 12px;
+    color: alpha(@window_fg_color, 0.72);
+    font-feature-settings: "tnum";
+}
+
+.selection-item-error {
+    font-size: 12px;
+    color: @error_color;
+    font-weight: 500;
+}
+
+.selection-kind-badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 4px;
+    color: @accent_fg_color;
+    background-color: @accent_bg_color;
+}
+
+.selection-kind-unknown {
+    background-color: alpha(@window_fg_color, 0.12);
+    color: alpha(@window_fg_color, 0.72);
+}
+
+/* ── Wheel area ──────────────────────────────────────────── */
+
+.wheel-area {
+    min-height: 320px;
+}
+
+/* ── Secondary operation controls ────────────────────────── */
+
+.secondary-controls {
+    margin-top: 12px;
+    margin-bottom: 12px;
+}
+
+.secondary-action-button {
+    padding: 6px 14px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 500;
+    transition: background-color 100ms ease;
+}
+
+.secondary-action-button:hover {
+    background-color: alpha(@accent_bg_color, 0.12);
+}
+
+.secondary-controls-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: alpha(@window_fg_color, 0.72);
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    margin-bottom: 6px;
+}
+
+/* ── Loss classification badges ──────────────────────────── */
+
+.loss-badge {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 4px;
+    margin-left: 6px;
+}
+
+.loss-badge-lossless {
+    background-color: alpha(#2ec27e, 0.15);
+    color: #2ec27e;
+}
+
+.loss-badge-lossy {
+    background-color: alpha(#e66100, 0.15);
+    color: #e66100;
+}
+
+.loss-badge-configurable {
+    background-color: alpha(#3584e4, 0.15);
+    color: #3584e4;
+}
+
+/* ── Status / jobs surface ───────────────────────────────── */
+
+.status-bar {
+    padding: 8px 16px;
+    border-top: 1px solid alpha(@window_fg_color, 0.08);
+    font-size: 13px;
+    color: alpha(@window_fg_color, 0.72);
+    font-feature-settings: "tnum";
+}
+
+.job-item {
+    padding: 6px 12px;
+    border-radius: 6px;
+    background-color: alpha(@accent_bg_color, 0.06);
+    margin: 2px 0;
+}
+
+.job-item-pending {
+    color: alpha(@window_fg_color, 0.70);
+    font-feature-settings: "tnum";
+}
+
+/* ── Error banner ────────────────────────────────────────── */
+
+.error-banner {
+    padding: 12px 16px;
+    border-radius: 8px;
+    background-color: alpha(@error_color, 0.08);
+    color: @error_color;
+    font-size: 13px;
+    border-left: 3px solid @error_color;
+}
+
+.error-banner-action {
+    font-size: 12px;
+    font-weight: 600;
+    margin-top: 4px;
+    color: alpha(@window_fg_color, 0.75);
+}
+/* ── Radial Overlay Window (Desktop Integration) ─────────── */
+
+.entropy-overlay-window {
+    background-color: transparent;
+}
+
+.entropy-overlay-container {
+    padding: 16px;
+    background-color: alpha(@window_bg_color, 0.92);
+    border: 1px solid alpha(@window_fg_color, 0.15);
+    border-radius: 28px;
+    box-shadow: 0 16px 48px rgba(0, 0, 0, 0.45);
+}

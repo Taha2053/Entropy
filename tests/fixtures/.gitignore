@@ -1,0 +1,7 @@
+# Ignore all generated fixture binaries and outputs
+# The fixture generator script (generate.py) regenerates these deterministically.
+*
+!.gitignore
+!generate.py
+!manifest.json
+!README.md

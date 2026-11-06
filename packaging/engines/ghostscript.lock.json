@@ -1,0 +1,9 @@
+{
+  "name": "ghostscript-10.05.0.tar.xz",
+  "version": "10.05.0",
+  "url": "https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/download/gs10050/ghostscript-10.05.0.tar.xz",
+  "sha256": "aac9c4fdf61805a76f6220012735c1ae832813788314bfc04055cc0c8959b9a3",
+  "sha512": "5a8695726ea2c70fd153bac47696c9e9046e9f74eccf8eea500794f79f09d5d2be70597c9d85c0b51b71d46d7974f50c5c9e3b0e242816bb84e64f1098a306a6",
+  "license": "AGPL-3.0-or-later",
+  "source": "https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/tag/gs10050"
+}

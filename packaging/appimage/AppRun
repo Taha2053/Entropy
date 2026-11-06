@@ -1,0 +1,67 @@
+#!/bin/sh
+# Entropy AppImage launcher.
+# Sets APPDIR, ENTROPY_INSTALL_ROOT, and private library paths so the
+# application resolves engines from the bundle and never from the host PATH.
+set -eu
+
+# APPDIR is the read-only mount point of the squashfs image (or the AppDir
+# root when running directly).  The variable MUST be set before reaching the
+# binary; some desktop environments do not set it automatically.
+if [ -z "${APPDIR:-}" ]; then
+    case "$0" in
+        */*) _APPDIR_BASE="${0%/*}" ;;
+        *) _APPDIR_BASE="." ;;
+    esac
+    APPDIR="$(cd "$_APPDIR_BASE" && pwd)"
+fi
+export APPDIR
+
+# Tell Entropy to discover its engine manifest under $APPDIR/usr rather than
+# probing executable-relative paths or /usr/lib/entropy.
+export ENTROPY_INSTALL_ROOT="${APPDIR}/usr"
+
+# ---------- Private library search paths ----------
+# GTK4, libadwaita, and engine companion libraries are bundled under
+# $APPDIR/usr/lib. Do not inherit LD_LIBRARY_PATH: processing engines and
+# desktop libraries must not be replaced through the launch environment.
+# The dynamic loader still resolves the documented host glibc/loader baseline.
+PRIVATE_LIB="${APPDIR}/usr/lib"
+if [ -d "${PRIVATE_LIB}/engine-libraries" ]; then
+    PRIVATE_LIB="${PRIVATE_LIB}:${APPDIR}/usr/lib/engine-libraries"
+fi
+export LD_LIBRARY_PATH="${PRIVATE_LIB}"
+
+# ---------- GDK-Pixbuf loaders ----------
+if [ -d "${APPDIR}/usr/lib/gdk-pixbuf-2.0" ]; then
+    export GDK_PIXBUF_MODULE_FILE="${APPDIR}/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
+    export GDK_PIXBUF_MODULEDIR="${APPDIR}/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders"
+fi
+
+# ---------- GI typelibs ----------
+if [ -d "${APPDIR}/usr/lib/girepository-1.0" ]; then
+    export GI_TYPELIB_PATH="${APPDIR}/usr/lib/girepository-1.0"
+fi
+
+# ---------- GLib/Gio modules ----------
+if [ -d "${APPDIR}/usr/lib/gio/modules" ]; then
+    export GIO_MODULE_DIR="${APPDIR}/usr/lib/gio/modules"
+fi
+
+# ---------- GTK settings ----------
+if [ -d "${APPDIR}/usr/share/glib-2.0/schemas" ]; then
+    export GSETTINGS_SCHEMA_DIR="${APPDIR}/usr/share/glib-2.0/schemas"
+fi
+if [ -d "${APPDIR}/usr/share/gtk-4.0" ]; then
+    export GTK_DATA_PREFIX="${APPDIR}/usr"
+fi
+
+# ---------- XDG data ----------
+# Preserve system data roots for documented desktop infrastructure (portals,
+# icons, and MIME registration), but keep bundled application data first.
+export XDG_DATA_DIRS="${APPDIR}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+# Processing binaries are resolved only from the verified manifest via
+# absolute paths. PATH is intentionally irrelevant to processing.
+# Commands such as --install-service-menus, --overlay, or file paths
+# reach the bundled application binary directly, preserving argument boundaries.
+exec "${APPDIR}/usr/bin/entropy" "$@"

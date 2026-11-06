@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "engines": {
+    "ffmpeg": {
+      "path": "engines/ffmpeg",
+      "version": "8.1.3-34-ga35157abb9",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "license": "GPL-3.0-or-later",
+      "executable": true,
+      "libraries": []
+    },
+    "ffprobe": {
+      "path": "engines/ffprobe",
+      "version": "8.1.3-34-ga35157abb9",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "license": "GPL-3.0-or-later",
+      "executable": true,
+      "libraries": []
+    },
+    "ghostscript": {
+      "path": "engines/gs",
+      "version": "10.05",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "license": "AGPL-3.0-or-later",
+      "executable": true,
+      "libraries": []
+    },
+    "pdfium": {
+      "path": "lib/libpdfium.so",
+      "version": "159.0.8138.0",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "license": "BSD-3-Clause",
+      "executable": false,
+      "libraries": []
+    },
+    "qpdf": {
+      "path": "engines/qpdf",
+      "version": "12.4",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "license": "Apache-2.0",
+      "executable": true,
+      "libraries": []
+    }
+  },
+  "libraries": {},
+  "recognized_dependencies": [
+    "libavcodec.so.*",
+    "libavdevice.so.*",
+    "libavfilter.so.*",
+    "libavformat.so.*",
+    "libavutil.so.*",
+    "libbrotlicommon.so.*",
+    "libbrotlidec.so.*",
+    "libbz2.so.*",
+    "libcrypto.so.*",
+    "libexpat.so.*",
+    "libffi.so.*",
+    "libfontconfig.so.*",
+    "libfreetype.so.*",
+    "libgcc_s.so.*",
+    "libgmp.so.*",
+    "libgnutls.so.*",
+    "libgs.so.*",
+    "libhogweed.so.*",
+    "libidn2.so.*",
+    "libijs*.so.*",
+    "libjbig2dec.so.*",
+    "libjpeg.so.*",
+    "liblcms2.so.*",
+    "liblzma.so.*",
+    "libnettle.so.*",
+    "libopenjp2.so.*",
+    "libp11-kit.so.*",
+    "libpaper.so.*",
+    "libpdfium.so*",
+    "libpng*.so.*",
+    "libpostproc.so.*",
+    "libqpdf.so.*",
+    "libssl.so.*",
+    "libstdc++.so.*",
+    "libswresample.so.*",
+    "libswscale.so.*",
+    "libtasn1.so.*",
+    "libtiff.so.*",
+    "libunistring.so.*",
+    "libwebp.so.*",
+    "libxml2.so.*",
+    "libz.so.*",
+    "libzstd.so.*"
+  ]
+}

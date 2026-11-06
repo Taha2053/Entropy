@@ -1,0 +1,649 @@
+//! Concurrency-bounded job scheduler and history tracking.
+//!
+//! Enforces:
+//! - Configurable concurrency bound via a Tokio semaphore
+//! - Cancellation token hierarchy and responsive cancellation propagation
+//! - Monotonic progress reporting per job
+//! - Bounded historical job results
+//! - Accurate duration timing and byte-size difference calculation
+//! - Strict status transitions: Pending -> Running -> Completed / Failed / Cancelled
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use entropy_core::jobs::{JobError, JobId, JobProgress, JobRequest, JobResult, JobStatus};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+
+/// Asynchronous processing backend for jobs.
+#[async_trait::async_trait]
+pub trait Backend: Send + Sync {
+    /// True if this backend can handle the given request.
+    fn supports(&self, request: &JobRequest) -> bool;
+
+    /// Execute the job asynchronously under cancellation and progress context.
+    async fn execute(&self, request: JobRequest, context: JobContext) -> JobResult;
+}
+
+/// Execution context supplied to a running backend.
+#[derive(Clone)]
+pub struct JobContext {
+    pub cancellation: CancellationToken,
+    pub progress: tokio::sync::mpsc::Sender<JobProgress>,
+}
+
+impl JobContext {
+    /// Create a new execution context.
+    pub fn new(
+        cancellation: CancellationToken,
+        progress: tokio::sync::mpsc::Sender<JobProgress>,
+    ) -> Self {
+        Self {
+            cancellation,
+            progress,
+        }
+    }
+
+    /// True if cancellation has been requested for this job.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled()
+    }
+
+    /// Emit progress for this job.
+    pub fn send_progress(&self, progress: JobProgress) {
+        let _ = self.progress.try_send(progress);
+    }
+}
+
+/// Handle to a submitted job.
+pub struct JobHandle {
+    pub id: JobId,
+    pub cancellation: CancellationToken,
+    pub progress_rx: tokio::sync::mpsc::Receiver<JobProgress>,
+    pub join_handle: tokio::task::JoinHandle<JobResult>,
+}
+
+impl JobHandle {
+    /// The unique identifier of the job.
+    pub fn id(&self) -> JobId {
+        self.id
+    }
+
+    /// Cancel the job.
+    pub fn cancel(&self) {
+        self.cancellation.cancel();
+    }
+
+    /// Await job completion and return the final `JobResult`.
+    pub async fn wait(self) -> Result<JobResult, tokio::task::JoinError> {
+        self.join_handle.await
+    }
+}
+
+/// Tracks internal state for an active job.
+struct ActiveJobState {
+    status: JobStatus,
+    cancellation: CancellationToken,
+    last_progress: JobProgress,
+}
+
+struct SchedulerState {
+    active_jobs: HashMap<JobId, ActiveJobState>,
+    history: VecDeque<JobResult>,
+}
+
+/// Bounded scheduler enforcing maximum concurrency permits and tracking job lifecycle.
+pub struct BoundedScheduler {
+    semaphore: Arc<Semaphore>,
+    max_concurrency: usize,
+    max_history: usize,
+    max_active_jobs: usize,
+    state: Arc<Mutex<SchedulerState>>,
+}
+
+impl BoundedScheduler {
+    /// Create a new scheduler with `concurrency` permits and bounded `max_history` capacity.
+    pub fn new(concurrency: usize, max_history: usize) -> Self {
+        let permits = concurrency.max(1);
+        Self {
+            semaphore: Arc::new(Semaphore::new(permits)),
+            max_concurrency: permits,
+            max_active_jobs: permits.saturating_add(64),
+            max_history,
+            state: Arc::new(Mutex::new(SchedulerState {
+                active_jobs: HashMap::new(),
+                history: VecDeque::new(),
+            })),
+        }
+    }
+
+    /// The maximum configured concurrency limit.
+    pub fn concurrency(&self) -> usize {
+        self.max_concurrency
+    }
+
+    /// Maximum running plus queued jobs retained in memory.
+    pub fn capacity(&self) -> usize {
+        self.max_active_jobs
+    }
+
+    /// Number of concurrency permits currently available.
+    pub fn available_permits(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+
+    /// Submit a job request for execution using `backend`.
+    ///
+    /// Validates request invariants first; if validation fails, the job immediately
+    /// transitions to `Failed` and is recorded in history.
+    pub fn submit(&self, request: JobRequest, backend: Arc<dyn Backend>) -> JobHandle {
+        let job_id = request.id;
+        let job_cancellation = CancellationToken::new();
+        let (user_progress_tx, user_progress_rx) = tokio::sync::mpsc::channel(64);
+        let (internal_progress_tx, mut internal_progress_rx) =
+            tokio::sync::mpsc::channel::<JobProgress>(64);
+
+        let initial_progress = JobProgress::zero(request.inputs.len() as u64);
+
+        // 1. Validate request upfront
+        let validation_errors = entropy_core::jobs::validate_request(&request);
+        if !validation_errors.is_empty() {
+            let error_msg = validation_errors
+                .into_iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("; ");
+            let result = JobResult {
+                id: job_id,
+                status: JobStatus::Failed,
+                outputs: Vec::new(),
+                errors: vec![JobError::InvalidRequest { message: error_msg }],
+                duration_ms: 0,
+                size_delta: None,
+            };
+
+            {
+                let mut state = self.state.lock().unwrap();
+                Self::push_history(&mut state.history, result.clone(), self.max_history);
+            }
+
+            let join_handle = tokio::spawn(async move { result });
+            return JobHandle {
+                id: job_id,
+                cancellation: job_cancellation,
+                progress_rx: user_progress_rx,
+                join_handle,
+            };
+        }
+
+        // 2. Register job as Pending, rejecting excess queued work before
+        // spawning progress or worker tasks.
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.active_jobs.len() >= self.max_active_jobs {
+                let result = JobResult {
+                    id: job_id,
+                    status: JobStatus::Failed,
+                    outputs: Vec::new(),
+                    errors: vec![JobError::InvalidRequest {
+                        message: format!(
+                            "scheduler capacity reached ({} running or queued jobs)",
+                            self.max_active_jobs
+                        ),
+                    }],
+                    duration_ms: 0,
+                    size_delta: None,
+                };
+                Self::push_history(&mut state.history, result.clone(), self.max_history);
+                let join_handle = tokio::spawn(async move { result });
+                return JobHandle {
+                    id: job_id,
+                    cancellation: job_cancellation,
+                    progress_rx: user_progress_rx,
+                    join_handle,
+                };
+            }
+            state.active_jobs.insert(
+                job_id,
+                ActiveJobState {
+                    status: JobStatus::Pending,
+                    cancellation: job_cancellation.clone(),
+                    last_progress: initial_progress,
+                },
+            );
+        }
+
+        // 3. Spawn monotonic progress forwarder
+        let state_for_progress = Arc::clone(&self.state);
+        tokio::spawn(async move {
+            let mut monotonic_fraction = 0.0f64;
+            let mut monotonic_items = 0u64;
+
+            while let Some(mut prog) = internal_progress_rx.recv().await {
+                monotonic_fraction = monotonic_fraction.max(prog.fraction.clamp(0.0, 1.0));
+                monotonic_items = monotonic_items.max(prog.completed_items);
+                prog.fraction = monotonic_fraction;
+                prog.completed_items = monotonic_items;
+
+                if let Ok(mut state) = state_for_progress.lock()
+                    && let Some(active) = state.active_jobs.get_mut(&job_id)
+                {
+                    active.last_progress = prog.clone();
+                }
+
+                let _ = user_progress_tx.try_send(prog);
+            }
+        });
+
+        // 4. Spawn worker task bounded by Tokio semaphore
+        let semaphore = Arc::clone(&self.semaphore);
+        let state = Arc::clone(&self.state);
+        let token = job_cancellation.clone();
+        let max_history = self.max_history;
+
+        let join_handle = tokio::spawn(async move {
+            // Await permit or cancellation while queued
+            let _permit = tokio::select! {
+                _ = token.cancelled() => {
+                    let result = JobResult {
+                        id: job_id,
+                        status: JobStatus::Cancelled,
+                        outputs: Vec::new(),
+                        errors: vec![JobError::Cancelled],
+                        duration_ms: 0,
+                        size_delta: None,
+                    };
+                    let mut s = state.lock().unwrap();
+                    s.active_jobs.remove(&job_id);
+                    Self::push_history(&mut s.history, result.clone(), max_history);
+                    return result;
+                }
+                permit = semaphore.acquire_owned() => {
+                    match permit {
+                        Ok(p) => p,
+                        Err(_) => {
+                            let result = JobResult {
+                                id: job_id,
+                                status: JobStatus::Failed,
+                                outputs: Vec::new(),
+                                errors: vec![JobError::EngineFailed {
+                                    message: "scheduler semaphore closed".to_string(),
+                                }],
+                                duration_ms: 0,
+                                size_delta: None,
+                            };
+                            let mut s = state.lock().unwrap();
+                            s.active_jobs.remove(&job_id);
+                            Self::push_history(&mut s.history, result.clone(), max_history);
+                            return result;
+                        }
+                    }
+                }
+            };
+
+            // If cancelled before execution starts
+            if token.is_cancelled() {
+                let result = JobResult {
+                    id: job_id,
+                    status: JobStatus::Cancelled,
+                    outputs: Vec::new(),
+                    errors: vec![JobError::Cancelled],
+                    duration_ms: 0,
+                    size_delta: None,
+                };
+                let mut s = state.lock().unwrap();
+                s.active_jobs.remove(&job_id);
+                Self::push_history(&mut s.history, result.clone(), max_history);
+                return result;
+            }
+
+            // Mark job as Running
+            let started_at = Instant::now();
+            {
+                let mut s = state.lock().unwrap();
+                if let Some(active) = s.active_jobs.get_mut(&job_id) {
+                    active.status = JobStatus::Running;
+                }
+            }
+
+            let input_paths = request.inputs.clone();
+            let context = JobContext::new(token.clone(), internal_progress_tx);
+
+            // Execute backend
+            let mut result = backend.execute(request, context).await;
+
+            let elapsed_ms = started_at.elapsed().as_millis() as u64;
+            if result.duration_ms == 0 {
+                result.duration_ms = elapsed_ms;
+            }
+
+            // Invariant: cancellation must reflect in status
+            if token.is_cancelled() {
+                result.status = JobStatus::Cancelled;
+                if !result
+                    .errors
+                    .iter()
+                    .any(|e| matches!(e, JobError::Cancelled))
+                {
+                    result.errors.push(JobError::Cancelled);
+                }
+            }
+
+            // Invariant: calculate size_delta if omitted and sizes are detectable
+            if result.size_delta.is_none() {
+                let in_bytes: u64 = input_paths
+                    .iter()
+                    .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                    .sum();
+                let out_bytes: u64 = result
+                    .outputs
+                    .iter()
+                    .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                    .sum();
+                if in_bytes > 0 || out_bytes > 0 {
+                    result.size_delta = Some(out_bytes as i64 - in_bytes as i64);
+                }
+            }
+
+            // Record final outcome and release all active-job state.
+            {
+                let mut state = state.lock().unwrap();
+                state.active_jobs.remove(&job_id);
+                Self::push_history(&mut state.history, result.clone(), max_history);
+            }
+
+            result
+        });
+
+        JobHandle {
+            id: job_id,
+            cancellation: job_cancellation,
+            progress_rx: user_progress_rx,
+            join_handle,
+        }
+    }
+
+    /// Cancel a specific active job by ID.
+    pub fn cancel(&self, id: JobId) -> bool {
+        let state = self.state.lock().unwrap();
+        if let Some(active) = state.active_jobs.get(&id) {
+            active.cancellation.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancel all currently pending and running jobs.
+    pub fn cancel_all(&self) {
+        let cancellations = {
+            let state = self.state.lock().unwrap();
+            state
+                .active_jobs
+                .values()
+                .map(|job| job.cancellation.clone())
+                .collect::<Vec<_>>()
+        };
+        for cancellation in cancellations {
+            cancellation.cancel();
+        }
+    }
+
+    /// Query the current status of a job.
+    pub fn status(&self, id: JobId) -> Option<JobStatus> {
+        let state = self.state.lock().unwrap();
+        if let Some(active) = state.active_jobs.get(&id) {
+            return Some(active.status);
+        }
+        for item in state.history.iter().rev() {
+            if item.id == id {
+                return Some(item.status);
+            }
+        }
+        None
+    }
+
+    /// Query the latest progress for an active job.
+    pub fn progress(&self, id: JobId) -> Option<JobProgress> {
+        let state = self.state.lock().unwrap();
+        state.active_jobs.get(&id).map(|a| a.last_progress.clone())
+    }
+
+    /// Return a copy of the recorded job history.
+    pub fn history(&self) -> Vec<JobResult> {
+        let state = self.state.lock().unwrap();
+        state.history.iter().cloned().collect()
+    }
+
+    /// Clear recorded history.
+    pub fn clear_history(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.history.clear();
+    }
+
+    /// Total count of active (pending or running) jobs.
+    pub fn active_count(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        state
+            .active_jobs
+            .values()
+            .filter(|a| matches!(a.status, JobStatus::Pending | JobStatus::Running))
+            .count()
+    }
+
+    fn push_history(history: &mut VecDeque<JobResult>, result: JobResult, max_history: usize) {
+        if max_history == 0 {
+            return;
+        }
+        while history.len() >= max_history {
+            history.pop_front();
+        }
+        history.push_back(result);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use entropy_core::capabilities::OperationId;
+    use entropy_core::jobs::{
+        CollisionPolicy, CompressOptions, CompressionMode, OutputLocation, OutputNaming, OutputSpec,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tempfile::tempdir;
+
+    struct TestBackend {
+        delay: Duration,
+        active_counter: Arc<AtomicUsize>,
+        max_seen: Arc<AtomicUsize>,
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for TestBackend {
+        fn supports(&self, _req: &JobRequest) -> bool {
+            true
+        }
+
+        async fn execute(&self, req: JobRequest, context: JobContext) -> JobResult {
+            let current = self.active_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = self.max_seen.fetch_max(current, Ordering::SeqCst);
+
+            tokio::select! {
+                _ = context.cancellation.cancelled() => {
+                    self.active_counter.fetch_sub(1, Ordering::SeqCst);
+                    JobResult {
+                        id: req.id,
+                        status: JobStatus::Cancelled,
+                        outputs: Vec::new(),
+                        errors: vec![JobError::Cancelled],
+                        duration_ms: 0,
+                        size_delta: None,
+                    }
+                }
+                _ = tokio::time::sleep(self.delay) => {
+                    self.active_counter.fetch_sub(1, Ordering::SeqCst);
+                    if self.fail {
+                        JobResult {
+                            id: req.id,
+                            status: JobStatus::Failed,
+                            outputs: Vec::new(),
+                            errors: vec![JobError::EngineFailed { message: "simulated failure".to_string() }],
+                            duration_ms: 0,
+                            size_delta: None,
+                        }
+                    } else {
+                        JobResult {
+                            id: req.id,
+                            status: JobStatus::Completed,
+                            outputs: Vec::new(),
+                            errors: Vec::new(),
+                            duration_ms: 0,
+                            size_delta: None,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn make_valid_request(input_file: &std::path::Path) -> JobRequest {
+        JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Compress,
+            inputs: vec![input_file.to_path_buf()],
+            output: OutputSpec {
+                location: OutputLocation::SameDirectory,
+                naming: OutputNaming::default(),
+                collision: CollisionPolicy::Fail,
+            },
+            options: entropy_core::jobs::OperationOptions::Compress(CompressOptions {
+                mode: CompressionMode::Lossless,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_scheduler_concurrency_bounded() {
+        let temp = tempdir().unwrap();
+        let file = temp.path().join("input.txt");
+        std::fs::write(&file, b"data").unwrap();
+
+        let active_counter = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+
+        let backend = Arc::new(TestBackend {
+            delay: Duration::from_millis(60),
+            active_counter: Arc::clone(&active_counter),
+            max_seen: Arc::clone(&max_seen),
+            fail: false,
+        });
+
+        // Max concurrency 2
+        let scheduler = BoundedScheduler::new(2, 50);
+
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let req = make_valid_request(&file);
+            handles.push(scheduler.submit(req, Arc::clone(&backend) as Arc<dyn Backend>));
+        }
+
+        for h in handles {
+            let res = h.wait().await.unwrap();
+            assert_eq!(res.status, JobStatus::Completed);
+        }
+
+        // Concurrency should never have exceeded 2
+        assert!(max_seen.load(Ordering::SeqCst) <= 2);
+    }
+
+    #[tokio::test]
+    async fn test_scheduler_cancellation_status_accurate() {
+        let temp = tempdir().unwrap();
+        let file = temp.path().join("input.txt");
+        std::fs::write(&file, b"data").unwrap();
+
+        let backend = Arc::new(TestBackend {
+            delay: Duration::from_millis(500),
+            active_counter: Arc::new(AtomicUsize::new(0)),
+            max_seen: Arc::new(AtomicUsize::new(0)),
+            fail: false,
+        });
+
+        let scheduler = BoundedScheduler::new(2, 50);
+        let req = make_valid_request(&file);
+        let id = req.id;
+
+        let handle = scheduler.submit(req, backend);
+
+        // Give it a moment to enter Running state, then cancel
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        handle.cancel();
+
+        let res = handle.wait().await.unwrap();
+        assert_eq!(res.status, JobStatus::Cancelled);
+        assert_eq!(scheduler.status(id), Some(JobStatus::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn test_scheduler_bounded_history() {
+        let temp = tempdir().unwrap();
+        let file = temp.path().join("input.txt");
+        std::fs::write(&file, b"data").unwrap();
+
+        let backend = Arc::new(TestBackend {
+            delay: Duration::from_millis(5),
+            active_counter: Arc::new(AtomicUsize::new(0)),
+            max_seen: Arc::new(AtomicUsize::new(0)),
+            fail: false,
+        });
+
+        // Max history: 3
+        let scheduler = BoundedScheduler::new(4, 3);
+
+        for _ in 0..10 {
+            let req = make_valid_request(&file);
+            let handle = scheduler.submit(req, Arc::clone(&backend) as Arc<dyn Backend>);
+            let _ = handle.wait().await.unwrap();
+        }
+
+        let history = scheduler.history();
+        assert_eq!(history.len(), 3);
+        assert_eq!(scheduler.active_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn scheduler_rejects_work_beyond_bounded_capacity() {
+        let temp = tempdir().unwrap();
+        let file = temp.path().join("input.txt");
+        std::fs::write(&file, b"data").unwrap();
+        let backend: Arc<dyn Backend> = Arc::new(TestBackend {
+            delay: Duration::from_secs(30),
+            active_counter: Arc::new(AtomicUsize::new(0)),
+            max_seen: Arc::new(AtomicUsize::new(0)),
+            fail: false,
+        });
+        let scheduler = BoundedScheduler::new(1, 100);
+        let mut handles = Vec::new();
+        for _ in 0..=scheduler.capacity() {
+            handles.push(scheduler.submit(make_valid_request(&file), Arc::clone(&backend)));
+        }
+        let overflow = handles.pop().unwrap().wait().await.unwrap();
+        assert_eq!(overflow.status, JobStatus::Failed);
+        assert!(matches!(
+            overflow.errors.as_slice(),
+            [JobError::InvalidRequest { message }] if message.contains("capacity reached")
+        ));
+        scheduler.cancel_all();
+        for handle in handles {
+            let _ = handle.wait().await.unwrap();
+        }
+        assert_eq!(scheduler.active_count(), 0);
+    }
+}

@@ -1,0 +1,32 @@
+[package]
+name = "entropy-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+blake3.workspace = true
+entropy-core = { path = "../entropy-core" }
+fast_image_resize.workspace = true
+flate2.workspace = true
+image.workspace = true
+libc.workspace = true
+lopdf.workspace = true
+nix.workspace = true
+oxipng.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+unicode-normalization.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

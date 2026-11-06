@@ -1,0 +1,22 @@
+[Desktop Entry]
+Version=1.5
+Type=Application
+Name=Entropy
+GenericName=File Action Workspace
+Comment=Local and offline file action workspace with radial controls
+Exec=entropy %F
+TryExec=entropy
+Icon=io.entropy.Entropy
+Terminal=false
+Categories=Utility;
+MimeType=image/png;image/jpeg;image/webp;image/avif;image/gif;image/tiff;image/bmp;image/svg+xml;application/pdf;audio/mpeg;audio/ogg;audio/flac;audio/wav;audio/aac;audio/x-matroska;video/mp4;video/webm;video/x-matroska;video/quicktime;application/zip;application/x-tar;application/gzip;inode/directory;
+Keywords=file;converter;organizer;wheel;radial;local;offline;privacy;
+StartupNotify=true
+StartupWMClass=io.entropy.Entropy
+Actions=open-files;
+
+[Desktop Action open-files]
+Name=Open Files…
+Exec=entropy %F
+Icon=document-open-symbolic
+

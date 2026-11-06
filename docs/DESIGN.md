@@ -1,0 +1,57 @@
+# Entropy visual design
+
+## Direction
+
+The memorable element is the action wheel: a precise cobalt instrument that turns file intent into motion. The surrounding application stays quiet, flat, and spacious so the wheel is never competing with dashboard chrome.
+
+## Tokens
+
+| Token | Light | Dark | Role |
+|---|---|---|---|
+| `accent` | `#3157D5` | `#6D8BFF` | selected wedge, focus, primary action |
+| `accent-strong` | `#1839A9` | `#9AAEFF` | pressed and high-contrast states |
+| `surface` | `#F7F8FC` | `#17191F` | window field |
+| `panel` | `#FFFFFF` | `#22252D` | drop surface and workspaces |
+| `text` | `#171A23` | `#F5F6FA` | primary text |
+| `muted` | `#646B7A` | `#AEB5C3` | secondary metadata |
+
+Use the desktop UI font through GTK. File names and metadata use tabular figures where available. Do not bundle a display font or imitate terminal typography.
+
+## Layout
+
+The default window is one continuous workspace, not a grid of cards.
+
+```text
+┌─────────────────────────────────────────────────────────────┐
+│ Entropy                              History   Settings      │
+│                                                             │
+│          Drop files or choose files                         │
+│          Supported actions appear from the selection        │
+│                                                             │
+│                       ╭────────╮                            │
+│                    ╭──┤ wheel  ├──╮                         │
+│                    ╰──┤ focus  ├──╯                         │
+│                       ╰────────╯                            │
+│                                                             │
+│ selection strip                                  jobs       │
+└─────────────────────────────────────────────────────────────┘
+```
+
+Left-align instructional copy. Center only the drop target and wheel because their geometry is the interaction. Organizer pages use a wrapping thumbnail canvas with a narrow action rail; settings use a single readable column.
+
+## Wheel behavior
+
+- Maximum eight primary wedges. Additional operations use one explicit “More actions” wedge.
+- A center dead zone cancels. Selected wedge expands by at most 4 px and changes fill; no glow or particle effect.
+- Hold mode starts on shortcut press and commits on release outside the dead zone. Toggle mode commits with click or Enter; Escape cancels.
+- Arrow keys rotate selection; Home clears; Enter confirms. Labels remain horizontal and never rotate with wedges.
+- Motion duration: 120 ms open, 80 ms selection. Reduced-motion removes interpolation but preserves state changes.
+- The wheel scales from 280 to 440 logical px and is clamped to the active monitor work area where the platform exposes it.
+
+## Accessibility
+
+Focus is always visible. All actions expose accessible names and loss classification. Accent and text customization is accepted only when contrast is at least 4.5:1 for normal text and 3:1 for large text and controls. Color is never the only selected-state cue. Errors state the failed file, operation, and corrective action.
+
+## Self-critique
+
+The initial concept used multiple rounded statistic panels and decorative gradients. Those patterns did not encode file work and diluted the signature interaction. They were removed. One restrained drop surface, one wheel, and one status strip make the product specific to fast file actions rather than a generic dashboard.

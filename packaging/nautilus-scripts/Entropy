@@ -1,0 +1,4 @@
+#!/bin/sh
+# Nautilus Script for Entropy Native Action Fallback
+# Invokes Entropy overlay for selected files, preserving argument boundaries for spaces and Unicode.
+exec entropy --overlay -- "$@"
