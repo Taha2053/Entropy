@@ -351,7 +351,7 @@ pub fn set_autostart_enabled_at(
          Type=Application\n\
          Name=Entropy\n\
          Comment=Open the local file action wheel\n\
-         Exec={exec}\n\
+         Exec={exec} --daemon\n\
          Icon=io.entropy.Entropy\n\
          Terminal=false\n\
          NoDisplay=true\n\
@@ -390,6 +390,11 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
         .map_err(|error| format!("HOME environment variable missing: {error}"))?;
     let executable = resolve_launcher_executable()?;
     set_autostart_enabled_at(Path::new(&home), &executable, enabled)
+}
+
+pub fn is_wayland_session() -> bool {
+    crate::desktop_trigger::x11::detect_session_type()
+        == crate::desktop_trigger::x11::DesktopSessionType::Wayland
 }
 
 #[cfg(test)]
@@ -556,10 +561,8 @@ mod tests {
             .path()
             .join(".config/autostart/io.entropy.Entropy.desktop");
         let content = std::fs::read_to_string(&path).expect("read autostart");
-        assert!(content.contains("Exec=\"/opt/Entropy App/entropy\""));
+        assert!(content.contains("Exec=\"/opt/Entropy App/entropy\" --daemon"));
         assert!(content.contains("X-GNOME-Autostart-enabled=true"));
-        assert!(!content.contains("--daemon"));
-        assert!(!content.contains("--background"));
 
         #[cfg(unix)]
         {

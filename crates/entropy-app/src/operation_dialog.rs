@@ -344,6 +344,7 @@ pub fn present_operation_dialog(
     op: OperationId,
     files: &[DetectedFile],
     on_submit: impl FnOnce(JobRequest) + 'static,
+    on_close: impl FnOnce() + 'static,
 ) {
     let Some(first) = files.first().cloned() else {
         return;
@@ -356,6 +357,15 @@ pub fn present_operation_dialog(
         .content_width(440)
         .content_height(520)
         .build();
+    let on_close = Rc::new(RefCell::new(Some(on_close)));
+    {
+        let on_close = on_close.clone();
+        dialog.connect_closed(move |_| {
+            if let Some(callback) = on_close.borrow_mut().take() {
+                callback();
+            }
+        });
+    }
     let toolbar = adw::ToolbarView::new();
     let header = adw::HeaderBar::new();
     let cancel_button = gtk::Button::with_label("Cancel");

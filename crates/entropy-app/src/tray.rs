@@ -34,23 +34,49 @@ const MENU_XML: &str = r#"<node><interface name="com.canonical.dbusmenu">
 <signal name="LayoutUpdated"><arg type="u"/><arg type="i"/></signal><signal name="ItemsPropertiesUpdated"><arg type="a(ia{sv})"/><arg type="a(ias)"/></signal>
 </interface></node>"#;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerStatus {
+    Active,
+    Paused,
+    WaylandUnavailable,
+}
+
+pub fn trigger_status() -> TriggerStatus {
+    if crate::platform::is_wayland_session() {
+        TriggerStatus::WaylandUnavailable
+    } else if TRIGGERS_PAUSED.load(Ordering::Relaxed) {
+        TriggerStatus::Paused
+    } else {
+        TriggerStatus::Active
+    }
+}
+
+pub fn set_triggers_paused(paused: bool) {
+    TRIGGERS_PAUSED.store(paused, Ordering::Relaxed);
+}
+
 pub fn triggers_paused() -> bool {
-    TRIGGERS_PAUSED.load(Ordering::Relaxed)
+    crate::platform::is_wayland_session() || TRIGGERS_PAUSED.load(Ordering::Relaxed)
 }
 
 fn item_properties(id: i32) -> HashMap<String, glib::Variant> {
     let mut properties = HashMap::new();
+    let status = trigger_status();
     let (label, enabled) = match id {
         1 => ("Open Entropy", true),
-        2 => ("Pause wheel triggers", true),
-        3 => ("Settings", true),
-        4 => ("Quit", true),
+        2 => match status {
+            TriggerStatus::WaylandUnavailable => ("Global triggers unavailable on Wayland", false),
+            TriggerStatus::Active | TriggerStatus::Paused => ("Pause wheel triggers", true),
+        },
+        3 => ("Processing History", true),
+        4 => ("Settings", true),
+        5 => ("Quit", true),
         _ => ("Entropy", true),
     };
     properties.insert("label".into(), label.to_variant());
     properties.insert("enabled".into(), enabled.to_variant());
     properties.insert("visible".into(), true.to_variant());
-    if id == 2 {
+    if id == 2 && status != TriggerStatus::WaylandUnavailable {
         properties.insert("toggle-type".into(), "checkmark".to_variant());
         properties.insert(
             "toggle-state".into(),
@@ -67,7 +93,7 @@ fn menu_item(id: i32) -> glib::Variant {
 
 fn menu_layout() -> glib::Variant {
     let children = glib::Variant::array_from_iter::<glib::Variant>(
-        (1..=4).map(|id| glib::Variant::from_variant(&menu_item(id))),
+        (1..=5).map(|id| glib::Variant::from_variant(&menu_item(id))),
     );
     glib::Variant::tuple_from_iter([0i32.to_variant(), item_properties(0).to_variant(), children])
 }
@@ -76,15 +102,20 @@ fn activate_menu_item(app: &adw::Application, id: i32) {
     match id {
         1 => app.activate(),
         2 => {
-            TRIGGERS_PAUSED.fetch_xor(true, Ordering::Relaxed);
+            if !crate::platform::is_wayland_session() {
+                TRIGGERS_PAUSED.fetch_xor(true, Ordering::Relaxed);
+            }
         }
         3 => {
+            crate::app::open_history_window(app);
+        }
+        4 => {
             app.activate();
             if let Some(window) = app.active_window() {
                 let _ = window.activate_action("settings", None);
             }
         }
-        4 => app.quit(),
+        5 => app.quit(),
         _ => {}
     }
 }

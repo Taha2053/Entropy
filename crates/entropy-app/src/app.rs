@@ -3,8 +3,14 @@
 //! radial wheel composition, status surface, theme, settings, and actions.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::ffi::CString;
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use adw::prelude::*;
@@ -171,6 +177,7 @@ impl Default for StatusModel {
 /// Build and wire the full Entropy application, returning the `adw::Application`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchCommand {
+    Daemon,
     Standard {
         paths: Vec<PathBuf>,
     },
@@ -193,6 +200,7 @@ fn parse_wheel_category(s: &str) -> Result<WheelCategory, String> {
 }
 
 pub fn parse_launch_command(args: &[String]) -> Result<LaunchCommand, String> {
+    let mut is_daemon = false;
     let mut is_overlay = false;
     let mut category: Option<WheelCategory> = None;
     let mut install_menus = false;
@@ -205,6 +213,8 @@ pub fn parse_launch_command(args: &[String]) -> Result<LaunchCommand, String> {
             paths.push(PathBuf::from(arg));
         } else if arg == "--" {
             after_dash_dash = true;
+        } else if arg == "--daemon" {
+            is_daemon = true;
         } else if arg == "--overlay" {
             is_overlay = true;
         } else if arg == "--install-service-menus" {
@@ -225,7 +235,12 @@ pub fn parse_launch_command(args: &[String]) -> Result<LaunchCommand, String> {
         }
     }
 
-    if install_menus {
+    if is_daemon {
+        if is_overlay || install_menus || !paths.is_empty() {
+            return Err("cannot combine --daemon with other options or paths".to_string());
+        }
+        Ok(LaunchCommand::Daemon)
+    } else if install_menus {
         Ok(LaunchCommand::InstallServiceMenus)
     } else if is_overlay {
         if paths.is_empty() {
@@ -247,11 +262,8 @@ pub fn build_app() -> adw::Application {
         .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE | gio::ApplicationFlags::HANDLES_OPEN)
         .build();
 
-    app.connect_startup(|app| {
+    app.connect_startup(|_app| {
         load_css();
-        if let Err(error) = crate::tray::install(app) {
-            eprintln!("StatusNotifier unavailable: {error}");
-        }
     });
 
     app.connect_activate(on_activate);
@@ -264,7 +276,7 @@ pub fn build_app() -> adw::Application {
 // ── Activate (no files) ────────────────────────────────────
 
 fn on_activate(app: &adw::Application) {
-    build_window(app, &[]);
+    open_main_ui(app);
 }
 
 // ── Open (desktop actions / command-line paths) ────────────
@@ -304,11 +316,15 @@ fn on_command_line(
                     }
                 }
             }
-            LaunchCommand::InstallServiceMenus => {}
+            LaunchCommand::InstallServiceMenus | LaunchCommand::Daemon => {}
         }
     }
 
     match cmd {
+        LaunchCommand::Daemon => {
+            ensure_daemon_running(app);
+            glib::ExitCode::SUCCESS
+        }
         LaunchCommand::InstallServiceMenus => {
             match crate::platform::install_desktop_service_menus() {
                 Ok(path) => {
@@ -326,12 +342,271 @@ fn on_command_line(
             glib::ExitCode::SUCCESS
         }
         LaunchCommand::Standard { paths } => {
-            build_window(app, &paths);
+            if paths.is_empty() {
+                open_main_ui(app);
+            } else {
+                crate::overlay::build_overlay_window(app, WheelCategory::Conversion, &paths);
+            }
             glib::ExitCode::SUCCESS
         }
     }
 }
 
+thread_local! {
+    static DAEMON_HOLDER: RefCell<Option<DaemonHolder>> = const { RefCell::new(None) };
+}
+
+struct DaemonHolder {
+    _hold_guard: gio::ApplicationHoldGuard,
+    handle: Option<crate::desktop_trigger::daemon::TriggerDaemonHandle>,
+    overlay: Rc<crate::overlay::OverlaySession>,
+    settings: Rc<RefCell<Settings>>,
+}
+
+fn ensure_daemon_running(app: &adw::Application) {
+    DAEMON_HOLDER.with(|cell| {
+        let mut holder = cell.borrow_mut();
+        if holder.is_some() {
+            return;
+        }
+
+        let hold_guard = app.hold();
+        let config_store = Rc::new(ConfigStore::default_location());
+        let mut initial_settings = config_store.load().unwrap_or_default();
+        initial_settings.autostart_enabled = crate::platform::autostart_is_enabled();
+        crate::tray::set_triggers_paused(initial_settings.triggers_paused);
+        let settings = Rc::new(RefCell::new(initial_settings));
+
+        apply_theme(&settings.borrow());
+        if let Err(error) = crate::tray::install(app) {
+            eprintln!("StatusNotifier unavailable: {error}");
+        }
+        let processing = engine_install_root()
+            .and_then(|root| {
+                ProcessingService::new(
+                    root,
+                    settings.borrow().concurrency as usize,
+                    settings.borrow().history_limit as usize,
+                )
+                .map_err(|error| error.to_string())
+            })
+            .ok()
+            .map(Rc::new);
+
+        let processing_poll_active = Rc::new(Cell::new(false));
+        let notifications =
+            NotificationController::new(app, settings.borrow().notifications_enabled);
+
+        let overlay_session = crate::overlay::OverlaySession::new(
+            app,
+            settings.clone(),
+            processing,
+            processing_poll_active,
+            notifications,
+        );
+
+        let handle = crate::desktop_trigger::daemon::start_trigger_daemon(
+            overlay_session.clone(),
+            settings.clone(),
+        );
+
+        *holder = Some(DaemonHolder {
+            _hold_guard: hold_guard,
+            handle,
+            overlay: overlay_session,
+            settings,
+        });
+    });
+}
+
+pub(crate) fn update_daemon_settings(new_settings: &Settings) {
+    DAEMON_HOLDER.with(|cell| {
+        let mut holder = cell.borrow_mut();
+        if let Some(holder) = holder.as_mut() {
+            *holder.settings.borrow_mut() = new_settings.clone();
+            holder.overlay.update_visual_settings(new_settings);
+            crate::tray::set_triggers_paused(new_settings.triggers_paused);
+            if let Some(mut handle) = holder.handle.take() {
+                handle.stop();
+            }
+            holder.handle = crate::desktop_trigger::daemon::start_trigger_daemon(
+                holder.overlay.clone(),
+                holder.settings.clone(),
+            );
+        }
+    });
+}
+
+pub fn open_history_window(app: &adw::Application) {
+    DAEMON_HOLDER.with(|cell| {
+        let holder = cell.borrow();
+        if let Some(holder) = holder.as_ref() {
+            let parent = adw::ApplicationWindow::builder()
+                .application(app)
+                .title("Entropy History")
+                .default_width(620)
+                .default_height(520)
+                .build();
+            let parent_c = parent.clone();
+            present_history(
+                &parent,
+                &holder.overlay.status(),
+                holder.overlay.processing().as_ref(),
+            );
+            parent_c.present();
+        }
+    });
+}
+
+fn open_main_ui(app: &adw::Application) {
+    ensure_daemon_running(app);
+    let config_store = Rc::new(ConfigStore::default_location());
+    let settings = config_store.load().unwrap_or_default();
+    if !settings.onboarding_completed {
+        let status = StatusModel::new();
+        present_standalone_onboarding(app, Rc::new(RefCell::new(settings)), config_store, status);
+    } else {
+        present_standalone_settings(app, settings, config_store);
+    }
+}
+
+fn present_standalone_onboarding(
+    app: &adw::Application,
+    settings: Rc<RefCell<Settings>>,
+    store: Rc<ConfigStore>,
+    status: StatusModel,
+) {
+    for win in app.windows() {
+        if win.title().as_deref() == Some("Welcome to Entropy") {
+            win.present();
+            return;
+        }
+    }
+
+    let window = adw::Window::builder()
+        .application(app)
+        .title("Welcome to Entropy")
+        .default_width(500)
+        .default_height(390)
+        .build();
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(18)
+        .margin_top(28)
+        .margin_bottom(28)
+        .margin_start(32)
+        .margin_end(32)
+        .css_classes(["onboarding"])
+        .build();
+    content.append(
+        &gtk::Label::builder()
+            .label("File actions at the point of intent")
+            .css_classes(["title-1"])
+            .wrap(true)
+            .build(),
+    );
+    content.append(
+        &gtk::Label::builder()
+            .label("Select files in Dolphin and hold Shift (Convert), Ctrl (Tools), or Alt (Actions) to trigger the wheel. Or drag files directly.")
+            .wrap(true)
+            .max_width_chars(52)
+            .justify(gtk::Justification::Center)
+            .build(),
+    );
+    let keycaps = ["Shift  Convert", "Ctrl  Tools", "Alt  Actions"]
+        .into_iter()
+        .map(|label| {
+            gtk::Label::builder()
+                .label(label)
+                .css_classes(["onboarding-keycap"])
+                .build()
+        })
+        .collect::<Vec<_>>();
+    let demo = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(10)
+        .halign(gtk::Align::Center)
+        .build();
+    for keycap in &keycaps {
+        demo.append(keycap);
+    }
+    content.append(&demo);
+    content.append(
+        &gtk::Label::builder()
+            .label("Dolphin accessibility (AT-SPI) enables selection reading without clipboard interference.")
+            .wrap(true)
+            .max_width_chars(52)
+            .justify(gtk::Justification::Center)
+            .css_classes(["dim-label"])
+            .build(),
+    );
+    let done = gtk::Button::builder()
+        .label("Start using Entropy")
+        .halign(gtk::Align::Center)
+        .css_classes(["suggested-action", "pill"])
+        .build();
+    content.append(&done);
+    window.set_content(Some(&content));
+
+    let completed = Rc::new(Cell::new(false));
+    let finish = {
+        let settings = settings.clone();
+        let store = store.clone();
+        let status = status.clone();
+        let completed = completed.clone();
+        Rc::new(move || {
+            if completed.replace(true) {
+                return;
+            }
+            settings.borrow_mut().onboarding_completed = true;
+            if let Err(error) = store.save(&settings.borrow()) {
+                status.set_fatal(format!("Could not save onboarding state: {error}"));
+            }
+        })
+    };
+    {
+        let finish = finish.clone();
+        let window = window.clone();
+        done.connect_clicked(move |_| {
+            finish();
+            window.close();
+        });
+    }
+    {
+        let finish = finish.clone();
+        window.connect_close_request(move |_| {
+            finish();
+            glib::Propagation::Proceed
+        });
+    }
+
+    window.present();
+}
+
+fn present_standalone_settings(app: &adw::Application, current: Settings, store: Rc<ConfigStore>) {
+    for win in app.windows() {
+        if let Ok(pref) = win.clone().downcast::<adw::PreferencesWindow>() {
+            pref.present();
+            return;
+        }
+    }
+
+    let dummy_parent = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("Entropy Settings")
+        .visible(false)
+        .build();
+    let dummy_clone = dummy_parent.clone();
+    crate::settings::present_settings(&dummy_parent, current, move |new_settings| {
+        apply_theme(&new_settings);
+        if let Err(error) = crate::platform::set_autostart_enabled(new_settings.autostart_enabled) {
+            eprintln!("Could not update autostart: {error}");
+        }
+        let _ = store.save(&new_settings);
+        update_daemon_settings(&new_settings);
+        dummy_clone.close();
+    });
+}
 // ── Window construction ────────────────────────────────────
 
 fn build_window(app: &adw::Application, initial_paths: &[PathBuf]) {
@@ -596,6 +871,7 @@ fn build_window(app: &adw::Application, initial_paths: &[PathBuf]) {
             execute_wheel_action(
                 action,
                 &paths,
+                Some(&snap.files),
                 Some(&window_c),
                 &status_c,
                 &selection_c,
@@ -684,34 +960,32 @@ fn dispatch_operation(
         return;
     }
 
-    if op == OperationId::OrganizePdf {
-        let paths = files
-            .iter()
-            .map(|file| file.path.display().to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if let Some(window) = window {
-            let _ = gtk::prelude::WidgetExt::activate_action(
-                window,
-                "win.organize-pdf",
-                Some(&paths.to_variant()),
-            );
-        }
-        return;
-    }
+    let overlay_parent =
+        window.is_some_and(|window| window.title().as_deref() == Some("Entropy Radial Overlay"));
 
     let Some(processing) = processing.cloned() else {
         status.set_fatal(
             "Processing engines are unavailable; reinstall the complete Entropy package",
         );
+        if overlay_parent && let Some(window) = window {
+            window.set_focusable(false);
+            window.set_visible(false);
+        }
         return;
     };
     let status = status.clone();
     let poll_active = poll_active.clone();
     let notifications = notifications.clone();
     if let Some(window) = window {
-        crate::operation_dialog::present_operation_dialog(window, op, files, move |request| {
-            match processing.submit(request.clone()) {
+        if overlay_parent {
+            window.set_focusable(true);
+        }
+        let dialog_parent = window.clone();
+        crate::operation_dialog::present_operation_dialog(
+            window,
+            op,
+            files,
+            move |request| match processing.submit(request.clone()) {
                 Ok(_) => {
                     status.enqueue(&request);
                     start_processing_poll(
@@ -722,8 +996,14 @@ fn dispatch_operation(
                     );
                 }
                 Err(error) => status.set_fatal(error.to_string()),
-            }
-        });
+            },
+            move || {
+                if overlay_parent {
+                    dialog_parent.set_focusable(false);
+                    dialog_parent.set_visible(false);
+                }
+            },
+        );
     }
 }
 
@@ -1717,7 +1997,9 @@ fn submit_direct_request(
                     notifications.clone(),
                 );
             }
-            Err(error) => status.set_fatal(error.to_string()),
+            Err(error) => {
+                status.set_fatal(error.to_string());
+            }
         }
     } else {
         status.set_fatal(
@@ -1726,10 +2008,29 @@ fn submit_direct_request(
     }
 }
 
+pub(crate) fn wheel_action_requires_dialog(action: &WheelAction) -> bool {
+    match action {
+        WheelAction::Tool(operation) => !matches!(
+            operation,
+            OperationId::Compress
+                | OperationId::Rotate
+                | OperationId::RemoveMetadata
+                | OperationId::ExtractAudio
+                | OperationId::RemoveAudio
+                | OperationId::ExtractArchive
+                | OperationId::CreateArchive
+                | OperationId::Merge
+        ),
+        WheelAction::FileAction(FileManagementAction::Rename) => true,
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_wheel_action(
     action: WheelAction,
     paths: &[PathBuf],
+    pre_detected: Option<&[entropy_core::detection::DetectedFile]>,
     window: Option<&adw::ApplicationWindow>,
     status: &StatusModel,
     selection: &SelectionModel,
@@ -1742,7 +2043,14 @@ pub(crate) fn execute_wheel_action(
         return;
     }
 
-    let detected = detect_files_helper(paths);
+    let detected_storage;
+    let detected = match pre_detected {
+        Some(d) => d,
+        None => {
+            detected_storage = detect_files_helper(paths);
+            &detected_storage
+        }
+    };
     selection.set_paths(paths.to_vec());
 
     match action {
@@ -1816,18 +2124,15 @@ pub(crate) fn execute_wheel_action(
             status.set_info(format!("Compressing {} file(s)", paths.len()));
         }
         WheelAction::Tool(OperationId::OrganizePdf) => {
-            let joined_paths = paths
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join("\n");
-            if let Some(window) = window {
-                let _ = gtk::prelude::WidgetExt::activate_action(
-                    window,
-                    "win.organize-pdf",
-                    Some(&joined_paths.to_variant()),
-                );
-            }
+            dispatch_operation(
+                OperationId::OrganizePdf,
+                detected,
+                window,
+                status,
+                processing,
+                poll_active,
+                notifications,
+            );
         }
         WheelAction::Tool(OperationId::Rotate) => {
             let out_spec = settings_output_spec(&settings.borrow(), false);
@@ -1930,7 +2235,7 @@ pub(crate) fn execute_wheel_action(
         WheelAction::Tool(op) => {
             dispatch_operation(
                 op,
-                &detected,
+                detected,
                 window,
                 status,
                 processing,
@@ -1971,7 +2276,7 @@ pub(crate) fn execute_wheel_action(
         WheelAction::FileAction(FileManagementAction::Rename) => {
             dispatch_operation(
                 OperationId::Rename,
-                &detected,
+                detected,
                 window,
                 status,
                 processing,
@@ -1985,105 +2290,412 @@ pub(crate) fn execute_wheel_action(
         WheelAction::More => {}
     }
 }
+struct FileActionTask {
+    action: FileManagementAction,
+    paths: Vec<PathBuf>,
+    output_directory: String,
+    sender: mpsc::SyncSender<Result<String, String>>,
+}
+
+static FILE_ACTION_QUEUE: std::sync::LazyLock<mpsc::SyncSender<FileActionTask>> =
+    std::sync::LazyLock::new(|| {
+        let (tx, rx) = mpsc::sync_channel::<FileActionTask>(16);
+        let _ = std::thread::Builder::new()
+            .name("entropy-file-action-worker".to_string())
+            .spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    let result =
+                        perform_file_action(task.action, &task.paths, &task.output_directory);
+                    let _ = task.sender.send(result);
+                }
+            });
+        tx
+    });
+
+const MAX_FILE_ACTION_ENTRIES: u64 = 100_000;
+const MAX_FILE_ACTION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_FILE_ACTION_DEPTH: usize = 64;
+static COPY_STAGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Default)]
+struct CopyBudget {
+    entries: u64,
+    bytes: u64,
+}
+
 pub(crate) fn execute_file_action(
     action: FileManagementAction,
     paths: &[PathBuf],
     status: &StatusModel,
     settings: &Settings,
 ) {
-    match action {
-        FileManagementAction::Duplicate => {
-            let mut count = 0;
-            for path in paths {
-                if let Some(parent) = path.parent() {
-                    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
-                    let ext = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| format!(".{e}"))
-                        .unwrap_or_default();
-                    let mut dest = parent.join(format!("{stem} (copy){ext}"));
-                    let mut counter = 1;
-                    while dest.exists() {
-                        dest = parent.join(format!("{stem} (copy {counter}){ext}"));
-                        counter += 1;
-                    }
-                    if std::fs::copy(path, &dest).is_ok() {
-                        count += 1;
-                    }
+    if action == FileManagementAction::CopyPath {
+        let paths = paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(display) = gtk::gdk::Display::default() {
+            display.clipboard().set_text(&paths);
+        }
+        status.set_info(format!(
+            "Copied {} path(s) to clipboard",
+            paths.lines().count()
+        ));
+        return;
+    }
+
+    if !matches!(
+        action,
+        FileManagementAction::Duplicate | FileManagementAction::Copy | FileManagementAction::Move
+    ) {
+        return;
+    }
+
+    let paths = paths.to_vec();
+    let output_directory = settings.output_directory.trim().to_owned();
+    let status = status.clone();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    if let Err(error) = FILE_ACTION_QUEUE.try_send(FileActionTask {
+        action,
+        paths,
+        output_directory,
+        sender,
+    }) {
+        let message = match error {
+            mpsc::TrySendError::Full(_) => {
+                "Too many active file operations; please wait".to_string()
+            }
+            mpsc::TrySendError::Disconnected(_) => "File action worker is unavailable".to_string(),
+        };
+        status.set_fatal(message);
+        return;
+    }
+
+    glib::timeout_add_local(Duration::from_millis(16), move || {
+        match receiver.try_recv() {
+            Ok(Ok(message)) => {
+                status.set_info(message);
+                glib::ControlFlow::Break
+            }
+            Ok(Err(error)) => {
+                status.set_fatal(error);
+                glib::ControlFlow::Break
+            }
+            Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                status.set_fatal("File action worker stopped without a result");
+                glib::ControlFlow::Break
+            }
+        }
+    });
+}
+
+fn perform_file_action(
+    action: FileManagementAction,
+    paths: &[PathBuf],
+    output_directory: &str,
+) -> Result<String, String> {
+    if paths.is_empty() {
+        return Err("No files were supplied".to_owned());
+    }
+    for path in paths {
+        validate_file_action_source(path)?;
+    }
+
+    let output = if output_directory.is_empty() {
+        None
+    } else {
+        let output = PathBuf::from(output_directory);
+        let metadata = std::fs::symlink_metadata(&output)
+            .map_err(|error| format!("Output directory is unavailable: {error}"))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err("Output directory must be a real local directory".to_owned());
+        }
+        Some(output)
+    };
+
+    let mut completed = 0_usize;
+    for source in paths {
+        match action {
+            FileManagementAction::Duplicate => {
+                let parent = source
+                    .parent()
+                    .ok_or_else(|| "Source has no parent directory".to_owned())?;
+                copy_with_unique_name(source, parent, true)
+                    .map_err(|error| format!("Could not duplicate an item: {error}"))?;
+                completed += 1;
+            }
+            FileManagementAction::Copy => {
+                let destination = output
+                    .as_deref()
+                    .or_else(|| source.parent())
+                    .ok_or_else(|| "Source has no destination directory".to_owned())?;
+                copy_with_unique_name(source, destination, false)
+                    .map_err(|error| format!("Could not copy an item: {error}"))?;
+                completed += 1;
+            }
+            FileManagementAction::Move => {
+                let destination = output
+                    .as_deref()
+                    .or_else(|| source.parent())
+                    .ok_or_else(|| "Source has no destination directory".to_owned())?;
+                if source.parent() == Some(destination) {
+                    continue;
                 }
+                move_with_unique_name(source, destination)
+                    .map_err(|error| format!("Could not move an item: {error}"))?;
+                completed += 1;
             }
-            status.set_info(format!("Duplicated {count} item(s)"));
+            _ => unreachable!("file action filtered before worker dispatch"),
         }
-        FileManagementAction::CopyPath => {
-            let paths_str = paths
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join("\n");
-            if let Some(display) = gtk::gdk::Display::default() {
-                display.clipboard().set_text(&paths_str);
+    }
+
+    let verb = match action {
+        FileManagementAction::Duplicate => "Duplicated",
+        FileManagementAction::Copy => "Copied",
+        FileManagementAction::Move => "Moved",
+        _ => unreachable!("file action filtered before worker dispatch"),
+    };
+    Ok(format!("{verb} {completed} item(s)"))
+}
+
+fn validate_file_action_source(path: &Path) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("Source is unavailable: {error}"))?;
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() || (!file_type.is_file() && !file_type.is_dir()) {
+        return Err("Source must be a regular file or directory".to_owned());
+    }
+    Ok(())
+}
+
+fn copy_with_unique_name(
+    source: &Path,
+    destination: &Path,
+    duplicate: bool,
+) -> io::Result<PathBuf> {
+    for index in 0..10_000_u32 {
+        let candidate = unique_destination(source, destination, duplicate, index)?;
+        let mut budget = CopyBudget::default();
+        match copy_entry_new(source, &candidate, 0, &mut budget) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no collision-free output name is available",
+    ))
+}
+
+fn unique_destination(
+    source: &Path,
+    destination: &Path,
+    duplicate: bool,
+    index: u32,
+) -> io::Result<PathBuf> {
+    let file_name = source
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source has no file name"))?;
+    if !duplicate && index == 0 && destination.join(file_name) != source {
+        return Ok(destination.join(file_name));
+    }
+
+    let stem = source.file_stem().unwrap_or(file_name);
+    let mut name = stem.to_os_string();
+    if duplicate {
+        if index == 0 {
+            name.push(" (copy)");
+        } else {
+            name.push(format!(" (copy {index})"));
+        }
+    } else {
+        let suffix = if destination.join(file_name) == source {
+            index + 1
+        } else {
+            index
+        };
+        name.push(format!(" ({suffix})"));
+    }
+    if let Some(extension) = source.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    Ok(destination.join(name))
+}
+
+fn copy_entry_new(
+    source: &Path,
+    destination: &Path,
+    depth: usize,
+    budget: &mut CopyBudget,
+) -> io::Result<()> {
+    if depth > MAX_FILE_ACTION_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "directory nesting exceeds the safety bound",
+        ));
+    }
+    budget.entries = budget.entries.saturating_add(1);
+    if budget.entries > MAX_FILE_ACTION_ENTRIES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "directory entry count exceeds the safety bound",
+        ));
+    }
+
+    let metadata = std::fs::symlink_metadata(source)?;
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "symbolic links are not copied",
+        ));
+    }
+    if file_type.is_file() {
+        budget.bytes = budget.bytes.saturating_add(metadata.len());
+        if budget.bytes > MAX_FILE_ACTION_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "copy size exceeds the safety bound",
+            ));
+        }
+        let mut input = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(source)?;
+        let (staging, mut output) = create_staging_file(destination)?;
+        let result = (|| {
+            let copied = io::copy(
+                &mut std::io::Read::by_ref(&mut input).take(metadata.len().saturating_add(1)),
+                &mut output,
+            )?;
+            if copied != metadata.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "source changed while it was copied",
+                ));
             }
-            status.set_info(format!("Copied {} path(s) to clipboard", paths.len()));
+            output.flush()?;
+            output.sync_all()?;
+            drop(output);
+            rename_noreplace(&staging, destination)?;
+            std::fs::set_permissions(destination, metadata.permissions())?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&staging);
         }
-        FileManagementAction::Copy => {
-            let out_loc = if settings.output_directory.trim().is_empty() {
-                OutputLocation::SameDirectory
-            } else {
-                OutputLocation::Directory(PathBuf::from(settings.output_directory.trim()))
-            };
-            let mut count = 0;
-            for path in paths {
-                let dest_dir = match &out_loc {
-                    OutputLocation::Directory(p) => p.clone(),
-                    _ => path
-                        .parent()
-                        .map(std::path::Path::to_path_buf)
-                        .unwrap_or_else(|| PathBuf::from(".")),
-                };
-                if let Some(file_name) = path.file_name() {
-                    let mut dest = dest_dir.join(file_name);
-                    if dest == *path {
-                        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
-                        let ext = path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| format!(".{e}"))
-                            .unwrap_or_default();
-                        dest = dest_dir.join(format!("{stem} (copy){ext}"));
-                    }
-                    if std::fs::copy(path, &dest).is_ok() {
-                        count += 1;
-                    }
-                }
-            }
-            status.set_info(format!("Copied {count} item(s) to destination"));
+        return result;
+    }
+    if !file_type.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported filesystem entry",
+        ));
+    }
+
+    let staging = create_staging_directory(destination)?;
+    let copy_result = (|| {
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            copy_entry_new(
+                &entry.path(),
+                &staging.join(entry.file_name()),
+                depth + 1,
+                budget,
+            )?;
         }
-        FileManagementAction::Move => {
-            let out_loc = if settings.output_directory.trim().is_empty() {
-                OutputLocation::SameDirectory
-            } else {
-                OutputLocation::Directory(PathBuf::from(settings.output_directory.trim()))
-            };
-            let mut count = 0;
-            for path in paths {
-                let dest_dir = match &out_loc {
-                    OutputLocation::Directory(p) => p.clone(),
-                    _ => path
-                        .parent()
-                        .map(std::path::Path::to_path_buf)
-                        .unwrap_or_else(|| PathBuf::from(".")),
-                };
-                if let Some(file_name) = path.file_name() {
-                    let dest = dest_dir.join(file_name);
-                    if dest != *path && std::fs::rename(path, &dest).is_ok() {
-                        count += 1;
-                    }
-                }
-            }
-            status.set_info(format!("Moved {count} item(s)"));
+        rename_noreplace(&staging, destination)?;
+        std::fs::set_permissions(destination, metadata.permissions())?;
+        Ok(())
+    })();
+    if copy_result.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    copy_result
+}
+
+fn staging_path(destination: &Path) -> io::Result<PathBuf> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "destination has no parent"))?;
+    let sequence = COPY_STAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    Ok(parent.join(format!(".entropy-stage-{}-{sequence}", std::process::id())))
+}
+
+fn create_staging_file(destination: &Path) -> io::Result<(PathBuf, std::fs::File)> {
+    for _ in 0..100 {
+        let staging = staging_path(destination)?;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&staging)
+        {
+            Ok(file) => return Ok((staging, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
         }
-        _ => {}
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a private staging file",
+    ))
+}
+
+fn create_staging_directory(destination: &Path) -> io::Result<PathBuf> {
+    for _ in 0..100 {
+        let staging = staging_path(destination)?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&staging) {
+            Ok(()) => return Ok(staging),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a private staging directory",
+    ))
+}
+
+fn move_with_unique_name(source: &Path, destination: &Path) -> io::Result<PathBuf> {
+    for index in 0..10_000_u32 {
+        let candidate = unique_destination(source, destination, false, index)?;
+        match rename_noreplace(source, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no collision-free output name is available",
+    ))
+}
+
+fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
+    let source = CString::new(source.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "source contains NUL"))?;
+    let destination = CString::new(destination.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "destination contains NUL"))?;
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -2316,6 +2928,7 @@ fn install_dnd(
             execute_wheel_action(
                 chosen_action,
                 &paths,
+                None,
                 Some(&window),
                 &status,
                 &selection,
@@ -2594,15 +3207,12 @@ mod tests {
         let src = dir.path().join("document.txt");
         std::fs::write(&src, b"Entropy Duplicate Test").unwrap();
 
-        let status = StatusModel::new();
-        let settings = Settings::default();
-
-        execute_file_action(
+        perform_file_action(
             FileManagementAction::Duplicate,
             std::slice::from_ref(&src),
-            &status,
-            &settings,
-        );
+            "",
+        )
+        .unwrap();
 
         let dup = dir.path().join("document (copy).txt");
         assert!(
@@ -2625,19 +3235,13 @@ mod tests {
         let src_move = dir.path().join("to_move.txt");
         std::fs::write(&src_move, b"move test").unwrap();
 
-        let status = StatusModel::new();
-        let settings = Settings {
-            output_directory: out_dir.display().to_string(),
-            ..Default::default()
-        };
-
-        // Test Copy
-        execute_file_action(
+        let output_directory = out_dir.display().to_string();
+        perform_file_action(
             FileManagementAction::Copy,
             std::slice::from_ref(&src_copy),
-            &status,
-            &settings,
-        );
+            &output_directory,
+        )
+        .unwrap();
         assert!(src_copy.is_file(), "source must remain after copy");
         assert!(
             out_dir.join("to_copy.txt").is_file(),
@@ -2645,17 +3249,44 @@ mod tests {
         );
 
         // Test Move
-        execute_file_action(
+        perform_file_action(
             FileManagementAction::Move,
             std::slice::from_ref(&src_move),
-            &status,
-            &settings,
-        );
+            &output_directory,
+        )
+        .unwrap();
         assert!(!src_move.exists(), "source must not exist after move");
         assert!(
             out_dir.join("to_move.txt").is_file(),
             "moved file must exist in out_dir"
         );
+    }
+
+    #[test]
+    fn file_copy_auto_renames_without_overwriting() {
+        let dir = tempdir().unwrap();
+        let source_dir = dir.path().join("source");
+        let output_dir = dir.path().join("output");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let source = source_dir.join("item.txt");
+        let existing = output_dir.join("item.txt");
+        std::fs::write(&source, b"new").unwrap();
+        std::fs::write(&existing, b"original").unwrap();
+
+        perform_file_action(
+            FileManagementAction::Copy,
+            std::slice::from_ref(&source),
+            &output_dir.display().to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read(existing).unwrap(), b"original");
+        assert_eq!(
+            std::fs::read(output_dir.join("item (1).txt")).unwrap(),
+            b"new"
+        );
+        assert_eq!(std::fs::read(source).unwrap(), b"new");
     }
     #[test]
     fn test_parse_launch_command() {

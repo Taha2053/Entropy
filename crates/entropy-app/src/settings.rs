@@ -142,6 +142,11 @@ pub struct SettingsState {
     pub actions_enabled: bool,
     pub autostart_enabled: bool,
     pub onboarding_completed: bool,
+    pub select_hold_enabled: bool,
+    pub drag_trigger_enabled: bool,
+    pub drag_distance_threshold_px: u32,
+    pub drag_hover_delay_ms: u32,
+    pub triggers_paused: bool,
 
     // Shortcuts
     pub shortcut_wheel: String,
@@ -243,6 +248,11 @@ impl SettingsState {
             actions_enabled: s.actions_enabled,
             autostart_enabled: s.autostart_enabled,
             onboarding_completed: s.onboarding_completed,
+            select_hold_enabled: s.select_hold_enabled,
+            drag_trigger_enabled: s.drag_trigger_enabled,
+            drag_distance_threshold_px: s.drag_distance_threshold_px,
+            drag_hover_delay_ms: s.drag_hover_delay_ms,
+            triggers_paused: s.triggers_paused,
             shortcut_wheel,
             shortcut_open,
             shortcut_repeat,
@@ -345,6 +355,11 @@ impl SettingsState {
             actions_enabled: self.actions_enabled,
             autostart_enabled: self.autostart_enabled,
             onboarding_completed: self.onboarding_completed,
+            select_hold_enabled: self.select_hold_enabled,
+            drag_trigger_enabled: self.drag_trigger_enabled,
+            drag_distance_threshold_px: self.drag_distance_threshold_px,
+            drag_hover_delay_ms: self.drag_hover_delay_ms,
+            triggers_paused: self.triggers_paused,
             shortcuts,
             output_directory: self.output_directory.trim().into(),
             naming_template: trimmed_template.into(),
@@ -430,6 +445,14 @@ impl SettingsState {
             self.is_valid = false;
         } else if !self.conversion_enabled && !self.tools_enabled && !self.actions_enabled {
             self.wheel_error = Some("Enable at least one wheel category".into());
+            self.is_valid = false;
+        }
+        if !(4..=64).contains(&self.drag_distance_threshold_px) {
+            self.wheel_error =
+                Some("Drag distance threshold must be between 4 and 64 pixels".into());
+            self.is_valid = false;
+        } else if !(100..=1_000).contains(&self.drag_hover_delay_ms) {
+            self.wheel_error = Some("Drag hover delay must be between 100 and 1000 ms".into());
             self.is_valid = false;
         }
 
@@ -890,6 +913,72 @@ pub fn present_settings(
         .build();
     categories_group.add(&wheel_error_label);
     input_page.add(&categories_group);
+    let triggers_group = adw::PreferencesGroup::builder()
+        .title("Desktop Triggers (KDE Dolphin / X11)")
+        .description("Global triggers active when KDE Dolphin is focused on X11")
+        .build();
+
+    let select_hold_row = adw::SwitchRow::builder()
+        .title("Select-hold trigger")
+        .subtitle("Hold a modifier key to display the wheel at the cursor")
+        .active(current.select_hold_enabled)
+        .build();
+    let drag_trigger_row = adw::SwitchRow::builder()
+        .title("Drag & drop trigger")
+        .subtitle("Drag files to display wheel drop destination under cursor")
+        .active(current.drag_trigger_enabled)
+        .build();
+    let drag_distance_row = adw::SpinRow::builder()
+        .title("Drag distance threshold")
+        .subtitle("Movement in pixels to trigger drag target")
+        .adjustment(&gtk::Adjustment::new(
+            current.drag_distance_threshold_px as f64,
+            4.0,
+            64.0,
+            2.0,
+            8.0,
+            0.0,
+        ))
+        .build();
+    let drag_hover_row = adw::SpinRow::builder()
+        .title("Drag hover delay")
+        .subtitle("Dwell time in milliseconds before opening drag target")
+        .adjustment(&gtk::Adjustment::new(
+            current.drag_hover_delay_ms as f64,
+            100.0,
+            1000.0,
+            25.0,
+            100.0,
+            0.0,
+        ))
+        .build();
+    let a11y_status_row = adw::ActionRow::builder()
+        .title("Dolphin AT-SPI accessibility")
+        .subtitle("Required for selection reading without clipboard interference")
+        .build();
+    let a11y_status_label = gtk::Label::builder().valign(gtk::Align::Center).build();
+    if crate::desktop_trigger::atspi::DolphinResolver::probe_available() {
+        a11y_status_label.set_text("Active");
+        a11y_status_label.add_css_class("success");
+    } else {
+        a11y_status_label.set_text("Unavailable / Disabled");
+        a11y_status_label.add_css_class("warning");
+    }
+    a11y_status_row.add_suffix(&a11y_status_label);
+
+    let tray_pause_row = adw::SwitchRow::builder()
+        .title("Pause wheel triggers")
+        .subtitle("Temporarily suspend global triggers (mirrors tray)")
+        .active(crate::tray::triggers_paused())
+        .build();
+
+    triggers_group.add(&select_hold_row);
+    triggers_group.add(&drag_trigger_row);
+    triggers_group.add(&drag_distance_row);
+    triggers_group.add(&drag_hover_row);
+    triggers_group.add(&a11y_status_row);
+    triggers_group.add(&tray_pause_row);
+    input_page.add(&triggers_group);
 
     let shortcuts_page = adw::PreferencesPage::builder()
         .title("Shortcuts")
@@ -1140,6 +1229,11 @@ pub fn present_settings(
         history_limit_row: adw::SpinRow,
         notifications_row: adw::SwitchRow,
         autostart_row: adw::SwitchRow,
+        select_hold_row: adw::SwitchRow,
+        drag_trigger_row: adw::SwitchRow,
+        drag_distance_row: adw::SpinRow,
+        drag_hover_row: adw::SpinRow,
+        tray_pause_row: adw::SwitchRow,
         save_btn: gtk::Button,
         validation_label: gtk::Label,
     }
@@ -1180,6 +1274,11 @@ pub fn present_settings(
         history_limit_row: history_limit_row.clone(),
         notifications_row: notifications_row.clone(),
         autostart_row: autostart_row.clone(),
+        select_hold_row: select_hold_row.clone(),
+        drag_trigger_row: drag_trigger_row.clone(),
+        drag_distance_row: drag_distance_row.clone(),
+        drag_hover_row: drag_hover_row.clone(),
+        tray_pause_row: tray_pause_row.clone(),
         save_btn: save_btn.clone(),
         validation_label: validation_label.clone(),
     });
@@ -1252,6 +1351,12 @@ pub fn present_settings(
             s.history_limit = widgets.history_limit_row.value() as u32;
             s.notifications_enabled = widgets.notifications_row.is_active();
             s.autostart_enabled = widgets.autostart_row.is_active();
+            s.select_hold_enabled = widgets.select_hold_row.is_active();
+            s.drag_trigger_enabled = widgets.drag_trigger_row.is_active();
+            s.drag_distance_threshold_px = widgets.drag_distance_row.value() as u32;
+            s.drag_hover_delay_ms = widgets.drag_hover_row.value() as u32;
+            s.triggers_paused = widgets.tray_pause_row.is_active();
+            crate::tray::set_triggers_paused(s.triggers_paused);
 
             // Validate
             let valid = s.validate();
@@ -1480,6 +1585,26 @@ pub fn present_settings(
         let f = Rc::clone(&sync_fn);
         autostart_row.connect_active_notify(move |_| f());
     }
+    {
+        let f = Rc::clone(&sync_fn);
+        select_hold_row.connect_active_notify(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        drag_trigger_row.connect_active_notify(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        drag_distance_row.connect_value_notify(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        drag_hover_row.connect_value_notify(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        tray_pause_row.connect_active_notify(move |_| f());
+    }
 
     {
         let widgets = Rc::clone(&widgets);
@@ -1537,6 +1662,19 @@ pub fn present_settings(
                 .notifications_row
                 .set_active(defaults.notifications_enabled);
             widgets.autostart_row.set_active(defaults.autostart_enabled);
+            widgets
+                .select_hold_row
+                .set_active(defaults.select_hold_enabled);
+            widgets
+                .drag_trigger_row
+                .set_active(defaults.drag_trigger_enabled);
+            widgets
+                .drag_distance_row
+                .set_value(defaults.drag_distance_threshold_px as f64);
+            widgets
+                .drag_hover_row
+                .set_value(defaults.drag_hover_delay_ms as f64);
+            widgets.tray_pause_row.set_active(defaults.triggers_paused);
             f();
         });
     }

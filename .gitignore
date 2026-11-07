@@ -1,6 +1,7 @@
 /target/
 /.sysroot/
 /dist/
+/dist-rebuild/
 /benchmarks/results/
 *.tmp
 *.partial

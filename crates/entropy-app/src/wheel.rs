@@ -900,7 +900,12 @@ fn is_interactable(inner: &WheelInner) -> bool {
 fn widget_center(inner: &WheelInner) -> (f64, f64) {
     let w = inner.area.width() as f64;
     let h = inner.area.height() as f64;
-    (w / 2.0, h / 2.0)
+    if w <= 0.0 || h <= 0.0 {
+        let size = inner.wheel_size.get() as f64;
+        (size / 2.0, size / 2.0)
+    } else {
+        (w / 2.0, h / 2.0)
+    }
 }
 
 /// Compute outer and dead-zone radii from the current logical-pixel
@@ -909,7 +914,10 @@ fn widget_center(inner: &WheelInner) -> (f64, f64) {
 fn effective_radii(inner: &WheelInner) -> (f64, f64) {
     let width = inner.area.width().max(0) as f64;
     let height = inner.area.height().max(0) as f64;
-    let diameter = width.min(height).min(MAX_DIAMETER);
+    let mut diameter = width.min(height).min(MAX_DIAMETER);
+    if diameter <= 0.0 {
+        diameter = (inner.wheel_size.get() as f64).min(MAX_DIAMETER);
+    }
     let outer = diameter / 2.0;
     let dead = outer * DEAD_ZONE_FRACTION;
     (outer, dead)
