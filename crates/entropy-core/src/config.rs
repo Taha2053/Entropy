@@ -173,6 +173,12 @@ pub struct Settings {
     pub actions_enabled: bool,
     pub autostart_enabled: bool,
     pub onboarding_completed: bool,
+    // -- Desktop triggers --
+    pub select_hold_enabled: bool,
+    pub drag_trigger_enabled: bool,
+    pub drag_distance_threshold_px: u32,
+    pub drag_hover_delay_ms: u32,
+    pub triggers_paused: bool,
     // -- Shortcuts --
     /// Maps logical action names to GTK accelerator strings (e.g. `"<Ctrl>o"`).
     pub shortcuts: HashMap<String, String>,
@@ -228,6 +234,11 @@ impl Default for Settings {
             actions_enabled: true,
             autostart_enabled: false,
             onboarding_completed: false,
+            select_hold_enabled: true,
+            drag_trigger_enabled: true,
+            drag_distance_threshold_px: 16,
+            drag_hover_delay_ms: 250,
+            triggers_paused: false,
             shortcuts: default_shortcuts(),
             output_directory: String::new(),
             naming_template: "{name}".to_owned(),
@@ -314,6 +325,12 @@ pub enum ValidationError {
     HoldDelayOutOfRange {
         value: u32,
     },
+    DragDistanceThresholdOutOfRange {
+        value: u32,
+    },
+    DragHoverDelayOutOfRange {
+        value: u32,
+    },
 }
 
 impl fmt::Display for ValidationError {
@@ -374,6 +391,12 @@ impl fmt::Display for ValidationError {
             }
             Self::HoldDelayOutOfRange { value } => {
                 write!(f, "hold delay {value}ms is outside 150–1000ms")
+            }
+            Self::DragDistanceThresholdOutOfRange { value } => {
+                write!(f, "drag distance threshold {value}px is outside 4–64px")
+            }
+            Self::DragHoverDelayOutOfRange { value } => {
+                write!(f, "drag hover delay {value}ms is outside 100–1000ms")
             }
         }
     }
@@ -440,6 +463,17 @@ impl Settings {
             });
         }
 
+        // -- Desktop triggers --
+        if !(4..=64).contains(&self.drag_distance_threshold_px) {
+            errs.push(ValidationError::DragDistanceThresholdOutOfRange {
+                value: self.drag_distance_threshold_px,
+            });
+        }
+        if !(100..=1_000).contains(&self.drag_hover_delay_ms) {
+            errs.push(ValidationError::DragHoverDelayOutOfRange {
+                value: self.drag_hover_delay_ms,
+            });
+        }
         // -- Naming template --
         if self.naming_template.is_empty() || !self.naming_template.contains("{name}") {
             errs.push(ValidationError::InvalidNamingTemplate {
@@ -1116,6 +1150,53 @@ concurrency = 2
         let decoded: Settings = toml::from_str(&encoded).expect("decode");
         assert_eq!(decoded, settings);
         assert!(decoded.validate().is_empty());
+    }
+    #[test]
+    fn desktop_triggers_backward_compatibility_and_round_trip() {
+        let legacy = "theme = \"dark\"\nconcurrency = 8\n";
+        let loaded: Settings = toml::from_str(legacy).expect("legacy config deserializes");
+        assert!(loaded.select_hold_enabled);
+        assert!(loaded.drag_trigger_enabled);
+        assert_eq!(loaded.drag_distance_threshold_px, 16);
+        assert_eq!(loaded.drag_hover_delay_ms, 250);
+        assert!(!loaded.triggers_paused);
+
+        let customized = Settings {
+            select_hold_enabled: false,
+            drag_trigger_enabled: true,
+            drag_distance_threshold_px: 32,
+            drag_hover_delay_ms: 500,
+            triggers_paused: true,
+            ..Settings::default()
+        };
+        let serialized = toml::to_string(&customized).expect("serialize");
+        let round_trip: Settings = toml::from_str(&serialized).expect("deserialize");
+        assert!(!round_trip.select_hold_enabled);
+        assert!(round_trip.drag_trigger_enabled);
+        assert_eq!(round_trip.drag_distance_threshold_px, 32);
+        assert_eq!(round_trip.drag_hover_delay_ms, 500);
+        assert!(round_trip.triggers_paused);
+    }
+
+    #[test]
+    fn desktop_triggers_validation_bounds() {
+        let s = Settings {
+            drag_distance_threshold_px: 3,
+            drag_hover_delay_ms: 99,
+            ..Settings::default()
+        };
+        let errs = s.validate();
+        assert!(errs.contains(&ValidationError::DragDistanceThresholdOutOfRange { value: 3 }));
+        assert!(errs.contains(&ValidationError::DragHoverDelayOutOfRange { value: 99 }));
+
+        let s2 = Settings {
+            drag_distance_threshold_px: 65,
+            drag_hover_delay_ms: 1_001,
+            ..Settings::default()
+        };
+        let errs2 = s2.validate();
+        assert!(errs2.contains(&ValidationError::DragDistanceThresholdOutOfRange { value: 65 }));
+        assert!(errs2.contains(&ValidationError::DragHoverDelayOutOfRange { value: 1_001 }));
     }
 
     #[test]

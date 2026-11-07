@@ -555,6 +555,7 @@ dependencies = [
  "entropy-engine",
  "gtk4",
  "libadwaita",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
