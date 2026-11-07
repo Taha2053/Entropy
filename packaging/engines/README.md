@@ -37,16 +37,12 @@ Entropy relies on documented Ubuntu 24.04 desktop infrastructure (`glibc`, `GTK 
 ### 2.1 FFmpeg and FFprobe
 
 - **Component:** FFmpeg / FFprobe (`engines/ffmpeg`, `engines/ffprobe`)
-- **Version:** `7.1`
-- **Upstream Source:** `https://ffmpeg.org/releases/ffmpeg-7.1.tar.xz`
-- **License Intent:** GNU Lesser General Public License version 2.1 or later (LGPL-2.1-or-later)
-- **License File:** `share/licenses/ffmpeg/LICENSE.LGPLv2.1`
+- **Pinned artifact:** `ffmpeg-n8.1.3-34-ga35157abb9-linux64-gpl-8.1.tar.xz`
+- **Version / commit:** `8.1.3-34-ga35157abb9` / `a35157abb9`
+- **Source:** BtbN FFmpeg Builds release URL in `ffmpeg.lock.json`
+- **Observed artifact license label:** `GPL-3.0-or-later`
 - **Distribution Model:** Private standalone executables invoked via argument vectors.
-- **Build Configuration:**
-  FFmpeg and FFprobe must be built with an auditable LGPL-only configuration. All GPL-only
-  components and non-free codecs are explicitly disabled. Desktop GUI, X11, Wayland, and audio
-  server backends (SDL2, PulseAudio, ALSA, JACK, OpenGL) are disabled to produce a lean,
-  deterministic CLI engine closure.
+- **License discrepancy:** the lock file and manifest template identify a GPL static build. The following flags are the older LGPL-only source-build recipe and were **not** used to produce the pinned BtbN artifact:
   ```bash
   ./configure \
       --prefix=/opt/entropy \
@@ -131,35 +127,20 @@ Entropy relies on documented Ubuntu 24.04 desktop infrastructure (`glibc`, `GTK 
 ### 2.4 PDFium
 
 - **Component:** PDFium (`lib/libpdfium.so`)
-- **Version:** Chromium pinned revision
-- **Upstream Source:** `https://pdfium.googlesource.com/pdfium/`
+- **Version:** `159.0.8138.0`, Chromium revision `8138`
+- **Source:** pinned bblanchon binary archive in `pdfium.lock.json`
 - **License:** BSD-3-Clause and third-party notices
 - **License File:** `share/licenses/pdfium/LICENSE`
-- **Distribution Model:** In-process / dynamic renderer library loaded by absolute path for
-  PDF rasterization and thumbnail generation.
-- **Build Configuration:**
-  Built with GN/Ninja with V8 and X11 disabled:
-  ```gn
-  is_component_build = false
-  is_debug = false
-  pdf_is_standalone = true
-  pdf_enable_v8 = false
-  pdf_enable_xfa = false
-  pdf_use_skia = false
-  use_custom_libcxx = false
-  ```
+- **Current role:** required by the staging and AppImage packaging manifests, but not loaded or called by the Rust runtime. PDF rendering currently uses Ghostscript.
 
 ---
 
 ## 3. License Obligations and Redistribution Rules
 
-### 3.1 LGPL-2.1-or-later (FFmpeg / FFprobe)
-- FFmpeg and FFprobe are bundled as independent executable files. Users may replace or update
-  the FFmpeg and FFprobe binaries in `/opt/entropy/engines/` without invalidating the application.
-- The build is configured under LGPL-2.1 (`--disable-gpl --disable-nonfree`). Any addition of
-  GPL-only libraries (e.g., `libx264`, `libx265`) requires an architectural and license review.
-- Upstream source code archives and build scripts are maintained under `packaging/engines/ffmpeg/`.
-- Full license text is installed to `share/licenses/ffmpeg/LICENSE.LGPLv2.1`.
+### 3.1 GPL-3.0-or-later (pinned FFmpeg / FFprobe artifact)
+- `ffmpeg.lock.json` and `manifest.template.json` label the staged BtbN static artifact `GPL-3.0-or-later`.
+- Do not represent this artifact as LGPL-only or claim that the historical `--disable-gpl --disable-nonfree` recipe produced it.
+- Distribution must include the applicable GPL notices and corresponding-source offer/material for the exact pinned build. Replacing it with an LGPL build requires a new checksum, manifest license, and captured configure output.
 
 ### 3.2 Apache-2.0 (qpdf)
 - The Apache-2.0 license text and upstream copyright notice are retained in `share/licenses/qpdf/`.

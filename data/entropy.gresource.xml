@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/io/entropy/Entropy/icons/scalable/actions">
+    <file alias="entropy-convert-symbolic.svg">icons/wheel/convert-symbolic.svg</file>
+    <file alias="entropy-compress-symbolic.svg">icons/wheel/compress-symbolic.svg</file>
+    <file alias="entropy-resize-symbolic.svg">icons/wheel/resize-symbolic.svg</file>
+    <file alias="entropy-crop-symbolic.svg">icons/wheel/crop-symbolic.svg</file>
+    <file alias="entropy-rotate-symbolic.svg">icons/wheel/rotate-symbolic.svg</file>
+    <file alias="entropy-trim-symbolic.svg">icons/wheel/trim-symbolic.svg</file>
+    <file alias="entropy-metadata-symbolic.svg">icons/wheel/metadata-symbolic.svg</file>
+    <file alias="entropy-pdf-symbolic.svg">icons/wheel/pdf-symbolic.svg</file>
+    <file alias="entropy-archive-symbolic.svg">icons/wheel/archive-symbolic.svg</file>
+    <file alias="entropy-inspect-symbolic.svg">icons/wheel/inspect-symbolic.svg</file>
+    <file alias="entropy-duplicate-symbolic.svg">icons/wheel/duplicate-symbolic.svg</file>
+    <file alias="entropy-path-symbolic.svg">icons/wheel/path-symbolic.svg</file>
+    <file alias="entropy-copy-symbolic.svg">icons/wheel/copy-symbolic.svg</file>
+    <file alias="entropy-move-symbolic.svg">icons/wheel/move-symbolic.svg</file>
+    <file alias="entropy-search-symbolic.svg">icons/wheel/search-symbolic.svg</file>
+    <file alias="entropy-rename-symbolic.svg">icons/wheel/rename-symbolic.svg</file>
+    <file alias="entropy-more-symbolic.svg">icons/wheel/more-symbolic.svg</file>
+  </gresource>
+</gresources>

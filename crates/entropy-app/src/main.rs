@@ -9,6 +9,7 @@ mod platform;
 mod processing;
 mod selection;
 mod settings;
+mod tray;
 mod wheel;
 
 use adw::prelude::*;

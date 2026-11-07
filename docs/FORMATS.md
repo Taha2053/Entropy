@@ -67,23 +67,24 @@ Implemented via verified bundled FFmpeg engine with dedicated audio pipeline.
 
 ## 4. PDF Processing & Organizer
 
-Implemented using a dual-engine architecture:
-- **Structural operations & lossless optimization**: Bundled QPDF (preserves vector drawings, searchable fonts, and annotations).
-- **Lossy compression**: Bundled Ghostscript (`pdfwrite` with `/screen`, `/ebook`, `/printer`, `/prepress` parameterization). Clearly distinguished from lossless optimization in the UI.
-- **Page rendering & previews**: Bundled PDFium library for asynchronous, thread-safe thumbnail generation.
+Implemented with three active paths and one currently unused packaged component:
+- **Structural operations, organizer export, and validation**: in-process `lopdf`.
+- **Lossless optimization**: bundled QPDF when available, with a `lopdf` stream-compression fallback.
+- **Lossy compression and page rendering**: bundled Ghostscript.
+- **PDFium**: staged by packaging, but no application or engine code calls it.
 
 | Operation | Engine | Loss Classification | Description |
 |---|---|:---:|---|
-| **Lossless Optimize** | QPDF | Lossless | Linearizes, strips unreferenced objects, compresses object streams without altering text or image resolution. |
-| **Lossy Compress** | Ghostscript | Lossy | Downsamples embedded raster images and standardizes color spaces. User selects DPI and quality preset. |
-| **Merge** | QPDF | Lossless | Combines multiple documents into a single document while retaining internal links and page dimensions. |
-| **Split** | QPDF | Lossless | Splits document into individual pages or fixed page ranges. |
-| **Extract Pages** | QPDF | Lossless | Extracts arbitrary page sequences into a standalone PDF. |
-| **Rotate Pages** | QPDF | Lossless | Rotates specified pages in increments of 90° without rasterization. |
-| **Visual Organizer** | PDFium + QPDF | Interactive / Lossless | Drag-and-drop page reordering, arbitrary document insertion, deletion, duplication, multi-page selection, undo/redo, and export. |
-| **Images to PDF** | image-rs / QPDF | Lossless / Configurable | Assembles PNG/JPEG/TIFF files into a multipage PDF document. |
-| **Render PDF to Images** | PDFium | Rasterization | Exports pages as high-resolution PNG or JPEG images. |
-| **Inspect / Strip Metadata**| QPDF | Lossless | Reads or scrubs Info dict, XMP metadata, and creator tags. |
+| **Lossless Optimize** | QPDF or `lopdf` fallback | Lossless | Compresses streams without deliberate raster downsampling. |
+| **Lossy Compress** | Ghostscript | Lossy | Uses `pdfwrite` and a selected PDF preset. |
+| **Merge** | `lopdf` | Lossless | Combines selected documents structurally. |
+| **Split** | `lopdf` | Lossless | Splits a document into requested page groups. |
+| **Extract Pages** | `lopdf` | Lossless | Extracts requested page sequences. |
+| **Rotate Pages** | `lopdf` | Lossless | Updates page rotation in 90-degree increments. |
+| **Visual Organizer** | `lopdf` | Interactive / Lossless | Reorders, inserts, deletes, duplicates, rotates, and exports pages through an immutable manifest. |
+| **Images to PDF** | image-rs + `lopdf` | Lossless / Configurable | Embeds supported images into a PDF. |
+| **Render PDF to Images** | Ghostscript | Rasterization | Exports pages to PNG or JPEG at the configured renderer resolution. |
+| **Inspect / Strip Metadata** | `lopdf` | Lossless | Reads or removes PDF metadata dictionaries. |
 
 ---
 

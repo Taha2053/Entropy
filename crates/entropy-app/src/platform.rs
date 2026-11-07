@@ -314,6 +314,69 @@ pub fn install_desktop_service_menus() -> Result<PathBuf, String> {
     install_desktop_service_menus_to(Path::new(&home), &exe_path)
 }
 
+const AUTOSTART_FILE_NAME: &str = "io.entropy.Entropy.desktop";
+
+pub fn autostart_is_enabled_at(home: &Path) -> bool {
+    home.join(".config/autostart")
+        .join(AUTOSTART_FILE_NAME)
+        .is_file()
+}
+
+pub fn autostart_is_enabled() -> bool {
+    std::env::var_os("HOME").is_some_and(|home| autostart_is_enabled_at(Path::new(&home)))
+}
+
+pub fn set_autostart_enabled_at(
+    home: &Path,
+    executable: &Path,
+    enabled: bool,
+) -> Result<(), String> {
+    let directory = home.join(".config/autostart");
+    let destination = directory.join(AUTOSTART_FILE_NAME);
+    if !enabled {
+        return match std::fs::remove_file(&destination) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("remove {}: {error}", destination.display())),
+        };
+    }
+
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| format!("create {}: {error}", directory.display()))?;
+    let exec = escape_desktop_entry_exec_path(executable)?;
+    let content = format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=Entropy\n\
+         Comment=Open the local file action wheel\n\
+         Exec={exec}\n\
+         Icon=io.entropy.Entropy\n\
+         Terminal=false\n\
+         NoDisplay=true\n\
+         X-GNOME-Autostart-enabled=true\n"
+    );
+    let temporary = directory.join(format!(".{AUTOSTART_FILE_NAME}.tmp"));
+    std::fs::write(&temporary, content)
+        .map_err(|error| format!("write {}: {error}", temporary.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("protect {}: {error}", temporary.display()))?;
+    }
+    std::fs::rename(&temporary, &destination).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        format!("publish {}: {error}", destination.display())
+    })
+}
+
+pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
+    let home = std::env::var("HOME")
+        .map_err(|error| format!("HOME environment variable missing: {error}"))?;
+    let executable = resolve_launcher_executable()?;
+    set_autostart_enabled_at(Path::new(&home), &executable, enabled)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,5 +528,39 @@ mod tests {
         assert!(nautilus_content.contains(&format!(
             "exec {expected_nautilus_exec} --overlay -- \"$@\""
         )));
+    }
+
+    #[test]
+    fn autostart_enable_and_disable_are_truthful_and_idempotent() {
+        let directory = tempdir().expect("tempdir");
+        let executable = Path::new("/opt/Entropy App/entropy");
+        set_autostart_enabled_at(directory.path(), executable, true).expect("enable");
+        assert!(autostart_is_enabled_at(directory.path()));
+
+        let path = directory
+            .path()
+            .join(".config/autostart/io.entropy.Entropy.desktop");
+        let content = std::fs::read_to_string(&path).expect("read autostart");
+        assert!(content.contains("Exec=\"/opt/Entropy App/entropy\""));
+        assert!(content.contains("X-GNOME-Autostart-enabled=true"));
+        assert!(!content.contains("--daemon"));
+        assert!(!content.contains("--background"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path)
+                    .expect("metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+
+        set_autostart_enabled_at(directory.path(), executable, false).expect("disable");
+        assert!(!autostart_is_enabled_at(directory.path()));
+        set_autostart_enabled_at(directory.path(), executable, false).expect("disable again");
     }
 }

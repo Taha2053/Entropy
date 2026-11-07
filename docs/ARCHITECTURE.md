@@ -11,7 +11,7 @@ Wayland and modern Linux desktop security boundaries do not permit arbitrary glo
 ## Workspace
 
 - `entropy-core`: platform-independent file detection, capability registry, operation values, configuration, and organizer document model.
-- `entropy-engine`: platform-independent scheduling plus image/archive implementations; absolute-path adapters for bundled FFmpeg, FFprobe, qpdf, Ghostscript, and PDFium.
+- `entropy-engine`: platform-independent scheduling plus in-process image/archive/PDF implementations; absolute-path adapters for bundled FFmpeg, FFprobe, QPDF, and Ghostscript. PDFium is represented in the package manifest but has no runtime adapter call.
 - `entropy-app`: GTK/libadwaita UI and Linux desktop adapters. No processing algorithms live here.
 
 Only these three crates are allowed initially. A new crate requires a demonstrated build or ownership boundary.
@@ -92,10 +92,10 @@ pub trait OutputValidator: Send + Sync {
 2. Inputs are read-only. A job stages output in a hidden sibling on the destination filesystem, validates it, then publishes with no-clobber semantics. Cancellation or failure removes staging data.
 3. Engine paths come only from `EngineBundle::from_install_root`. Missing or wrong-version engines fail closed. Child processes receive explicit argument vectors and a minimal environment; no shell is involved.
 4. Scheduler concurrency is bounded by persisted settings. Each job has a cancellation token and immutable request. Progress is monotonic and never implies success.
-5. Success is emitted only after semantic validation: image decode and dimensions, FFprobe stream/container checks, qpdf structural check and page count, or archive re-open and entry audit.
+5. Success is emitted only after semantic validation: image decode and dimensions, FFprobe stream/container checks, `lopdf` PDF reopen and page-count checks, or archive re-open and entry audit.
 6. Archive extraction rejects absolute paths, `..`, Windows prefixes, device nodes, links, duplicate normalized names, and quota overruns before publication.
-7. Organizer state is a manifest of immutable source pages. Undo and redo replace manifests; sources are never modified. Export is structural and preserves page objects where qpdf supports it.
-8. Configuration is local TOML written atomically. History is local, bounded, and may be disabled. No telemetry, account, upload, network processing, daemon, or polling loop exists.
+7. Organizer state is a manifest of immutable source pages. Undo and redo replace manifests; sources are never modified. Export is structural through `lopdf`.
+8. Configuration is local TOML written atomically. History is local, bounded, and may be disabled. There is no telemetry, account, upload, network processing, or global-input daemon. A short-lived UI timer polls only the in-process job service while work is active.
 
 ## Platform boundary
 

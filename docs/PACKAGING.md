@@ -1,6 +1,6 @@
 # Packaging Guide: Self-Contained Distribution
 
-Entropy is distributed for Ubuntu 24.04 as a self-contained application bundle. It encapsulates all processing engines and runtime dependencies so end users never have to configure or install command-line utilities.
+Entropy's implemented release target is a self-contained AppDir/AppImage for Ubuntu 24.04-compatible systems. The repository does not contain a Debian package builder.
 
 ---
 
@@ -9,13 +9,13 @@ Entropy is distributed for Ubuntu 24.04 as a self-contained application bundle. 
 ### Primary Format: Standalone AppImage & AppDir
 
 - **Portability**: Runs on Ubuntu 24.04 and compatible glibc-based Linux distributions without root installation.
-- **Independence**: All processing engines (FFmpeg, FFprobe, QPDF, Ghostscript, PDFium) and companion dynamic libraries reside within the AppDir.
-- **Offline / Sandboxed Execution**: Verified to execute with an empty `PATH` (`PATH=""`).
-- **Desktop Integration**: Ships standard `.desktop` entry, scalable SVG icon, and mime associations for file managers.
+- **Independence**: FFmpeg, FFprobe, QPDF, Ghostscript, PDFium, and companion libraries are staged into the AppDir. Runtime code uses the first four active engines; PDFium is currently unused.
+- **Offline check**: `scripts/package-appimage.py` validates package structure; final release verification must launch the produced artifact with a constrained environment.
+- **Desktop Integration**: Ships a `.desktop` entry, scalable SVG icon, and file-manager action assets.
 
-### System Packaging: Omnibus Package (`/opt/entropy`)
+### System-install layout (not a generated Debian package)
 
-Entropy can also be deployed to `/opt/entropy` on Debian/Ubuntu systems with symlinks to `/usr/local/bin/entropy` and desktop entries placed in `/usr/share/applications/`.
+The same directory shape can be installed under `/opt/entropy`, but this repository does not produce or verify a `.deb`.
 
 ---
 
@@ -31,7 +31,7 @@ Entropy can also be deployed to `/opt/entropy` on Debian/Ubuntu systems with sym
 │   ├── qpdf                         # Verified QPDF executable (chmod 0755)
 │   └── gs                           # Verified Ghostscript executable (chmod 0755)
 ├── lib/
-│   ├── libpdfium.so                 # PDFium dynamic library
+│   ├── libpdfium.so                 # Staged manifest component; currently unused by runtime code
 │   └── engine-libraries/            # Companion shared libraries
 │       ├── libbrotlicommon.so.1
 │       ├── libbrotlidec.so.1
@@ -105,12 +105,12 @@ python3 scripts/package-appimage.py \
     --output-dir dist
 ```
 
-This pipeline will:
-- Assemble the transactional AppDir.
-- Gather desktop theme assets, GSettings schemas, and icons.
-- Exclude host glibc / ld-linux to preserve system binary interface compatibility.
-- Execute an offline verification test with `PATH=""` to prove standalone independence.
-- Run `appimagetool` with `SOURCE_DATE_EPOCH` for reproducible builds.
+This pipeline:
+- assembles the AppDir transactionally;
+- gathers desktop assets, GSettings schemas, icons, and required libraries;
+- excludes host glibc and the dynamic loader;
+- audits the staged manifest and package contents; and
+- invokes `appimagetool`, with `SOURCE_DATE_EPOCH` available for reproducible timestamps.
 
 ---
 

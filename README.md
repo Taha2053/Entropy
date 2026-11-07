@@ -18,22 +18,22 @@
   - **Images**: PNG, JPEG, WebP, AVIF, TIFF, BMP. Lossless optimization (e.g. Oxipng), adjustable lossy compression with quality presets, resize, crop, rotate, and EXIF/metadata inspection/scrubbing.
   - **Video**: MP4, WebM, MKV, AVI, MOV. Conversion, user-facing presets (High Quality, Balanced, Small File, Web Optimized), bitrate/resolution adjustment, trimming, frame extraction, audio extraction/removal, and GIF creation.
   - **Audio**: MP3, WAV, FLAC, OGG, Opus, AAC. Format conversion, bitrate adjustment, compression, audio trimming, and metadata inspection/removal.
-  - **PDFs**: Lossless structural optimization (via bundled QPDF), clearly labeled lossy compression (via bundled Ghostscript), merging, splitting, page extraction, page rotation, image-to-PDF conversion, and page rendering (via bundled PDFium).
-  - **Archives**: ZIP, TAR, GZIP. Creation, extraction, and inspection with path traversal protection, symlink abuse mitigation, and decompression bomb defenses.
+  - **PDFs**: Structural merge, split, extraction, rotation, organizer export, and validation use in-process `lopdf`; lossless optimization prefers bundled QPDF and falls back to `lopdf`; lossy compression and page rendering use bundled Ghostscript. PDFium is staged by the current packaging pipeline but is not called by the application.
+  - **Archives**: ZIP, TAR, and GZIP. Creation, extraction, and inspection include path traversal protection, symlink abuse mitigation, and decompression bomb defenses. RAR, 7z, XZ, BZIP2, and Zstandard are detected as unsupported and are not offered as actions.
   - **File Utilities**: Safe batch renaming, filename normalization, metadata inspection, file-size inspection, and cryptographic-hash duplicate detection via BLAKE3.
-- **Completely Self-Contained**: Bundles verified FFmpeg, FFprobe, QPDF, Ghostscript, and PDFium engines. Never searches or requires system-installed conversion utilities from `PATH`.
+- **Self-Contained Processing**: AppImage packaging stages verified FFmpeg, FFprobe, QPDF, Ghostscript, and PDFium artifacts and never searches `PATH`. PDFium is presently staged but unused at runtime.
 - **Zero Telemetry, 100% Offline**: All processing occurs strictly on your local machine. No external network connections, no analytics, no accounts.
 - **Data Integrity by Default**: Non-destructive workflows preserve original files. Linux atomic publication (`SYS_renameat2` with `RENAME_NOREPLACE`) prevents accidental overwrite races.
-- **Native Desktop Integration**: Royal-blue visual identity, light/dark/system theme following, live accent color customizer, accessible contrast (WCAG AA compliant), configurable keyboard shortcuts with conflict detection, and native file manager fallback actions for KDE Dolphin (KIO ServiceMenus) and GNOME Nautilus (Scripts) opening a preselected radial overlay.
+- **Native Desktop Integration**: Warm orange visual identity, light/dark/system theme following, accessible contrast validation, configurable wheel controls, and file-manager fallback actions for KDE Dolphin and GNOME Nautilus.
 
 ---
 
 ## System Requirements
 
 - **Target Operating System**: Ubuntu 24.04 LTS (x86_64) or compatible desktop Linux.
-- **Desktop Environments**: KDE Plasma 5.27.11 (tested on X11 with Dolphin 23.08.5; Wayland untested) and GNOME (Wayland / X11).
-- **Core Runtime**: Standard Ubuntu desktop libraries (`libgtk-4-1`, `libadwaita-1-0`).
-- **Engines**: Embedded within the application package (`/opt/entropy` or standalone AppImage). No external tools needed.
+- **Desktop Environments**: KDE Plasma 5.27.11 on X11 was used for the feasibility investigation. Wayland and live end-to-end Dolphin ServiceMenu execution remain unverified.
+- **Core Runtime**: Standard Ubuntu 24.04 desktop libraries: GTK 4.14 and libadwaita 1.5.
+- **Engines**: AppImage packaging stages a private engine closure. Source builds need a valid staged engine manifest for external-engine operations.
 
 ---
 
@@ -74,7 +74,7 @@ ENTROPY_MEDIA_TEST_BUNDLE=/path/to/engine/root cargo test --test media_real -- -
 
 ## Packaging
 
-Entropy produces a verified, self-contained standalone AppImage and AppDir containing the release binary, desktop entry, SVG icons, and verified engine manifest:
+The implemented release pipeline produces an AppDir and standalone AppImage. No Debian package builder exists in this repository:
 
 ```bash
 python3 scripts/package-appimage.py \

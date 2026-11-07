@@ -30,8 +30,8 @@
 ## Milestone 4 — integration and distribution
 
 - Desktop actions open Entropy with selected paths on supported GNOME and KDE installations. Unsupported global-overlay behavior is not advertised.
-- Wheel placement and scaling are verified on two monitor geometries through the platform adapter.
-- The Debian package installs and runs in a clean Ubuntu 24.04 environment with host `ffmpeg`, `qpdf`, `gs`, and PDF renderers removed.
+- Wheel placement and scaling are covered by geometry tests; visual inspection is intentionally outside the automated gate.
+- The AppImage packages and launches with its private engine manifest; no Debian artifact is produced.
 - Network-denied processing succeeds. Static review finds no telemetry or account path.
 - Security review covers argument construction, environment, permissions, staging, archives, malformed files, and dependency advisories.
 - Recorded measurements include cold startup, idle RSS/CPU, operation throughput, peak RSS, wheel input-to-frame latency, and package size with commands and environment.

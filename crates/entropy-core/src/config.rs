@@ -37,6 +37,15 @@ pub enum WheelMode {
     Toggle,
 }
 
+/// Modifier assigned to an in-app wheel category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModifierKey {
+    Shift,
+    Control,
+    Alt,
+}
+
 /// What to do when an output file already exists at the destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -149,7 +158,21 @@ pub struct Settings {
 
     // -- Wheel --
     pub wheel_mode: WheelMode,
-
+    pub conversion_modifier: ModifierKey,
+    pub tools_modifier: ModifierKey,
+    pub actions_modifier: ModifierKey,
+    /// Wheel diameter in logical pixels (280–440).
+    pub wheel_size: u32,
+    /// Composite wheel opacity (0.65–1.0).
+    pub wheel_opacity: f64,
+    /// Hold delay retained for sticky/toggle and future supported integrations.
+    pub hold_delay_ms: u32,
+    pub sticky_keys_mode: bool,
+    pub conversion_enabled: bool,
+    pub tools_enabled: bool,
+    pub actions_enabled: bool,
+    pub autostart_enabled: bool,
+    pub onboarding_completed: bool,
     // -- Shortcuts --
     /// Maps logical action names to GTK accelerator strings (e.g. `"<Ctrl>o"`).
     pub shortcuts: HashMap<String, String>,
@@ -175,16 +198,16 @@ pub struct Settings {
     pub notifications_enabled: bool,
 }
 
-/// Royal-blue accessible defaults.
+/// Warm orange accessible defaults.
 impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::System,
-            // Royal-blue accent from the design tokens (light value).
+            // Burnt-orange accent with AA contrast on the light surface.
             accent_color: HexColor {
-                r: 0x31,
-                g: 0x57,
-                b: 0xD5,
+                r: 0xC2,
+                g: 0x38,
+                b: 0x0C,
             },
             // Near-black text on light surfaces.
             text_color: HexColor {
@@ -193,6 +216,18 @@ impl Default for Settings {
                 b: 0x23,
             },
             wheel_mode: WheelMode::Hold,
+            conversion_modifier: ModifierKey::Shift,
+            tools_modifier: ModifierKey::Control,
+            actions_modifier: ModifierKey::Alt,
+            wheel_size: 360,
+            wheel_opacity: 0.96,
+            hold_delay_ms: 350,
+            sticky_keys_mode: false,
+            conversion_enabled: true,
+            tools_enabled: true,
+            actions_enabled: true,
+            autostart_enabled: false,
+            onboarding_completed: false,
             shortcuts: default_shortcuts(),
             output_directory: String::new(),
             naming_template: "{name}".to_owned(),
@@ -237,7 +272,10 @@ pub const DARK_SURFACE_HEX: &str = "#17191F";
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValidationError {
     /// Accent/text contrast ratio is below WCAG AA for normal text.
-    InsufficientContrast { ratio: f64, minimum: f64 },
+    InsufficientContrast {
+        ratio: f64,
+        minimum: f64,
+    },
     /// Contrast ratio for a color against the theme surface is insufficient.
     InsufficientSurfaceContrast {
         target: String,
@@ -250,13 +288,32 @@ pub enum ValidationError {
         action_b: String,
     },
     /// Concurrency is out of the allowed 1–64 range.
-    ConcurrencyOutOfRange { value: u32 },
+    ConcurrencyOutOfRange {
+        value: u32,
+    },
     /// History limit is out of the allowed 1–100 000 range.
-    HistoryLimitOutOfRange { value: u32 },
+    HistoryLimitOutOfRange {
+        value: u32,
+    },
     /// Naming template is empty or missing `{name}`.
-    InvalidNamingTemplate { template: String },
+    InvalidNamingTemplate {
+        template: String,
+    },
     /// A color string could not be parsed as `#RRGGBB`.
-    InvalidColor { field: String, value: String },
+    InvalidColor {
+        field: String,
+        value: String,
+    },
+    DuplicateWheelModifier,
+    WheelSizeOutOfRange {
+        value: u32,
+    },
+    WheelOpacityOutOfRange {
+        value: f64,
+    },
+    HoldDelayOutOfRange {
+        value: u32,
+    },
 }
 
 impl fmt::Display for ValidationError {
@@ -305,6 +362,18 @@ impl fmt::Display for ValidationError {
                     f,
                     "{field} color {value:?} is not a valid #RRGGBB hex string"
                 )
+            }
+            Self::DuplicateWheelModifier => {
+                write!(f, "conversion, tools, and actions modifiers must be unique")
+            }
+            Self::WheelSizeOutOfRange { value } => {
+                write!(f, "wheel size {value} is outside 280–440 logical pixels")
+            }
+            Self::WheelOpacityOutOfRange { value } => {
+                write!(f, "wheel opacity {value} is outside 0.65–1.0")
+            }
+            Self::HoldDelayOutOfRange { value } => {
+                write!(f, "hold delay {value}ms is outside 150–1000ms")
             }
         }
     }
@@ -375,6 +444,28 @@ impl Settings {
         if self.naming_template.is_empty() || !self.naming_template.contains("{name}") {
             errs.push(ValidationError::InvalidNamingTemplate {
                 template: self.naming_template.clone(),
+            });
+        }
+
+        if self.conversion_modifier == self.tools_modifier
+            || self.conversion_modifier == self.actions_modifier
+            || self.tools_modifier == self.actions_modifier
+        {
+            errs.push(ValidationError::DuplicateWheelModifier);
+        }
+        if !(280..=440).contains(&self.wheel_size) {
+            errs.push(ValidationError::WheelSizeOutOfRange {
+                value: self.wheel_size,
+            });
+        }
+        if !self.wheel_opacity.is_finite() || !(0.65..=1.0).contains(&self.wheel_opacity) {
+            errs.push(ValidationError::WheelOpacityOutOfRange {
+                value: self.wheel_opacity,
+            });
+        }
+        if !(150..=1_000).contains(&self.hold_delay_ms) {
+            errs.push(ValidationError::HoldDelayOutOfRange {
+                value: self.hold_delay_ms,
             });
         }
 
@@ -986,5 +1077,63 @@ concurrency = 2
             "expected at least 4 errors, got {}",
             errs.len()
         );
+    }
+
+    #[test]
+    fn phase_three_wheel_defaults_are_backward_compatible() {
+        let loaded: Settings = toml::from_str("wheel_mode = \"toggle\"\n").expect("old config");
+        assert_eq!(loaded.conversion_modifier, ModifierKey::Shift);
+        assert_eq!(loaded.tools_modifier, ModifierKey::Control);
+        assert_eq!(loaded.actions_modifier, ModifierKey::Alt);
+        assert_eq!(loaded.wheel_size, 360);
+        assert!((loaded.wheel_opacity - 0.96).abs() < f64::EPSILON);
+        assert_eq!(loaded.hold_delay_ms, 350);
+        assert!(loaded.conversion_enabled);
+        assert!(loaded.tools_enabled);
+        assert!(loaded.actions_enabled);
+        assert!(!loaded.autostart_enabled);
+        assert!(!loaded.onboarding_completed);
+    }
+
+    #[test]
+    fn wheel_preferences_round_trip() {
+        let settings = Settings {
+            conversion_modifier: ModifierKey::Alt,
+            tools_modifier: ModifierKey::Shift,
+            actions_modifier: ModifierKey::Control,
+            wheel_size: 420,
+            wheel_opacity: 0.8,
+            hold_delay_ms: 700,
+            sticky_keys_mode: true,
+            conversion_enabled: false,
+            tools_enabled: true,
+            actions_enabled: false,
+            autostart_enabled: true,
+            onboarding_completed: true,
+            ..Settings::default()
+        };
+        let encoded = toml::to_string(&settings).expect("encode");
+        let decoded: Settings = toml::from_str(&encoded).expect("decode");
+        assert_eq!(decoded, settings);
+        assert!(decoded.validate().is_empty());
+    }
+
+    #[test]
+    fn invalid_wheel_preferences_report_each_boundary() {
+        let settings = Settings {
+            conversion_modifier: ModifierKey::Shift,
+            tools_modifier: ModifierKey::Shift,
+            wheel_size: 279,
+            wheel_opacity: f64::NAN,
+            hold_delay_ms: 1_001,
+            ..Settings::default()
+        };
+        let errors = settings.validate();
+        assert!(errors.contains(&ValidationError::DuplicateWheelModifier));
+        assert!(errors.contains(&ValidationError::WheelSizeOutOfRange { value: 279 }));
+        assert!(errors.iter().any(
+            |error| matches!(error, ValidationError::WheelOpacityOutOfRange { value } if value.is_nan())
+        ));
+        assert!(errors.contains(&ValidationError::HoldDelayOutOfRange { value: 1_001 }));
     }
 }

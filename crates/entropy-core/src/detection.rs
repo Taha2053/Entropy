@@ -205,19 +205,14 @@ fn mime_to_kind(mime: &str) -> FileKind {
             // Specific subtypes that don't follow the primary-type convention.
             match mime {
                 "application/pdf" => FileKind::Pdf,
+                // The bundled archive backend supports ZIP, TAR, and gzip/TAR.GZ.
+                // Other archive MIME types stay unknown so the wheel never
+                // advertises an extraction operation that cannot execute.
                 "application/zip"
                 | "application/x-zip-compressed"
                 | "application/gzip"
                 | "application/x-gzip"
-                | "application/x-tar"
-                | "application/x-bzip2"
-                | "application/x-xz"
-                | "application/x-7z-compressed"
-                | "application/x-rar-compressed"
-                | "application/vnd.rar"
-                | "application/x-compress"
-                | "application/zstd"
-                | "application/x-zstd" => FileKind::Archive,
+                | "application/x-tar" => FileKind::Archive,
                 _ => FileKind::Unknown,
             }
         }
@@ -257,6 +252,25 @@ mod tests {
         let p = dir.join(name);
         fs::write(&p, contents).unwrap();
         p
+    }
+
+    #[test]
+    fn unsupported_archive_mimes_are_not_actionable() {
+        for mime in [
+            "application/x-bzip2",
+            "application/x-xz",
+            "application/x-7z-compressed",
+            "application/x-rar-compressed",
+            "application/vnd.rar",
+            "application/x-compress",
+            "application/zstd",
+            "application/x-zstd",
+        ] {
+            assert_eq!(mime_to_kind(mime), FileKind::Unknown, "{mime}");
+        }
+        for mime in ["application/zip", "application/x-tar", "application/gzip"] {
+            assert_eq!(mime_to_kind(mime), FileKind::Archive, "{mime}");
+        }
     }
 
     // --- PNG -----------------------------------------------------------------

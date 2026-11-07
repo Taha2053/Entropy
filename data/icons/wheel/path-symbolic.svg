@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
+  <!-- Waypoints and connecting path line with arrow -->
+  <!-- Start node (filled dot) -->
+  <circle cx="5" cy="18" r="2.5"/>
+  <!-- End node (target pin) -->
+  <circle cx="19" cy="6" r="2.5"/>
+  <!-- Connecting route path with branch / waypoints -->
+  <path d="M5 14v-4a4 4 0 0 1 4-4h2v2H9a2 2 0 0 0-2 2v4H5zm9-6h2a2 2 0 0 1 2 2v4h2v-4a4 4 0 0 0-4-4h-2v2z"/>
+  <!-- Direction chevron midway -->
+  <path d="M12 4l3 3-3 3V8h-2V6h2V4z"/>
+</svg>

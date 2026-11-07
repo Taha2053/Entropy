@@ -12,7 +12,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 
 use entropy_core::config::{
-    CollisionPolicy, CompressionPreset, HexColor, Settings, ThemeMode, WheelMode,
+    CollisionPolicy, CompressionPreset, HexColor, ModifierKey, Settings, ThemeMode, WheelMode,
 };
 
 // ── WCAG Contrast Constants ──────────────────────────────────────────
@@ -130,6 +130,18 @@ pub struct SettingsState {
 
     // Wheel
     pub wheel_mode: WheelMode,
+    pub conversion_modifier: ModifierKey,
+    pub tools_modifier: ModifierKey,
+    pub actions_modifier: ModifierKey,
+    pub wheel_size: u32,
+    pub wheel_opacity: f64,
+    pub hold_delay_ms: u32,
+    pub sticky_keys_mode: bool,
+    pub conversion_enabled: bool,
+    pub tools_enabled: bool,
+    pub actions_enabled: bool,
+    pub autostart_enabled: bool,
+    pub onboarding_completed: bool,
 
     // Shortcuts
     pub shortcut_wheel: String,
@@ -160,6 +172,7 @@ pub struct SettingsState {
     pub text_error: Option<String>,
     pub shortcut_errors: Vec<String>,
     pub naming_error: Option<String>,
+    pub wheel_error: Option<String>,
     pub concurrency_error: Option<String>,
     pub history_limit_error: Option<String>,
     pub is_valid: bool,
@@ -218,6 +231,18 @@ impl SettingsState {
             text_color: s.text_color.to_string(),
             animations_enabled: s.animations_enabled,
             wheel_mode: s.wheel_mode,
+            conversion_modifier: s.conversion_modifier,
+            tools_modifier: s.tools_modifier,
+            actions_modifier: s.actions_modifier,
+            wheel_size: s.wheel_size,
+            wheel_opacity: s.wheel_opacity,
+            hold_delay_ms: s.hold_delay_ms,
+            sticky_keys_mode: s.sticky_keys_mode,
+            conversion_enabled: s.conversion_enabled,
+            tools_enabled: s.tools_enabled,
+            actions_enabled: s.actions_enabled,
+            autostart_enabled: s.autostart_enabled,
+            onboarding_completed: s.onboarding_completed,
             shortcut_wheel,
             shortcut_open,
             shortcut_repeat,
@@ -239,6 +264,7 @@ impl SettingsState {
             shortcut_errors: Vec::new(),
             naming_error: None,
             concurrency_error: None,
+            wheel_error: None,
             history_limit_error: None,
             is_valid: true,
         }
@@ -307,6 +333,18 @@ impl SettingsState {
             accent_color: accent,
             text_color: text,
             wheel_mode: self.wheel_mode,
+            conversion_modifier: self.conversion_modifier,
+            tools_modifier: self.tools_modifier,
+            actions_modifier: self.actions_modifier,
+            wheel_size: self.wheel_size,
+            wheel_opacity: self.wheel_opacity,
+            hold_delay_ms: self.hold_delay_ms,
+            sticky_keys_mode: self.sticky_keys_mode,
+            conversion_enabled: self.conversion_enabled,
+            tools_enabled: self.tools_enabled,
+            actions_enabled: self.actions_enabled,
+            autostart_enabled: self.autostart_enabled,
+            onboarding_completed: self.onboarding_completed,
             shortcuts,
             output_directory: self.output_directory.trim().into(),
             naming_template: trimmed_template.into(),
@@ -327,6 +365,7 @@ impl SettingsState {
         self.shortcut_errors.clear();
         self.naming_error = None;
         self.concurrency_error = None;
+        self.wheel_error = None;
         self.history_limit_error = None;
         self.is_valid = true;
 
@@ -371,6 +410,27 @@ impl SettingsState {
                     self.is_valid = false;
                 }
             }
+        }
+
+        if self.conversion_modifier == self.tools_modifier
+            || self.conversion_modifier == self.actions_modifier
+            || self.tools_modifier == self.actions_modifier
+        {
+            self.wheel_error =
+                Some("Conversion, tools, and file actions need different modifiers".into());
+            self.is_valid = false;
+        } else if !(280..=440).contains(&self.wheel_size) {
+            self.wheel_error = Some("Wheel size must be between 280 and 440 pixels".into());
+            self.is_valid = false;
+        } else if !self.wheel_opacity.is_finite() || !(0.65..=1.0).contains(&self.wheel_opacity) {
+            self.wheel_error = Some("Wheel opacity must be between 65% and 100%".into());
+            self.is_valid = false;
+        } else if !(150..=1_000).contains(&self.hold_delay_ms) {
+            self.wheel_error = Some("Hold delay must be between 150 and 1000 ms".into());
+            self.is_valid = false;
+        } else if !self.conversion_enabled && !self.tools_enabled && !self.actions_enabled {
+            self.wheel_error = Some("Enable at least one wheel category".into());
+            self.is_valid = false;
         }
 
         // Shortcut accelerator format and non-empty check
@@ -604,9 +664,16 @@ pub fn present_settings(
         .can_focus(true)
         .build();
 
-    // ── Page 1: Appearance ──────────────────────────────────────────
+    let reset_btn = gtk::Button::builder()
+        .label("Reset to defaults")
+        .tooltip_text("Restore every preference to its default")
+        .css_classes(["flat"])
+        .can_focus(true)
+        .build();
+
+    // ── Page 1: General ─────────────────────────────────────────────
     let appearance_page = adw::PreferencesPage::builder()
-        .title("Appearance")
+        .title("General")
         .icon_name("preferences-desktop-appearance-symbolic")
         .build();
 
@@ -697,10 +764,10 @@ pub fn present_settings(
     motion_group.add(&animations_row);
     appearance_page.add(&motion_group);
 
-    // ── Page 2: Input & Shortcuts ───────────────────────────────────
+    // ── Page 2: Wheel ───────────────────────────────────────────────
     let input_page = adw::PreferencesPage::builder()
-        .title("Input")
-        .icon_name("input-keyboard-symbolic")
+        .title("Wheel")
+        .icon_name("view-grid-symbolic")
         .build();
 
     // Wheel mode group
@@ -720,6 +787,114 @@ pub fn present_settings(
         WheelMode::Toggle => 1,
     });
     wheel_group.add(&wheel_mode_row);
+
+    let modifier_model = gtk::StringList::new(&["Shift", "Ctrl", "Alt"]);
+    let modifier_index = |modifier| match modifier {
+        ModifierKey::Shift => 0,
+        ModifierKey::Control => 1,
+        ModifierKey::Alt => 2,
+    };
+    let conversion_modifier_row = adw::ComboRow::builder()
+        .title("Conversion modifier")
+        .subtitle("Switches to format conversion during an in-app drag")
+        .model(&modifier_model)
+        .selected(modifier_index(current.conversion_modifier))
+        .build();
+    let tools_modifier_row = adw::ComboRow::builder()
+        .title("Tools modifier")
+        .subtitle("Switches to processing tools during an in-app drag")
+        .model(&modifier_model)
+        .selected(modifier_index(current.tools_modifier))
+        .build();
+    let actions_modifier_row = adw::ComboRow::builder()
+        .title("File actions modifier")
+        .subtitle("Switches to file actions during an in-app drag")
+        .model(&modifier_model)
+        .selected(modifier_index(current.actions_modifier))
+        .build();
+    wheel_group.add(&conversion_modifier_row);
+    wheel_group.add(&tools_modifier_row);
+    wheel_group.add(&actions_modifier_row);
+
+    let wheel_size_row = adw::SpinRow::builder()
+        .title("Wheel size")
+        .subtitle("Diameter in logical pixels")
+        .adjustment(&gtk::Adjustment::new(
+            current.wheel_size as f64,
+            280.0,
+            440.0,
+            10.0,
+            20.0,
+            0.0,
+        ))
+        .build();
+    let wheel_opacity_row = adw::SpinRow::builder()
+        .title("Wheel opacity")
+        .subtitle("Keeps labels readable over busy files")
+        .digits(2)
+        .adjustment(&gtk::Adjustment::new(
+            current.wheel_opacity,
+            0.65,
+            1.0,
+            0.05,
+            0.1,
+            0.0,
+        ))
+        .build();
+    let hold_delay_row = adw::SpinRow::builder()
+        .title("Hold delay")
+        .subtitle("Delay in milliseconds for supported hold interactions")
+        .adjustment(&gtk::Adjustment::new(
+            current.hold_delay_ms as f64,
+            150.0,
+            1_000.0,
+            25.0,
+            100.0,
+            0.0,
+        ))
+        .build();
+    let sticky_keys_row = adw::SwitchRow::builder()
+        .title("Toggle-friendly controls")
+        .subtitle("Keep the wheel open until click or Enter")
+        .active(current.sticky_keys_mode)
+        .build();
+    wheel_group.add(&wheel_size_row);
+    wheel_group.add(&wheel_opacity_row);
+    wheel_group.add(&hold_delay_row);
+    wheel_group.add(&sticky_keys_row);
+
+    let categories_group = adw::PreferencesGroup::builder()
+        .title("Categories")
+        .description("Disabled categories are omitted from in-app drag switching")
+        .build();
+    let conversion_enabled_row = adw::SwitchRow::builder()
+        .title("Conversion")
+        .active(current.conversion_enabled)
+        .build();
+    let tools_enabled_row = adw::SwitchRow::builder()
+        .title("Tools")
+        .active(current.tools_enabled)
+        .build();
+    let actions_enabled_row = adw::SwitchRow::builder()
+        .title("File actions")
+        .active(current.actions_enabled)
+        .build();
+    categories_group.add(&conversion_enabled_row);
+    categories_group.add(&tools_enabled_row);
+    categories_group.add(&actions_enabled_row);
+    let wheel_error_label = gtk::Label::builder()
+        .css_classes(["error"])
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .build();
+    categories_group.add(&wheel_error_label);
+    input_page.add(&categories_group);
+
+    let shortcuts_page = adw::PreferencesPage::builder()
+        .title("Shortcuts")
+        .icon_name("input-keyboard-symbolic")
+        .build();
     input_page.add(&wheel_group);
 
     // Shortcuts group
@@ -772,11 +947,11 @@ pub fn present_settings(
         .visible(false)
         .build();
     shortcut_group.add(&shortcut_error_label);
-    input_page.add(&shortcut_group);
+    shortcuts_page.add(&shortcut_group);
 
-    // ── Page 3: Output & Processing ─────────────────────────────────
+    // ── Page 4: Output ──────────────────────────────────────────────
     let output_page = adw::PreferencesPage::builder()
-        .title("Output & Processing")
+        .title("Output")
         .icon_name("folder-symbolic")
         .build();
 
@@ -815,13 +990,11 @@ pub fn present_settings(
         .subtitle("What to do when an output file already exists")
         .can_focus(true)
         .build();
-    let collision_model =
-        gtk::StringList::new(&["Rename (append number)", "Skip file", "Ask user"]);
+    let collision_model = gtk::StringList::new(&["Rename (append number)", "Skip file"]);
     collision_row.set_model(Some(&collision_model));
     collision_row.set_selected(match current.collision_policy {
-        CollisionPolicy::Rename => 0,
         CollisionPolicy::Skip => 1,
-        CollisionPolicy::Ask => 2,
+        CollisionPolicy::Rename | CollisionPolicy::Ask => 0,
     });
     output_group.add(&collision_row);
     output_page.add(&output_group);
@@ -852,7 +1025,11 @@ pub fn present_settings(
         gtk::Adjustment::new(current.concurrency as f64, 1.0, 64.0, 1.0, 4.0, 0.0);
     concurrency_row.set_adjustment(Some(&concurrency_adj));
     processing_group.add(&concurrency_row);
-    output_page.add(&processing_group);
+    let advanced_page = adw::PreferencesPage::builder()
+        .title("Advanced")
+        .icon_name("preferences-other-symbolic")
+        .build();
+    advanced_page.add(&processing_group);
 
     // History and notifications group
     let data_group = adw::PreferencesGroup::builder()
@@ -890,16 +1067,25 @@ pub fn present_settings(
         .can_focus(true)
         .build();
     data_group.add(&notifications_row);
-    output_page.add(&data_group);
+    let autostart_row = adw::SwitchRow::builder()
+        .title("Start Entropy when signing in")
+        .subtitle("Creates a removable user autostart entry")
+        .active(current.autostart_enabled)
+        .build();
+    data_group.add(&autostart_row);
+    advanced_page.add(&data_group);
 
     // ── Add pages ───────────────────────────────────────────────────
     window.add(&appearance_page);
     window.add(&input_page);
     window.add(&output_page);
+    window.add(&shortcuts_page);
+    window.add(&advanced_page);
 
     // ── Header bar button placement ─────────────────────────────────
     if let Some(header) = find_header_bar(window.upcast_ref()) {
         header.pack_start(&cancel_btn);
+        header.pack_start(&reset_btn);
         header.pack_end(&save_btn);
     } else {
         // Fallback: append Save/Cancel group to appearance page
@@ -927,6 +1113,17 @@ pub fn present_settings(
         contrast_info_label: gtk::Label,
         animations_row: adw::SwitchRow,
         wheel_mode_row: adw::ComboRow,
+        conversion_modifier_row: adw::ComboRow,
+        tools_modifier_row: adw::ComboRow,
+        actions_modifier_row: adw::ComboRow,
+        wheel_size_row: adw::SpinRow,
+        wheel_opacity_row: adw::SpinRow,
+        hold_delay_row: adw::SpinRow,
+        sticky_keys_row: adw::SwitchRow,
+        conversion_enabled_row: adw::SwitchRow,
+        tools_enabled_row: adw::SwitchRow,
+        actions_enabled_row: adw::SwitchRow,
+        wheel_error_label: gtk::Label,
         shortcut_wheel_row: adw::EntryRow,
         shortcut_open_row: adw::EntryRow,
         shortcut_repeat_row: adw::EntryRow,
@@ -942,6 +1139,7 @@ pub fn present_settings(
         history_row: adw::SwitchRow,
         history_limit_row: adw::SpinRow,
         notifications_row: adw::SwitchRow,
+        autostart_row: adw::SwitchRow,
         save_btn: gtk::Button,
         validation_label: gtk::Label,
     }
@@ -955,6 +1153,17 @@ pub fn present_settings(
         contrast_info_label: contrast_info_label.clone(),
         animations_row: animations_row.clone(),
         wheel_mode_row: wheel_mode_row.clone(),
+        conversion_modifier_row: conversion_modifier_row.clone(),
+        tools_modifier_row: tools_modifier_row.clone(),
+        actions_modifier_row: actions_modifier_row.clone(),
+        wheel_size_row: wheel_size_row.clone(),
+        wheel_opacity_row: wheel_opacity_row.clone(),
+        hold_delay_row: hold_delay_row.clone(),
+        sticky_keys_row: sticky_keys_row.clone(),
+        conversion_enabled_row: conversion_enabled_row.clone(),
+        tools_enabled_row: tools_enabled_row.clone(),
+        actions_enabled_row: actions_enabled_row.clone(),
+        wheel_error_label: wheel_error_label.clone(),
         shortcut_wheel_row: shortcut_wheel_row.clone(),
         shortcut_open_row: shortcut_open_row.clone(),
         shortcut_repeat_row: shortcut_repeat_row.clone(),
@@ -970,6 +1179,7 @@ pub fn present_settings(
         history_row: history_row.clone(),
         history_limit_row: history_limit_row.clone(),
         notifications_row: notifications_row.clone(),
+        autostart_row: autostart_row.clone(),
         save_btn: save_btn.clone(),
         validation_label: validation_label.clone(),
     });
@@ -999,6 +1209,22 @@ pub fn present_settings(
                 1 => WheelMode::Toggle,
                 _ => WheelMode::Hold,
             };
+            let selected_modifier = |selected| match selected {
+                0 => ModifierKey::Shift,
+                1 => ModifierKey::Control,
+                2 => ModifierKey::Alt,
+                _ => ModifierKey::Shift,
+            };
+            s.conversion_modifier = selected_modifier(widgets.conversion_modifier_row.selected());
+            s.tools_modifier = selected_modifier(widgets.tools_modifier_row.selected());
+            s.actions_modifier = selected_modifier(widgets.actions_modifier_row.selected());
+            s.wheel_size = widgets.wheel_size_row.value() as u32;
+            s.wheel_opacity = widgets.wheel_opacity_row.value();
+            s.hold_delay_ms = widgets.hold_delay_row.value() as u32;
+            s.sticky_keys_mode = widgets.sticky_keys_row.is_active();
+            s.conversion_enabled = widgets.conversion_enabled_row.is_active();
+            s.tools_enabled = widgets.tools_enabled_row.is_active();
+            s.actions_enabled = widgets.actions_enabled_row.is_active();
 
             s.shortcut_wheel = widgets.shortcut_wheel_row.text().to_string();
             s.shortcut_open = widgets.shortcut_open_row.text().to_string();
@@ -1010,9 +1236,7 @@ pub fn present_settings(
             s.naming_template = widgets.output_naming_row.text().to_string();
 
             s.collision_policy = match widgets.collision_row.selected() {
-                0 => CollisionPolicy::Rename,
                 1 => CollisionPolicy::Skip,
-                2 => CollisionPolicy::Ask,
                 _ => CollisionPolicy::Rename,
             };
 
@@ -1027,6 +1251,7 @@ pub fn present_settings(
             s.history_enabled = widgets.history_row.is_active();
             s.history_limit = widgets.history_limit_row.value() as u32;
             s.notifications_enabled = widgets.notifications_row.is_active();
+            s.autostart_enabled = widgets.autostart_row.is_active();
 
             // Validate
             let valid = s.validate();
@@ -1075,6 +1300,13 @@ pub fn present_settings(
                 widgets.contrast_info_label.set_text("");
             }
 
+            if let Some(message) = &s.wheel_error {
+                widgets.wheel_error_label.set_label(message);
+                widgets.wheel_error_label.set_visible(true);
+            } else {
+                widgets.wheel_error_label.set_visible(false);
+            }
+
             // Inline error display: Shortcuts
             if s.shortcut_errors.is_empty() {
                 widgets.shortcut_error_label.set_visible(false);
@@ -1116,6 +1348,9 @@ pub fn present_settings(
                     msgs.push(s.shortcut_errors.join("; "));
                 }
                 if let Some(msg) = &s.naming_error {
+                    msgs.push(msg.clone());
+                }
+                if let Some(msg) = &s.wheel_error {
                     msgs.push(msg.clone());
                 }
                 if let Some(msg) = &s.concurrency_error {
@@ -1163,6 +1398,31 @@ pub fn present_settings(
     {
         let f = Rc::clone(&sync_fn);
         wheel_mode_row.connect_selected_notify(move |_| f());
+    }
+    for row in [
+        conversion_modifier_row.clone(),
+        tools_modifier_row.clone(),
+        actions_modifier_row.clone(),
+    ] {
+        let f = Rc::clone(&sync_fn);
+        row.connect_selected_notify(move |_| f());
+    }
+    for row in [
+        wheel_size_row.clone(),
+        wheel_opacity_row.clone(),
+        hold_delay_row.clone(),
+    ] {
+        let f = Rc::clone(&sync_fn);
+        row.connect_value_notify(move |_| f());
+    }
+    for row in [
+        sticky_keys_row.clone(),
+        conversion_enabled_row.clone(),
+        tools_enabled_row.clone(),
+        actions_enabled_row.clone(),
+    ] {
+        let f = Rc::clone(&sync_fn);
+        row.connect_active_notify(move |_| f());
     }
     {
         let f = Rc::clone(&sync_fn);
@@ -1215,6 +1475,70 @@ pub fn present_settings(
     {
         let f = Rc::clone(&sync_fn);
         notifications_row.connect_active_notify(move |_| f());
+    }
+    {
+        let f = Rc::clone(&sync_fn);
+        autostart_row.connect_active_notify(move |_| f());
+    }
+
+    {
+        let widgets = Rc::clone(&widgets);
+        let f = Rc::clone(&sync_fn);
+        reset_btn.connect_clicked(move |_| {
+            let defaults = Settings::default();
+            widgets.theme_row.set_selected(0);
+            widgets
+                .accent_row
+                .set_text(&defaults.accent_color.to_string());
+            widgets
+                .text_color_row
+                .set_text(&defaults.text_color.to_string());
+            widgets
+                .animations_row
+                .set_active(defaults.animations_enabled);
+            widgets.wheel_mode_row.set_selected(0);
+            widgets.conversion_modifier_row.set_selected(0);
+            widgets.tools_modifier_row.set_selected(1);
+            widgets.actions_modifier_row.set_selected(2);
+            widgets.wheel_size_row.set_value(defaults.wheel_size as f64);
+            widgets.wheel_opacity_row.set_value(defaults.wheel_opacity);
+            widgets
+                .hold_delay_row
+                .set_value(defaults.hold_delay_ms as f64);
+            widgets
+                .sticky_keys_row
+                .set_active(defaults.sticky_keys_mode);
+            widgets
+                .conversion_enabled_row
+                .set_active(defaults.conversion_enabled);
+            widgets.tools_enabled_row.set_active(defaults.tools_enabled);
+            widgets
+                .actions_enabled_row
+                .set_active(defaults.actions_enabled);
+            widgets.shortcut_wheel_row.set_text("space");
+            widgets.shortcut_open_row.set_text("<Ctrl>o");
+            widgets.shortcut_repeat_row.set_text("<Ctrl>r");
+            widgets.shortcut_settings_row.set_text("<Ctrl>comma");
+            widgets.shortcut_cancel_row.set_text("Escape");
+            widgets.output_dir_row.set_text("");
+            widgets
+                .output_naming_row
+                .set_text(&defaults.naming_template);
+            widgets.collision_row.set_selected(0);
+            widgets.compression_row.set_selected(1);
+            widgets
+                .concurrency_row
+                .set_value(defaults.concurrency as f64);
+            widgets.history_row.set_active(defaults.history_enabled);
+            widgets
+                .history_limit_row
+                .set_value(defaults.history_limit as f64);
+            widgets
+                .notifications_row
+                .set_active(defaults.notifications_enabled);
+            widgets.autostart_row.set_active(defaults.autostart_enabled);
+            f();
+        });
     }
 
     // ── Save Button ─────────────────────────────────────────────────
@@ -1355,6 +1679,7 @@ mod tests {
             history_enabled: false,
             history_limit: 50_000,
             notifications_enabled: false,
+            ..Settings::default()
         };
 
         let state = SettingsState::from_settings(&original);
@@ -1411,6 +1736,7 @@ mod tests {
             history_enabled: true,
             history_limit: 1000,
             notifications_enabled: true,
+            ..Settings::default()
         };
 
         let mut state = SettingsState::from_settings(&valid);

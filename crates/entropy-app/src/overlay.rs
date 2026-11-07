@@ -8,6 +8,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use entropy_core::capabilities::{WheelAction, WheelCategory, wheel_items_for_category};
 use entropy_core::config::ConfigStore;
+use entropy_core::jobs::JobStatus;
 use gtk::{gdk, glib};
 
 use crate::app::{
@@ -54,18 +55,30 @@ pub fn build_overlay_window(
     let processing_poll_active = Rc::new(Cell::new(false));
     let notifications = NotificationController::new(app, settings.borrow().notifications_enabled);
 
-    // Overlay window: frameless, centered, transparent background
-    let window = adw::Window::builder()
+    let wheel_size = settings.borrow().wheel_size as i32;
+    // Frameless fallback overlay. The file-manager action provides exact paths;
+    // the compositor still owns placement.
+    let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Entropy Radial Overlay")
-        .default_width(520)
-        .default_height(520)
+        .default_width(wheel_size + 48)
+        .default_height(wheel_size + 48)
         .resizable(false)
         .decorated(false)
         .css_classes(["entropy-overlay-window"])
         .build();
 
     let wheel = Rc::new(RadialWheel::new());
+    wheel.set_visual_options(
+        settings.borrow().wheel_size,
+        settings.borrow().wheel_opacity,
+        settings.borrow().animations_enabled,
+    );
+    let first_name = paths
+        .first()
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str());
+    wheel.set_selection_context(first_name, paths.len());
     let current_category = Rc::new(Cell::new(initial_category));
 
     // Populate initial category
@@ -81,16 +94,99 @@ pub fn build_overlay_window(
         .build();
 
     let wheel_widget = wheel.widget();
-    wheel_widget.set_size_request(480, 480);
+    wheel_widget.set_size_request(wheel_size, wheel_size);
     container.append(wheel_widget);
+
+    let hud = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .css_classes(["overlay-hud"])
+        .visible(false)
+        .build();
+    let hud_label = gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .css_classes(["overlay-hud-label"])
+        .build();
+    let hud_progress = gtk::ProgressBar::builder().show_text(false).build();
+    let show_output = gtk::Button::builder()
+        .label("Show in folder")
+        .css_classes(["flat"])
+        .visible(false)
+        .build();
+    hud.append(&hud_label);
+    hud.append(&hud_progress);
+    hud.append(&show_output);
+    container.append(&hud);
+
+    let output_folder = Rc::new(RefCell::new(None::<PathBuf>));
+    {
+        let output_folder = output_folder.clone();
+        show_output.connect_clicked(move |_| {
+            let Some(folder) = output_folder.borrow().clone() else {
+                return;
+            };
+            let file = gtk::gio::File::for_path(folder);
+            let _ = gtk::gio::AppInfo::launch_default_for_uri(
+                &file.uri(),
+                None::<&gtk::gio::AppLaunchContext>,
+            );
+        });
+    }
+    {
+        let hud = hud.clone();
+        let label = hud_label.clone();
+        let progress = hud_progress.clone();
+        let show = show_output.clone();
+        let output_folder = output_folder.clone();
+        status.connect_changed(move |state| {
+            hud.set_visible(true);
+            if let Some(error) = &state.fatal_error {
+                label.set_label(error);
+                label.add_css_class("error");
+                progress.set_visible(false);
+                show.set_visible(false);
+                return;
+            }
+            label.remove_css_class("error");
+            if let Some(job) = state.jobs.last() {
+                progress.set_visible(matches!(
+                    job.status,
+                    JobStatus::Pending | JobStatus::Running
+                ));
+                progress.set_fraction(job.progress.fraction.clamp(0.0, 1.0));
+                match job.status {
+                    JobStatus::Pending | JobStatus::Running => {
+                        label.set_label(&format!("{} in progress", job.label));
+                        show.set_visible(false);
+                    }
+                    JobStatus::Completed => {
+                        label.set_label(&format!("{} finished", job.label));
+                        if let Some(folder) = job.outputs.first().and_then(|path| path.parent()) {
+                            *output_folder.borrow_mut() = Some(folder.to_path_buf());
+                            show.set_visible(true);
+                        }
+                    }
+                    JobStatus::Failed | JobStatus::Cancelled => {
+                        let detail = job.errors.first().map_or_else(
+                            || "No output was written".to_owned(),
+                            ToString::to_string,
+                        );
+                        label.set_label(&format!("{}: {detail}", job.label));
+                        label.add_css_class("error");
+                        show.set_visible(false);
+                    }
+                }
+            } else if let Some(info) = &state.info_message {
+                label.set_label(info);
+                progress.set_visible(false);
+                show.set_visible(false);
+            }
+        });
+    }
     window.set_content(Some(&container));
 
-    // Open wheel in hold or toggle mode
-    let mode = settings.borrow().wheel_mode;
-    wheel.open(mode);
-
-    // Wire wheel activation -> execute action and close overlay
-    let win_weak = window.downgrade();
+    // Wire wheel activation to the embedded non-blocking status HUD.
     let paths_clone = paths.to_vec();
     let status_clone = status.clone();
     let selection_clone = selection.clone();
@@ -98,6 +194,7 @@ pub fn build_overlay_window(
     let poll_clone = processing_poll_active.clone();
     let notif_clone = notifications.clone();
     let sett_clone = settings.clone();
+    let action_parent = window.clone();
     let activated = Rc::new(Cell::new(false));
 
     wheel.connect_action_activate(move |action| {
@@ -106,28 +203,25 @@ pub fn build_overlay_window(
         }
 
         match action {
-            WheelAction::FileAction(file_act) => {
-                execute_file_action(file_act, &paths_clone, &status_clone, &sett_clone.borrow());
-                if let Some(win) = win_weak.upgrade() {
-                    win.close();
-                }
-            }
-            other => {
-                execute_wheel_action(
-                    other,
+            WheelAction::FileAction(file_action) => {
+                execute_file_action(
+                    file_action,
                     &paths_clone,
-                    None,
                     &status_clone,
-                    &selection_clone,
-                    proc_clone.as_ref(),
-                    &poll_clone,
-                    &notif_clone,
-                    &sett_clone,
+                    &sett_clone.borrow(),
                 );
-                if let Some(win) = win_weak.upgrade() {
-                    win.close();
-                }
             }
+            other => execute_wheel_action(
+                other,
+                &paths_clone,
+                Some(&action_parent),
+                &status_clone,
+                &selection_clone,
+                proc_clone.as_ref(),
+                &poll_clone,
+                &notif_clone,
+                &sett_clone,
+            ),
         }
     });
 
@@ -207,5 +301,15 @@ pub fn build_overlay_window(
     });
 
     window.present();
+    // Open wheel in hold or toggle mode
+    let configured_mode = {
+        let configured = settings.borrow();
+        if configured.sticky_keys_mode {
+            entropy_core::config::WheelMode::Toggle
+        } else {
+            configured.wheel_mode
+        }
+    };
+    wheel.open(configured_mode);
     wheel.widget().grab_focus();
 }

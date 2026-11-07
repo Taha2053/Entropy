@@ -12,7 +12,7 @@ use entropy_core::capabilities::{
     FileManagementAction, LossClass, OperationId, WheelAction, WheelCategory, common_capabilities,
     wheel_items_for_category,
 };
-use entropy_core::config::{ConfigStore, Settings, ThemeMode, WheelMode};
+use entropy_core::config::{ConfigStore, ModifierKey, Settings, ThemeMode, WheelMode};
 use entropy_core::jobs::{
     ArchiveFormat, CollisionPolicy, CompressOptions, CompressionMode, ConvertFormat,
     ConvertOptions, CreateArchiveOptions, ExtractArchiveOptions, JobError, JobId, JobProgress,
@@ -247,8 +247,11 @@ pub fn build_app() -> adw::Application {
         .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE | gio::ApplicationFlags::HANDLES_OPEN)
         .build();
 
-    app.connect_startup(|_| {
+    app.connect_startup(|app| {
         load_css();
+        if let Err(error) = crate::tray::install(app) {
+            eprintln!("StatusNotifier unavailable: {error}");
+        }
     });
 
     app.connect_activate(on_activate);
@@ -334,7 +337,8 @@ fn build_window(app: &adw::Application, initial_paths: &[PathBuf]) {
 
     // ── Load settings ──────────────────────────────────────
     let config_store = Rc::new(ConfigStore::default_location());
-    let initial_settings = config_store.load().unwrap_or_default();
+    let mut initial_settings = config_store.load().unwrap_or_default();
+    initial_settings.autostart_enabled = crate::platform::autostart_is_enabled();
     let settings = Rc::new(RefCell::new(initial_settings));
 
     // ── Apply theme ────────────────────────────────────────
@@ -344,6 +348,11 @@ fn build_window(app: &adw::Application, initial_paths: &[PathBuf]) {
     let selection = SelectionModel::new();
     let status = StatusModel::new();
     let wheel = Rc::new(RadialWheel::new());
+    wheel.set_visual_options(
+        settings.borrow().wheel_size,
+        settings.borrow().wheel_opacity,
+        settings.borrow().animations_enabled,
+    );
     let processing = match engine_install_root().and_then(|root| {
         ProcessingService::new(
             root,
@@ -465,6 +474,12 @@ fn build_window(app: &adw::Application, initial_paths: &[PathBuf]) {
         let notifications_c = notifications.clone();
 
         selection.connect_changed(move |state| {
+            let first_name = state
+                .files
+                .first()
+                .and_then(|file| file.path.file_name())
+                .and_then(|name| name.to_str());
+            wheel_c.set_selection_context(first_name, state.files.len());
             if state.files.is_empty() {
                 drop_area_c.set_visible(true);
                 wheel_cont.set_visible(false);
@@ -627,6 +642,14 @@ fn build_window(app: &adw::Application, initial_paths: &[PathBuf]) {
     }
 
     window.present();
+    if !settings.borrow().onboarding_completed {
+        present_onboarding(
+            &window,
+            settings.clone(),
+            config_store.clone(),
+            status.clone(),
+        );
+    }
     if let Some(service) = processing {
         start_processing_poll(service, status, processing_poll_active, notifications);
     }
@@ -728,33 +751,193 @@ fn start_processing_poll(
 fn build_empty_state() -> gtk::Box {
     let container = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
+        .spacing(10)
         .halign(gtk::Align::Center)
         .valign(gtk::Align::Center)
         .css_classes(["empty-state"])
         .vexpand(true)
         .build();
-
-    let title = gtk::Label::builder()
-        .label("Drop files or choose files")
-        .css_classes(["empty-state-title"])
+    container.append(
+        &gtk::Image::builder()
+            .icon_name("io.entropy.Entropy")
+            .pixel_size(64)
+            .css_classes(["empty-state-icon"])
+            .build(),
+    );
+    container.append(
+        &gtk::Label::builder()
+            .label("Drop files to open the action wheel")
+            .css_classes(["empty-state-title"])
+            .build(),
+    );
+    container.append(
+        &gtk::Label::builder()
+            .label("Choose files, or drag them here and hold a modifier while dropping")
+            .wrap(true)
+            .max_width_chars(48)
+            .justify(gtk::Justification::Center)
+            .css_classes(["empty-state-subtitle"])
+            .build(),
+    );
+    let gestures = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .halign(gtk::Align::Center)
         .build();
+    for (key, label) in [("Shift", "Convert"), ("Ctrl", "Tools"), ("Alt", "Actions")] {
+        let item = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(5)
+            .build();
+        item.append(
+            &gtk::Label::builder()
+                .label(key)
+                .css_classes(["wheel-keycap", "active"])
+                .build(),
+        );
+        item.append(&gtk::Label::new(Some(label)));
+        gestures.append(&item);
+    }
+    container.append(&gestures);
+    container.append(
+        &gtk::Button::builder()
+            .label("Choose files…")
+            .action_name("win.open-files")
+            .css_classes(["suggested-action", "pill"])
+            .build(),
+    );
+    container
+}
 
-    let subtitle = gtk::Label::builder()
-        .label("Supported actions appear from the selection")
-        .css_classes(["empty-state-subtitle"])
+fn present_onboarding(
+    parent: &adw::ApplicationWindow,
+    settings: Rc<RefCell<Settings>>,
+    store: Rc<ConfigStore>,
+    status: StatusModel,
+) {
+    let window = adw::Window::builder()
+        .transient_for(parent)
+        .modal(true)
+        .title("Welcome to Entropy")
+        .default_width(500)
+        .default_height(390)
         .build();
-
-    let choose_button = gtk::Button::builder()
-        .label("Choose Files…")
-        .action_name("win.open-files")
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(18)
+        .margin_top(28)
+        .margin_bottom(28)
+        .margin_start(32)
+        .margin_end(32)
+        .css_classes(["onboarding"])
+        .build();
+    content.append(
+        &gtk::Label::builder()
+            .label("File actions at the point of intent")
+            .css_classes(["title-1"])
+            .wrap(true)
+            .build(),
+    );
+    content.append(
+        &gtk::Label::builder()
+            .label("Drop files into Entropy. Hold a category key while dropping, move toward an action, then release.")
+            .wrap(true)
+            .max_width_chars(52)
+            .justify(gtk::Justification::Center)
+            .build(),
+    );
+    let keycaps = ["Shift  Convert", "Ctrl  Tools", "Alt  Actions"]
+        .into_iter()
+        .map(|label| {
+            gtk::Label::builder()
+                .label(label)
+                .css_classes(["onboarding-keycap"])
+                .build()
+        })
+        .collect::<Vec<_>>();
+    let demo = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(10)
+        .halign(gtk::Align::Center)
+        .build();
+    for keycap in &keycaps {
+        demo.append(keycap);
+    }
+    content.append(&demo);
+    content.append(
+        &gtk::Label::builder()
+            .label("Dolphin right-click actions remain available when dragging is not convenient.")
+            .wrap(true)
+            .max_width_chars(52)
+            .justify(gtk::Justification::Center)
+            .css_classes(["dim-label"])
+            .build(),
+    );
+    let done = gtk::Button::builder()
+        .label("Start using Entropy")
+        .halign(gtk::Align::Center)
         .css_classes(["suggested-action", "pill"])
         .build();
+    content.append(&done);
+    window.set_content(Some(&content));
 
-    container.append(&title);
-    container.append(&subtitle);
-    container.append(&choose_button);
+    let completed = Rc::new(Cell::new(false));
+    let finish = {
+        let settings = settings.clone();
+        let store = store.clone();
+        let status = status.clone();
+        let completed = completed.clone();
+        Rc::new(move || {
+            if completed.replace(true) {
+                return;
+            }
+            settings.borrow_mut().onboarding_completed = true;
+            if let Err(error) = store.save(&settings.borrow()) {
+                status.set_fatal(format!("Could not save onboarding state: {error}"));
+            }
+        })
+    };
+    {
+        let finish = finish.clone();
+        let window = window.clone();
+        done.connect_clicked(move |_| {
+            finish();
+            window.close();
+        });
+    }
+    {
+        let finish = finish.clone();
+        window.connect_close_request(move |_| {
+            finish();
+            glib::Propagation::Proceed
+        });
+    }
 
-    container
+    let animate = settings.borrow().animations_enabled
+        && gtk::Settings::default().is_none_or(|value| value.is_gtk_enable_animations());
+    if animate {
+        let weak_window = window.downgrade();
+        let keycaps = keycaps.clone();
+        let index = Cell::new(0usize);
+        glib::timeout_add_local(Duration::from_millis(650), move || {
+            let Some(window) = weak_window.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if !window.is_visible() {
+                return glib::ControlFlow::Break;
+            }
+            for (position, keycap) in keycaps.iter().enumerate() {
+                if position == index.get() {
+                    keycap.add_css_class("active");
+                } else {
+                    keycap.remove_css_class("active");
+                }
+            }
+            index.set((index.get() + 1) % keycaps.len());
+            glib::ControlFlow::Continue
+        });
+    }
+    window.present();
 }
 
 // ── Drop target overlay ────────────────────────────────────
@@ -1022,6 +1205,8 @@ fn install_actions(
         let settings_c = settings.clone();
         let store = config_store.clone();
         let notifications_c = processing.notifications.clone();
+        let wheel_c = wheel.clone();
+        let status_c = status.clone();
         let action = gio::SimpleAction::new("open-settings", None);
         action.connect_activate(move |_, _| {
             let current = settings_c.borrow().clone();
@@ -1029,10 +1214,26 @@ fn install_actions(
             let store_c = store.clone();
             let win_c = win.clone();
             let notifications_c2 = notifications_c.clone();
-            crate::settings::present_settings(&win, current, move |new_settings| {
+            let wheel_c2 = wheel_c.clone();
+            let status_c2 = status_c.clone();
+            crate::settings::present_settings(&win, current, move |mut new_settings| {
                 apply_theme(&new_settings);
                 notifications_c2.set_enabled(new_settings.notifications_enabled);
-                let _ = store_c.save(&new_settings);
+                if let Err(error) =
+                    crate::platform::set_autostart_enabled(new_settings.autostart_enabled)
+                {
+                    new_settings.autostart_enabled = false;
+                    status_c2.set_fatal(format!("Could not update autostart: {error}"));
+                }
+                wheel_c2.set_visual_options(
+                    new_settings.wheel_size,
+                    new_settings.wheel_opacity,
+                    new_settings.animations_enabled,
+                );
+                if let Err(error) = store_c.save(&new_settings) {
+                    status_c2.set_fatal(format!("Could not save settings: {error}"));
+                    return;
+                }
                 *settings_c2.borrow_mut() = new_settings;
                 install_shortcuts_on_window(&win_c, &settings_c2.borrow());
             });
@@ -1076,7 +1277,12 @@ fn install_actions(
             if wh.is_open() {
                 wh.close();
             } else {
-                let mode = settings_c.borrow().wheel_mode;
+                let settings = settings_c.borrow();
+                let mode = if settings.sticky_keys_mode {
+                    WheelMode::Toggle
+                } else {
+                    settings.wheel_mode
+                };
                 wh.open(mode);
                 wh.widget().grab_focus();
             }
@@ -1094,7 +1300,12 @@ fn install_actions(
             if sel.is_empty() {
                 return;
             }
-            let mode = settings_c.borrow().wheel_mode;
+            let settings = settings_c.borrow();
+            let mode = if settings.sticky_keys_mode {
+                WheelMode::Toggle
+            } else {
+                settings.wheel_mode
+            };
             wh.open(mode);
             wh.widget().grab_focus();
         });
@@ -1275,7 +1486,12 @@ fn install_key_controller(
             if sel.is_empty() {
                 return glib::Propagation::Proceed;
             }
-            let mode = settings_c.borrow().wheel_mode;
+            let settings = settings_c.borrow();
+            let mode = if settings.sticky_keys_mode {
+                WheelMode::Toggle
+            } else {
+                settings.wheel_mode
+            };
             match mode {
                 WheelMode::Hold => {
                     if !wh.is_open() {
@@ -1312,7 +1528,12 @@ fn install_key_controller(
     key_ctrl.connect_key_released(move |_ctrl, keyval, _code, modifiers| {
         held_c2.set(modifiers);
         if wheel_accelerator_matches(&settings_c2.borrow(), keyval, modifiers) {
-            let mode = settings_c2.borrow().wheel_mode;
+            let settings = settings_c2.borrow();
+            let mode = if settings.sticky_keys_mode {
+                WheelMode::Toggle
+            } else {
+                settings.wheel_mode
+            };
             if mode == WheelMode::Hold && wh2.is_open() {
                 wh2.release_hold();
             }
@@ -1358,30 +1579,68 @@ fn open_file_dialog(window: &adw::ApplicationWindow, selection: &SelectionModel)
 
 // ── Drag-and-drop ──────────────────────────────────────────
 
+fn modifier_mask(modifier: ModifierKey) -> gtk::gdk::ModifierType {
+    match modifier {
+        ModifierKey::Shift => gtk::gdk::ModifierType::SHIFT_MASK,
+        ModifierKey::Control => gtk::gdk::ModifierType::CONTROL_MASK,
+        ModifierKey::Alt => gtk::gdk::ModifierType::ALT_MASK,
+    }
+}
+
+fn determine_wheel_category_with_settings(
+    drop_modifiers: gtk::gdk::ModifierType,
+    key_modifiers: gtk::gdk::ModifierType,
+    drop_actions: gtk::gdk::DragAction,
+    settings: &Settings,
+) -> WheelCategory {
+    let modifiers = drop_modifiers | key_modifiers;
+    let mappings = [
+        (
+            settings.conversion_modifier,
+            settings.conversion_enabled,
+            WheelCategory::Conversion,
+        ),
+        (
+            settings.tools_modifier,
+            settings.tools_enabled,
+            WheelCategory::ProcessingTools,
+        ),
+        (
+            settings.actions_modifier,
+            settings.actions_enabled,
+            WheelCategory::FileActions,
+        ),
+    ];
+    for (modifier, enabled, category) in mappings {
+        if enabled && modifiers.contains(modifier_mask(modifier)) {
+            return category;
+        }
+    }
+    if drop_actions.contains(gtk::gdk::DragAction::MOVE) && settings.conversion_enabled {
+        WheelCategory::Conversion
+    } else if drop_actions.contains(gtk::gdk::DragAction::ASK) && settings.actions_enabled {
+        WheelCategory::FileActions
+    } else if settings.tools_enabled {
+        WheelCategory::ProcessingTools
+    } else if settings.conversion_enabled {
+        WheelCategory::Conversion
+    } else {
+        WheelCategory::FileActions
+    }
+}
+
+#[cfg(test)]
 fn determine_wheel_category(
-    drop_mods: gtk::gdk::ModifierType,
-    key_mods: gtk::gdk::ModifierType,
+    drop_modifiers: gtk::gdk::ModifierType,
+    key_modifiers: gtk::gdk::ModifierType,
     drop_actions: gtk::gdk::DragAction,
 ) -> WheelCategory {
-    if drop_mods.contains(gtk::gdk::ModifierType::SHIFT_MASK)
-        || key_mods.contains(gtk::gdk::ModifierType::SHIFT_MASK)
-    {
-        WheelCategory::Conversion
-    } else if drop_mods.contains(gtk::gdk::ModifierType::CONTROL_MASK)
-        || key_mods.contains(gtk::gdk::ModifierType::CONTROL_MASK)
-    {
-        WheelCategory::ProcessingTools
-    } else if drop_mods.contains(gtk::gdk::ModifierType::ALT_MASK)
-        || key_mods.contains(gtk::gdk::ModifierType::ALT_MASK)
-    {
-        WheelCategory::FileActions
-    } else if drop_actions.contains(gtk::gdk::DragAction::MOVE) {
-        WheelCategory::Conversion
-    } else if drop_actions.contains(gtk::gdk::DragAction::ASK) {
-        WheelCategory::FileActions
-    } else {
-        WheelCategory::ProcessingTools
-    }
+    determine_wheel_category_with_settings(
+        drop_modifiers,
+        key_modifiers,
+        drop_actions,
+        &Settings::default(),
+    )
 }
 pub(crate) fn detect_files_helper(paths: &[PathBuf]) -> Vec<entropy_core::detection::DetectedFile> {
     paths
@@ -1397,20 +1656,22 @@ fn settings_output_spec(settings: &Settings, use_new_ext: bool) -> OutputSpec {
         OutputLocation::Directory(PathBuf::from(settings.output_directory.trim()))
     };
     let collision = match settings.collision_policy {
-        entropy_core::config::CollisionPolicy::Rename => {
+        entropy_core::config::CollisionPolicy::Rename
+        | entropy_core::config::CollisionPolicy::Ask => {
             entropy_core::jobs::CollisionPolicy::AutoRename
         }
-        entropy_core::config::CollisionPolicy::Skip => entropy_core::jobs::CollisionPolicy::Fail,
-        entropy_core::config::CollisionPolicy::Ask => {
-            entropy_core::jobs::CollisionPolicy::AutoRename
-        }
+        entropy_core::config::CollisionPolicy::Skip => entropy_core::jobs::CollisionPolicy::Skip,
     };
+    let (prefix, suffix) = settings
+        .naming_template
+        .split_once("{name}")
+        .unwrap_or(("", ""));
     OutputSpec {
         location,
         collision,
         naming: OutputNaming {
-            prefix: String::new(),
-            suffix: "_entropy".to_string(),
+            prefix: prefix.to_owned(),
+            suffix: suffix.to_owned(),
             use_new_extension: use_new_ext,
         },
     }
@@ -1582,7 +1843,7 @@ pub(crate) fn execute_wheel_action(
         }
         WheelAction::Tool(OperationId::ExtractAudio) => {
             let mut out_spec = settings_output_spec(&settings.borrow(), true);
-            out_spec.naming.suffix = "_audio".to_string();
+            out_spec.naming.suffix.push_str("_audio");
             let request = JobRequest {
                 id: JobId::new(),
                 operation: OperationId::ExtractAudio,
@@ -1595,7 +1856,7 @@ pub(crate) fn execute_wheel_action(
         }
         WheelAction::Tool(OperationId::RemoveAudio) => {
             let mut out_spec = settings_output_spec(&settings.borrow(), false);
-            out_spec.naming.suffix = "_muted".to_string();
+            out_spec.naming.suffix.push_str("_muted");
             let request = JobRequest {
                 id: JobId::new(),
                 operation: OperationId::RemoveAudio,
@@ -1845,9 +2106,14 @@ fn install_dnd(
         let selection = selection.clone();
         let held_modifiers = held_modifiers.clone();
         let active_drag_category = active_drag_category.clone();
+        let settings = settings.clone();
 
         drop_target.connect_enter(move |target, x, y| {
             drop_area.add_css_class("drop-active");
+            if crate::tray::triggers_paused() {
+                drop_area.remove_css_class("drop-active");
+                return gtk::gdk::DragAction::empty();
+            }
 
             let drop_mods = target
                 .current_drop()
@@ -1859,7 +2125,12 @@ fn install_dnd(
                 .map(|d| d.actions())
                 .unwrap_or_else(gtk::gdk::DragAction::empty);
 
-            let category = determine_wheel_category(drop_mods, key_mods, actions);
+            let category = determine_wheel_category_with_settings(
+                drop_mods,
+                key_mods,
+                actions,
+                &settings.borrow(),
+            );
             active_drag_category.set(category);
 
             let paths = if let Some(val) = target.value() {
@@ -1889,7 +2160,13 @@ fn install_dnd(
             wheel_container.set_visible(true);
 
             if !wheel.is_open() {
-                wheel.open(WheelMode::Hold);
+                let settings = settings.borrow();
+                let mode = if settings.sticky_keys_mode {
+                    WheelMode::Toggle
+                } else {
+                    WheelMode::Hold
+                };
+                wheel.open(mode);
             }
 
             let (wx, wy) = translate_point_to_widget(&window, wheel.widget().upcast_ref(), x, y);
@@ -1906,6 +2183,7 @@ fn install_dnd(
         let selection = selection.clone();
         let held_modifiers = held_modifiers.clone();
         let active_drag_category = active_drag_category.clone();
+        let settings = settings.clone();
 
         drop_target.connect_motion(move |target, x, y| {
             let drop_mods = target
@@ -1918,7 +2196,12 @@ fn install_dnd(
                 .map(|d| d.actions())
                 .unwrap_or_else(gtk::gdk::DragAction::empty);
 
-            let category = determine_wheel_category(drop_mods, key_mods, actions);
+            let category = determine_wheel_category_with_settings(
+                drop_mods,
+                key_mods,
+                actions,
+                &settings.borrow(),
+            );
             if category != active_drag_category.get() {
                 active_drag_category.set(category);
                 let paths = if let Some(val) = target.value() {
@@ -2258,6 +2541,7 @@ mod tests {
 
         let s2 = Settings {
             output_directory: "/tmp/entropy-out".to_string(),
+            naming_template: "processed-{name}-final".to_string(),
             collision_policy: entropy_core::config::CollisionPolicy::Skip,
             ..Default::default()
         };
@@ -2266,7 +2550,9 @@ mod tests {
             spec2.location,
             OutputLocation::Directory(PathBuf::from("/tmp/entropy-out"))
         );
-        assert_eq!(spec2.collision, entropy_core::jobs::CollisionPolicy::Fail);
+        assert_eq!(spec2.collision, entropy_core::jobs::CollisionPolicy::Skip);
+        assert_eq!(spec2.naming.prefix, "processed-");
+        assert_eq!(spec2.naming.suffix, "-final");
         assert!(!spec2.naming.use_new_extension);
     }
     #[test]
