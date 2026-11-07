@@ -281,18 +281,32 @@ fn on_command_line(
     cmdline: &gio::ApplicationCommandLine,
 ) -> glib::ExitCode {
     let raw_args = cmdline.arguments();
+    let cwd = cmdline.cwd();
     let args: Vec<String> = raw_args
         .into_iter()
         .map(|s| s.to_string_lossy().to_string())
         .collect();
 
-    let cmd = match parse_launch_command(&args) {
+    let mut cmd = match parse_launch_command(&args) {
         Ok(cmd) => cmd,
         Err(err) => {
             eprintln!("entropy: {err}");
             return glib::ExitCode::FAILURE;
         }
     };
+
+    if let Some(cwd_path) = cwd {
+        match &mut cmd {
+            LaunchCommand::Overlay { paths, .. } | LaunchCommand::Standard { paths } => {
+                for p in paths.iter_mut() {
+                    if p.is_relative() {
+                        *p = cwd_path.join(&p);
+                    }
+                }
+            }
+            LaunchCommand::InstallServiceMenus => {}
+        }
+    }
 
     match cmd {
         LaunchCommand::InstallServiceMenus => {

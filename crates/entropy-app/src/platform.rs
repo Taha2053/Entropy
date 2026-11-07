@@ -175,6 +175,8 @@ pub fn escape_desktop_entry_exec_path(path: &Path) -> Result<String, String> {
             '"' => escaped.push_str(r#"\\""#),
             '\\' => escaped.push_str(r#"\\\\"#),
             '%' => escaped.push_str("%%"),
+            '$' => escaped.push_str(r#"\$"#),
+            '`' => escaped.push_str(r#"\`"#),
             other => escaped.push(other),
         }
     }
@@ -355,17 +357,30 @@ pub fn set_autostart_enabled_at(
          NoDisplay=true\n\
          X-GNOME-Autostart-enabled=true\n"
     );
-    let temporary = directory.join(format!(".{AUTOSTART_FILE_NAME}.tmp"));
-    std::fs::write(&temporary, content)
-        .map_err(|error| format!("write {}: {error}", temporary.display()))?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".io.entropy.Entropy.")
+        .suffix(".tmp")
+        .tempfile_in(&directory)
+        .map_err(|error| format!("create temporary {}: {error}", directory.display()))?;
+    use std::io::Write;
+    temporary
+        .write_all(content.as_bytes())
+        .map_err(|error| format!("write autostart: {error}"))?;
+    temporary
+        .flush()
+        .map_err(|error| format!("flush autostart: {error}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("protect {}: {error}", temporary.display()))?;
+        let _ = temporary
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600));
     }
-    std::fs::rename(&temporary, &destination).map_err(|error| {
-        let _ = std::fs::remove_file(&temporary);
+    let (_, temp_path) = temporary
+        .keep()
+        .map_err(|error| format!("persist temporary autostart: {error}"))?;
+    std::fs::rename(&temp_path, &destination).map_err(|error| {
+        let _ = std::fs::remove_file(&temp_path);
         format!("publish {}: {error}", destination.display())
     })
 }
