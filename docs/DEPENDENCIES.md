@@ -23,6 +23,8 @@ Versions are pinned in `Cargo.lock`, packaging manifests, and engine checksum fi
 | tar | 0.4.46 | MIT OR Apache-2.0 | inspect and create; custom safe extraction loop |
 | flate2 | 1.1.0 | MIT OR Apache-2.0 | GZIP streams |
 | BLAKE3 | 1.6.1 | Apache-2.0 OR CC0-1.0 | duplicate detection |
+| zbus | 6.2.1 | MIT | pure-Rust AT-SPI D-Bus client for Dolphin selection resolution; no libatspi C dependency |
+| x11rb | 0.14.0 | MIT OR Apache-2.0 | pure-Rust X11 state queries, window properties, and XDND destination protocol; no global input grab |
 
 PDF engine roles follow source, not package inventory: `lopdf` performs structural edits and validation; QPDF is an optional lossless-optimization path; Ghostscript performs lossy compression and page rasterization. PDFium is packaged but has no runtime caller.
 
