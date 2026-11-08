@@ -1007,26 +1007,33 @@ fn dispatch_operation(
             window.set_focusable(true);
         }
         let dialog_parent = window.clone();
+        let cancel_parent = window.clone();
         crate::operation_dialog::present_operation_dialog(
             window,
             op,
             files,
-            move |request| match processing.submit(request.clone()) {
-                Ok(_) => {
-                    status.enqueue(&request);
-                    start_processing_poll(
-                        processing.clone(),
-                        status.clone(),
-                        poll_active.clone(),
-                        notifications.clone(),
-                    );
+            move |request| {
+                if overlay_parent {
+                    dialog_parent.set_focusable(false);
+                    dialog_parent.close();
                 }
-                Err(error) => status.set_fatal(error.to_string()),
+                match processing.submit(request.clone()) {
+                    Ok(_) => {
+                        status.enqueue(&request);
+                        start_processing_poll(
+                            processing.clone(),
+                            status.clone(),
+                            poll_active.clone(),
+                            notifications.clone(),
+                        );
+                    }
+                    Err(error) => status.set_fatal(error.to_string()),
+                }
             },
             move || {
                 if overlay_parent {
-                    dialog_parent.set_focusable(false);
-                    dialog_parent.set_visible(false);
+                    cancel_parent.set_focusable(false);
+                    cancel_parent.close();
                 }
             },
         );

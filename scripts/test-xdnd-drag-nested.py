@@ -119,7 +119,7 @@ class NestedXdndTestRunner:
             stdout=daemon_out,
             stderr=daemon_out,
         )
-        time.sleep(1.2)
+        time.sleep(2.5)
 
     def run_source(self, *args: str) -> dict:
         cmd = [str(self.test_source_bin), *args]

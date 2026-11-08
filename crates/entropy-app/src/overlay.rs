@@ -9,7 +9,6 @@ use std::time::Duration;
 use adw::prelude::*;
 use entropy_core::capabilities::{WheelAction, WheelCategory, wheel_items_for_category};
 use entropy_core::config::{CollisionPolicy as ConfigCollisionPolicy, ConfigStore, Settings};
-use entropy_core::jobs::JobStatus;
 use gtk::{gdk, glib};
 
 use crate::app::{
@@ -89,67 +88,6 @@ impl OverlaySession {
         wheel_widget.set_size_request(wheel_size, wheel_size);
         container.append(wheel_widget);
 
-        let hud = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(8)
-            .css_classes(["overlay-hud"])
-            .visible(false)
-            .build();
-        let hud_label = gtk::Label::builder()
-            .xalign(0.0)
-            .wrap(true)
-            .css_classes(["overlay-hud-label"])
-            .build();
-        let hud_progress = gtk::ProgressBar::builder().show_text(false).build();
-        {
-            let hud = hud.clone();
-            let label = hud_label.clone();
-            let progress = hud_progress.clone();
-            let win = window.clone();
-            status.connect_changed(move |state| {
-                let has_content = state.fatal_error.is_some()
-                    || state.jobs.last().is_some()
-                    || state.info_message.is_some();
-                hud.set_visible(has_content);
-                if !has_content {
-                    return;
-                }
-                if let Some(error) = &state.fatal_error {
-                    label.set_label(error);
-                    label.add_css_class("error");
-                    progress.set_visible(false);
-                    return;
-                }
-                label.remove_css_class("error");
-                if let Some(job) = state.jobs.last() {
-                    progress.set_visible(matches!(
-                        job.status,
-                        JobStatus::Pending | JobStatus::Running
-                    ));
-                    progress.set_fraction(job.progress.fraction.clamp(0.0, 1.0));
-                    match job.status {
-                        JobStatus::Pending | JobStatus::Running => {
-                            label.set_label(&format!("{} in progress", job.label));
-                        }
-                        JobStatus::Completed => {
-                            hud.set_visible(false);
-                            win.set_visible(false);
-                        }
-                        JobStatus::Failed | JobStatus::Cancelled => {
-                            let detail = job.errors.first().map_or_else(
-                                || "No output was written".to_owned(),
-                                ToString::to_string,
-                            );
-                            label.set_label(&format!("{}: {detail}", job.label));
-                            label.add_css_class("error");
-                        }
-                    }
-                } else if let Some(info) = &state.info_message {
-                    label.set_label(info);
-                    progress.set_visible(false);
-                }
-            });
-        }
         window.set_content(Some(&container));
 
         let x11_client = crate::desktop_trigger::x11::X11Client::connect().ok();
@@ -494,60 +432,6 @@ pub fn build_overlay_window(
     wheel_widget.set_size_request(wheel_size, wheel_size);
     container.append(wheel_widget);
 
-    let hud = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(8)
-        .css_classes(["overlay-hud"])
-        .visible(false)
-        .build();
-    let hud_label = gtk::Label::builder()
-        .xalign(0.0)
-        .wrap(true)
-        .css_classes(["overlay-hud-label"])
-        .build();
-    let hud_progress = gtk::ProgressBar::builder().show_text(false).build();
-    {
-        let hud = hud.clone();
-        let label = hud_label.clone();
-        let progress = hud_progress.clone();
-        let win = window.clone();
-        status.connect_changed(move |state| {
-            hud.set_visible(true);
-            if let Some(error) = &state.fatal_error {
-                label.set_label(error);
-                label.add_css_class("error");
-                progress.set_visible(false);
-                return;
-            }
-            label.remove_css_class("error");
-            if let Some(job) = state.jobs.last() {
-                progress.set_visible(matches!(
-                    job.status,
-                    JobStatus::Pending | JobStatus::Running
-                ));
-                progress.set_fraction(job.progress.fraction.clamp(0.0, 1.0));
-                match job.status {
-                    JobStatus::Pending | JobStatus::Running => {
-                        label.set_label(&format!("{} in progress", job.label));
-                    }
-                    JobStatus::Completed => {
-                        win.close();
-                    }
-                    JobStatus::Failed | JobStatus::Cancelled => {
-                        let detail = job.errors.first().map_or_else(
-                            || "No output was written".to_owned(),
-                            ToString::to_string,
-                        );
-                        label.set_label(&format!("{}: {detail}", job.label));
-                        label.add_css_class("error");
-                    }
-                }
-            } else if let Some(info) = &state.info_message {
-                label.set_label(info);
-                progress.set_visible(false);
-            }
-        });
-    }
     window.set_content(Some(&container));
 
     let paths_clone = paths.to_vec();

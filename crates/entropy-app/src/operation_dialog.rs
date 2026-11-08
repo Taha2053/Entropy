@@ -584,6 +584,7 @@ pub fn present_operation_dialog(
             controls.error.set_visible(true);
             return;
         }
+        on_close.borrow_mut().take();
         if let Some(callback) = callback.borrow_mut().take() {
             callback(request);
         }
