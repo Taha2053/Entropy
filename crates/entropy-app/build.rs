@@ -25,6 +25,10 @@ fn main() {
         "cargo:rerun-if-changed={}",
         data_dir.join("icons/io.entropy.Entropy.svg").display()
     );
+    println!(
+        "cargo:rerun-if-changed={}",
+        data_dir.join("sounds").display()
+    );
 
     let git_commit = Command::new("git")
         .args(["rev-parse", "--short", "HEAD"])

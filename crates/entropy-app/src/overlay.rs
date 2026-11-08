@@ -14,7 +14,7 @@ use gtk::{gdk, glib};
 use crate::app::{
     StatusModel, apply_theme, detect_files_helper, engine_install_root, execute_wheel_action,
 };
-use crate::desktop_trigger::trigger::wheel_local_point;
+use crate::desktop_trigger::trigger::wheel_local_point_with_offset;
 use crate::desktop_trigger::xdnd::validate_local_paths;
 use crate::platform::NotificationController;
 use crate::processing::ProcessingService;
@@ -40,6 +40,17 @@ pub struct OverlaySession {
     settings: Rc<RefCell<Settings>>,
     x11_client: RefCell<Option<crate::desktop_trigger::x11::X11Client>>,
 }
+fn compute_total_size(paths: &[PathBuf]) -> Option<String> {
+    let sum: u64 = paths
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+        .sum();
+    if sum > 0 {
+        Some(crate::wheel::format_file_size(sum))
+    } else {
+        None
+    }
+}
 
 impl OverlaySession {
     /// Create a new dormant overlay session attached to the given application.
@@ -51,11 +62,13 @@ impl OverlaySession {
         notifications: NotificationController,
     ) -> Rc<Self> {
         let wheel_size = settings.borrow().wheel_size as i32;
+        let w = wheel_size;
+        let h = wheel_size + crate::wheel::WHEEL_EXTRA_HEIGHT as i32;
         let window = adw::ApplicationWindow::builder()
             .application(app)
             .title("Entropy Radial Overlay")
-            .default_width(wheel_size)
-            .default_height(wheel_size)
+            .default_width(w)
+            .default_height(h)
             .resizable(false)
             .decorated(false)
             .can_focus(false)
@@ -137,8 +150,9 @@ impl OverlaySession {
             .first()
             .and_then(|path| path.file_name())
             .and_then(|name| name.to_str());
-        self.wheel.set_selection_context(first_name, paths.len());
-
+        let size_str = compute_total_size(paths);
+        self.wheel
+            .set_selection_context(first_name, paths.len(), size_str.as_deref());
         self.wheel.open(entropy_core::config::WheelMode::Hold);
         self.window.set_visible(true);
 
@@ -156,7 +170,7 @@ impl OverlaySession {
         self.detected_files.borrow_mut().clear();
         self.current_category.set(category);
         self.wheel.set_wheel_items(category, Vec::new());
-        self.wheel.set_selection_context(None, 0);
+        self.wheel.set_selection_context(None, 0, None);
         self.wheel.open(entropy_core::config::WheelMode::Hold);
         self.window.set_visible(true);
         self.reposition_x11(root_x, root_y);
@@ -181,16 +195,19 @@ impl OverlaySession {
             .first()
             .and_then(|path| path.file_name())
             .and_then(|name| name.to_str());
-        self.wheel.set_selection_context(first_name, paths.len());
+        let size_str = compute_total_size(&paths);
+        self.wheel
+            .set_selection_context(first_name, paths.len(), size_str.as_deref());
     }
 
     /// Update highlighted wedge from current root coordinates.
     pub fn update_root_pointer(&self, root_x: i32, root_y: i32) {
         let (ax, ay) = self.anchor.get();
-        let (rel_x, rel_y) = wheel_local_point(
+        let (rel_x, rel_y) = wheel_local_point_with_offset(
             crate::desktop_trigger::state_machine::Point::new(ax, ay),
             crate::desktop_trigger::state_machine::Point::new(root_x, root_y),
             self.wheel_size as u32,
+            crate::wheel::WHEEL_TOP_PADDING,
         );
         self.wheel.update_drag_hover(rel_x, rel_y);
     }
@@ -241,10 +258,11 @@ impl OverlaySession {
             return;
         }
         let (ax, ay) = self.anchor.get();
-        let (rel_x, rel_y) = wheel_local_point(
+        let (rel_x, rel_y) = wheel_local_point_with_offset(
             crate::desktop_trigger::state_machine::Point::new(ax, ay),
             crate::desktop_trigger::state_machine::Point::new(root_x, root_y),
             self.wheel_size as u32,
+            crate::wheel::WHEEL_TOP_PADDING,
         );
         let action = self.wheel.get_action_at(rel_x, rel_y);
         if let Some(action) = action {
@@ -322,10 +340,14 @@ impl OverlaySession {
     }
 
     fn reposition_x11(&self, root_x: i32, root_y: i32) {
-        let half = self.wheel_size / 2;
-        let x = root_x - half;
-        let y = root_y - half;
-        let size = self.wheel_size as u32;
+        let w = self.wheel_size;
+        let h = self.wheel_size + crate::wheel::WHEEL_EXTRA_HEIGHT as i32;
+        let cx = self.wheel_size / 2;
+        let cy = crate::wheel::WHEEL_TOP_PADDING as i32 + self.wheel_size / 2;
+        let x = root_x - cx;
+        let y = root_y - cy;
+        let size_w = w as u32;
+        let size_h = h as u32;
 
         let mut client_opt = self.x11_client.borrow_mut();
         if client_opt.is_none() {
@@ -336,7 +358,7 @@ impl OverlaySession {
                 .find_window_by_pid_and_title(Some(std::process::id()), "Entropy Radial Overlay")
         {
             let _ = client.configure_overlay_window_properties(xid);
-            let _ = client.configure_window_position_and_size(xid, x, y, size, size);
+            let _ = client.configure_window_position_and_size(xid, x, y, size_w, size_h);
         }
 
         glib::timeout_add_local_once(Duration::from_millis(1), move || {
@@ -349,7 +371,7 @@ impl OverlaySession {
                 return;
             };
             let _ = client.configure_overlay_window_properties(xid);
-            let _ = client.configure_window_position_and_size(xid, x, y, size, size);
+            let _ = client.configure_window_position_and_size(xid, x, y, size_w, size_h);
             eprintln!("[drag] visual-mapped anchor={root_x},{root_y}");
         });
     }
@@ -391,11 +413,13 @@ pub fn build_overlay_window(
     let notifications = NotificationController::new(app, settings.borrow().notifications_enabled);
 
     let wheel_size = settings.borrow().wheel_size as i32;
+    let w = wheel_size;
+    let h = wheel_size + crate::wheel::WHEEL_EXTRA_HEIGHT as i32;
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Entropy Radial Overlay")
-        .default_width(wheel_size)
-        .default_height(wheel_size)
+        .default_width(w)
+        .default_height(h)
         .resizable(false)
         .decorated(false)
         .css_classes(["entropy-overlay-window"])
@@ -415,7 +439,8 @@ pub fn build_overlay_window(
         .first()
         .and_then(|path| path.file_name())
         .and_then(|name| name.to_str());
-    wheel.set_selection_context(first_name, paths.len());
+    let size_str = compute_total_size(paths);
+    wheel.set_selection_context(first_name, paths.len(), size_str.as_deref());
     let current_category = Rc::new(Cell::new(initial_category));
 
     let items = wheel_items_for_category(initial_category, &detected);
@@ -429,7 +454,7 @@ pub fn build_overlay_window(
         .build();
 
     let wheel_widget = wheel.widget();
-    wheel_widget.set_size_request(wheel_size, wheel_size);
+    wheel_widget.set_size_request(w, h);
     container.append(wheel_widget);
 
     window.set_content(Some(&container));

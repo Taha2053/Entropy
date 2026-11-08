@@ -29,12 +29,31 @@ pub const MIN_DIAMETER: f64 = 240.0;
 /// Maximum wheel diameter in logical pixels.
 pub const MAX_DIAMETER: f64 = 440.0;
 /// Default wheel diameter in logical pixels.
-const DEFAULT_WHEEL_SIZE: i32 = 280;
+pub const DEFAULT_WHEEL_SIZE: i32 = 280;
+/// Top padding above the wheel circle to allow comfortable clearance for the category buttons.
+pub const WHEEL_TOP_PADDING: f64 = 62.0;
+/// Extra vertical space in the widget allocation for top buttons and bottom badge.
+pub const WHEEL_EXTRA_HEIGHT: f64 = 96.0;
+
+/// Format byte count into human-readable representation (e.g. "310 KB", "1.4 MB").
+pub fn format_file_size(bytes: u64) -> String {
+    if bytes == 0 {
+        return String::new();
+    }
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.0} KB", (bytes as f64) / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", (bytes as f64) / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", (bytes as f64) / (1024.0 * 1024.0 * 1024.0))
+    }
+}
 /// Wheel outer ring radius as a fraction of widget diameter.
-/// Provides clean vertical clearance for top category chips and bottom file selection badge.
 const RING_DIAMETER_RATIO: f64 = 0.74;
 /// Center dead-zone radius as a fraction of the outer radius.
-const DEAD_ZONE_FRACTION: f64 = 0.24;
+const DEAD_ZONE_FRACTION: f64 = 0.32;
 const SELECTED_EXPAND_PX: f64 = 4.0;
 /// Ten 36° wedges remain readable at the minimum supported size.
 const MAX_WEDGES: usize = 10;
@@ -210,6 +229,10 @@ enum WheelState {
     Open,
     Closing,
 }
+struct CategoryChipWidgets {
+    keycap: gtk::Label,
+    desc: gtk::Label,
+}
 
 struct WheelInner {
     root: gtk::Overlay,
@@ -217,10 +240,10 @@ struct WheelInner {
     content: gtk::Fixed,
     entry_buttons: RefCell<Vec<gtk::Button>>,
     hub: gtk::Box,
-    hub_category: gtk::Label,
+    hub_size: gtk::Label,
     hub_action: gtk::Label,
     category_chip_box: gtk::Box,
-    category_chips: Vec<gtk::Label>,
+    category_chips: Vec<CategoryChipWidgets>,
     selection_badge: gtk::Label,
     entries: RefCell<Vec<WheelEntry>>,
     overflow_entries: RefCell<Vec<WheelEntry>>,
@@ -271,11 +294,14 @@ impl RadialWheel {
     pub fn new() -> Self {
         register_icon_resources();
 
+        let w = DEFAULT_WHEEL_SIZE;
+        let h = DEFAULT_WHEEL_SIZE + WHEEL_EXTRA_HEIGHT as i32;
+
         let area = gtk::DrawingArea::new();
         area.set_can_focus(true);
         area.set_focusable(true);
-        area.set_content_width(DEFAULT_WHEEL_SIZE);
-        area.set_content_height(DEFAULT_WHEEL_SIZE);
+        area.set_content_width(w);
+        area.set_content_height(h);
         area.set_halign(gtk::Align::Center);
         area.set_valign(gtk::Align::Center);
         area.update_property(&[gtk::accessible::Property::Label("Action wheel")]);
@@ -283,32 +309,36 @@ impl RadialWheel {
         let content = gtk::Fixed::new();
         content.set_halign(gtk::Align::Center);
         content.set_valign(gtk::Align::Center);
-        content.set_size_request(DEFAULT_WHEEL_SIZE, DEFAULT_WHEEL_SIZE);
+        content.set_size_request(w, h);
         content.set_opacity(0.0);
 
-        let hub_category = gtk::Label::builder()
-            .css_classes(["wheel-hub-category"])
-            .width_chars(16)
-            .max_width_chars(18)
+        let hub_size = gtk::Label::builder()
+            .css_classes(["wheel-hub-size"])
+            .halign(gtk::Align::Center)
+            .justify(gtk::Justification::Center)
+            .width_chars(10)
+            .max_width_chars(14)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .build();
         let hub_action = gtk::Label::builder()
             .css_classes(["wheel-hub-action"])
-            .width_chars(16)
-            .max_width_chars(18)
+            .halign(gtk::Align::Center)
+            .justify(gtk::Justification::Center)
+            .width_chars(10)
+            .max_width_chars(14)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .build();
         let hub = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
-            .spacing(2)
+            .spacing(1)
             .halign(gtk::Align::Center)
             .valign(gtk::Align::Center)
             .css_classes(["wheel-hub"])
             .build();
-        hub.append(&hub_category);
+        hub.append(&hub_size);
         hub.append(&hub_action);
         hub.set_can_target(false);
-        content.put(&hub, 100.0, 153.0);
+        content.put(&hub, 90.0, 180.0);
 
         let selection_badge = gtk::Label::builder()
             .css_classes(["wheel-selection-badge"])
@@ -318,34 +348,47 @@ impl RadialWheel {
             .visible(false)
             .build();
         selection_badge.set_can_target(false);
-        content.put(&selection_badge, 60.0, 326.0);
+        content.put(&selection_badge, 30.0, 310.0);
 
         let category_chip_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(6)
+            .spacing(8)
             .halign(gtk::Align::Center)
             .css_classes(["wheel-category-chips"])
             .build();
-        let category_chips = ["Shift", "Ctrl", "Alt"]
-            .into_iter()
-            .map(|text| {
-                let label = gtk::Label::builder()
-                    .label(text)
-                    .css_classes(["wheel-keycap"])
-                    .build();
-                category_chip_box.append(&label);
-                label
-            })
-            .collect::<Vec<_>>();
+        let chip_data = [("Shift", "Convert"), ("Ctrl", "Tools"), ("Alt", "Actions")];
+        let mut category_chips = Vec::new();
+        for (key, desc_text) in chip_data {
+            let unit = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(3)
+                .halign(gtk::Align::Center)
+                .css_classes(["wheel-category-unit"])
+                .build();
+            let keycap = gtk::Label::builder()
+                .label(key)
+                .css_classes(["wheel-keycap"])
+                .halign(gtk::Align::Center)
+                .build();
+            let desc = gtk::Label::builder()
+                .label(desc_text)
+                .css_classes(["wheel-keycap-desc"])
+                .halign(gtk::Align::Center)
+                .build();
+            unit.append(&keycap);
+            unit.append(&desc);
+            category_chip_box.append(&unit);
+            category_chips.push(CategoryChipWidgets { keycap, desc });
+        }
         category_chip_box.set_can_target(false);
-        content.put(&category_chip_box, 105.0, 8.0);
+        content.put(&category_chip_box, 35.0, 12.0);
 
         let root = gtk::Overlay::new();
         root.set_child(Some(&area));
         root.add_overlay(&content);
         root.set_halign(gtk::Align::Center);
         root.set_valign(gtk::Align::Center);
-        root.set_size_request(DEFAULT_WHEEL_SIZE, DEFAULT_WHEEL_SIZE);
+        root.set_size_request(w, h);
 
         let inner = Rc::new(WheelInner {
             root,
@@ -353,7 +396,7 @@ impl RadialWheel {
             content,
             entry_buttons: RefCell::new(Vec::new()),
             hub,
-            hub_category,
+            hub_size,
             hub_action,
             selection_badge,
             category_chip_box,
@@ -600,6 +643,9 @@ impl RadialWheel {
     /// Set category and contextual wheel items. The first item is the
     /// file-kind-specific quick action selected by default.
     pub fn set_wheel_items(&self, category: WheelCategory, items: Vec<WheelItem>) {
+        if self.inner.state.get() == WheelState::Open {
+            crate::sound::play_wheel_switch_sound();
+        }
         self.inner.category.set(category);
         install_entries(
             &self.inner,
@@ -617,6 +663,9 @@ impl RadialWheel {
     #[allow(dead_code)]
     pub fn set_category(&self, category: WheelCategory) {
         if self.inner.category.get() != category {
+            if self.inner.state.get() == WheelState::Open {
+                crate::sound::play_wheel_switch_sound();
+            }
             self.inner.category.set(category);
             update_hub(&self.inner);
             rebuild_entry_widgets(&self.inner);
@@ -645,17 +694,24 @@ impl RadialWheel {
         self.inner
             .reduce_motion
             .set(system_reduced || !animations_enabled);
-        self.inner.root.set_size_request(size, size);
-        self.inner.area.set_content_width(size);
-        self.inner.area.set_content_height(size);
-        self.inner.content.set_size_request(size, size);
+        let w = size;
+        let h = size + WHEEL_EXTRA_HEIGHT as i32;
+        self.inner.root.set_size_request(w, h);
+        self.inner.area.set_content_width(w);
+        self.inner.area.set_content_height(h);
+        self.inner.content.set_size_request(w, h);
         self.inner.root.set_opacity(opacity.clamp(0.65, 1.0));
         rebuild_entry_widgets(&self.inner);
         self.inner.area.queue_draw();
     }
 
     /// Show concise selection context near the wheel without exposing full paths.
-    pub fn set_selection_context(&self, file_name: Option<&str>, count: usize) {
+    pub fn set_selection_context(
+        &self,
+        file_name: Option<&str>,
+        count: usize,
+        file_size: Option<&str>,
+    ) {
         let text = match (file_name, count) {
             (_, 0) => String::new(),
             (Some(name), 1) => name.to_owned(),
@@ -664,6 +720,13 @@ impl RadialWheel {
         };
         self.inner.selection_badge.set_label(&text);
         self.inner.selection_badge.set_visible(count > 0);
+        if let Some(size) = file_size {
+            self.inner.hub_size.set_label(size);
+            self.inner.hub_size.set_visible(true);
+        } else {
+            self.inner.hub_size.set_label("");
+            self.inner.hub_size.set_visible(false);
+        }
         position_static_widgets(&self.inner);
     }
 
@@ -806,21 +869,17 @@ fn install_entries(inner: &Rc<WheelInner>, all_entries: Vec<WheelEntry>) {
 }
 
 fn position_static_widgets(inner: &WheelInner) {
-    let size = inner.wheel_size.get() as f64;
+    let (cx, cy) = widget_center(inner);
     let (outer, _) = effective_radii(inner);
-    let cy = size / 2.0;
 
+    inner.content.move_(&inner.hub, cx - 50.0, cy - 20.0);
     inner
         .content
-        .move_(&inner.hub, size / 2.0 - 80.0, cy - 27.0);
-    let top_y = (cy - outer - 28.0).max(4.0);
+        .move_(&inner.category_chip_box, cx - 105.0, 12.0);
+    let bot_y = cy + outer + 14.0;
     inner
         .content
-        .move_(&inner.category_chip_box, size / 2.0 - 78.0, top_y);
-    let bot_y = (cy + outer + 10.0).min(size - 26.0);
-    inner
-        .content
-        .move_(&inner.selection_badge, size / 2.0 - 110.0, bot_y);
+        .move_(&inner.selection_badge, cx - 110.0, bot_y);
 }
 
 fn rebuild_entry_widgets(inner: &Rc<WheelInner>) {
@@ -835,8 +894,7 @@ fn rebuild_entry_widgets(inner: &Rc<WheelInner>) {
         return;
     }
 
-    let size = inner.wheel_size.get() as f64;
-    let center = size / 2.0;
+    let (cx, cy) = widget_center(inner);
     let (outer, dead) = effective_radii(inner);
     let label_radius = (outer + dead) / 2.0;
     let button_width = if count > 7 { 64 } else { 82 };
@@ -893,8 +951,8 @@ fn rebuild_entry_widgets(inner: &Rc<WheelInner>) {
         });
 
         let angle = -FRAC_PI_2 + (index as f64 + 0.5) * wedge_angle;
-        let x = center + label_radius * angle.cos() - button_width as f64 / 2.0;
-        let y = center + label_radius * angle.sin() - button_height as f64 / 2.0;
+        let x = cx + label_radius * angle.cos() - button_width as f64 / 2.0;
+        let y = cy + label_radius * angle.sin() - button_height as f64 / 2.0;
         inner.content.put(&button, x, y);
         buttons.push(button);
     }
@@ -905,9 +963,8 @@ fn update_hub(inner: &WheelInner) {
     let category = match inner.category.get() {
         WheelCategory::Conversion => "Convert",
         WheelCategory::ProcessingTools => "Tools",
-        WheelCategory::FileActions => "File actions",
+        WheelCategory::FileActions => "Actions",
     };
-    inner.hub_category.set_label(category);
     let action = inner
         .selected
         .get()
@@ -918,7 +975,7 @@ fn update_hub(inner: &WheelInner) {
                 .get(index)
                 .map(|entry| entry.label().to_owned())
         })
-        .unwrap_or_else(|| "Cancel".to_owned());
+        .unwrap_or_else(|| category.to_owned());
     inner.hub_action.set_label(&action);
 
     let active_chip = match inner.category.get() {
@@ -928,11 +985,15 @@ fn update_hub(inner: &WheelInner) {
     };
     for (index, chip) in inner.category_chips.iter().enumerate() {
         if index == active_chip {
-            chip.add_css_class("active");
-            chip.update_state(&[gtk::accessible::State::Selected(Some(true))]);
+            chip.keycap.add_css_class("active");
+            chip.desc.add_css_class("active");
+            chip.keycap
+                .update_state(&[gtk::accessible::State::Selected(Some(true))]);
         } else {
-            chip.remove_css_class("active");
-            chip.update_state(&[gtk::accessible::State::Selected(Some(false))]);
+            chip.keycap.remove_css_class("active");
+            chip.desc.remove_css_class("active");
+            chip.keycap
+                .update_state(&[gtk::accessible::State::Selected(Some(false))]);
         }
     }
 }
@@ -944,16 +1005,12 @@ fn is_interactable(inner: &WheelInner) -> bool {
     matches!(inner.state.get(), WheelState::Open | WheelState::Opening)
 }
 
-/// Centre of the drawing area widget in logical coordinates.
 fn widget_center(inner: &WheelInner) -> (f64, f64) {
     let w = inner.area.width() as f64;
-    let h = inner.area.height() as f64;
-    if w <= 0.0 || h <= 0.0 {
-        let size = inner.wheel_size.get() as f64;
-        (size / 2.0, size / 2.0)
-    } else {
-        (w / 2.0, h / 2.0)
-    }
+    let size = inner.wheel_size.get() as f64;
+    let cx = if w <= 0.0 { size / 2.0 } else { w / 2.0 };
+    let cy = WHEEL_TOP_PADDING + size / 2.0;
+    (cx, cy)
 }
 
 /// Compute outer and dead-zone radii from the current logical-pixel
@@ -974,6 +1031,9 @@ fn effective_radii(inner: &WheelInner) -> (f64, f64) {
 fn set_selected(inner: &Rc<WheelInner>, idx: Option<usize>) {
     if inner.selected.get() == idx {
         return;
+    }
+    if idx.is_some() && inner.state.get() == WheelState::Open {
+        crate::sound::play_wheel_switch_sound();
     }
     inner.selected.set(idx);
     inner.select_anim.set(0.0);
@@ -1157,7 +1217,7 @@ fn start_select_animation(inner: &Rc<WheelInner>) {
 
 // ── Drawing ─────────────────────────────────────────────────────────
 
-fn draw_wheel(inner: &WheelInner, cr: &gtk::cairo::Context, width: f64, height: f64) {
+fn draw_wheel(inner: &WheelInner, cr: &gtk::cairo::Context, _width: f64, _height: f64) {
     let progress = inner.anim_progress.get();
 
     // Nothing to render while fully closed.
@@ -1178,9 +1238,8 @@ fn draw_wheel(inner: &WheelInner, cr: &gtk::cairo::Context, width: f64, height: 
     };
     let accent = inner.accent.get();
 
-    let cx = width / 2.0;
-    let cy = height / 2.0;
-    let diameter = width.max(0.0).min(height.max(0.0)).min(MAX_DIAMETER);
+    let (cx, cy) = widget_center(inner);
+    let diameter = (inner.wheel_size.get() as f64).min(MAX_DIAMETER);
     let full_outer = (diameter * RING_DIAMETER_RATIO) / 2.0;
     // Scale the outer radius by animation progress so the wheel
     // expands/contracts smoothly.
@@ -1192,46 +1251,36 @@ fn draw_wheel(inner: &WheelInner, cr: &gtk::cairo::Context, width: f64, height: 
 
     let _ = cr.save();
 
-    // ── Wedges ──────────────────────────────────────────────────
-    for i in 0..count {
-        let start_angle = -FRAC_PI_2 + (i as f64) * wedge_angle;
-        let end_angle = start_angle + wedge_angle;
-
-        let is_selected = selected == Some(i);
-        let expand = if is_selected {
-            SELECTED_EXPAND_PX * sel_anim
-        } else {
-            0.0
-        };
-        let r_outer = outer + expand;
-        let r_inner = dead;
-
-        // Build wedge path.
+    // ── Low-opacity triangle behind top category buttons ────────
+    let top_y = 10.0;
+    let tri_half_w = 110.0;
+    let apex_y = cy - outer - 6.0;
+    if apex_y > top_y + 16.0 {
         cr.new_path();
-        cr.arc(cx, cy, r_outer, start_angle, end_angle);
-        cr.arc_negative(cx, cy, r_inner, end_angle, start_angle);
+        cr.move_to(cx - tri_half_w, top_y);
+        cr.line_to(cx + tri_half_w, top_y);
+        cr.line_to(cx, apex_y);
         cr.close_path();
 
-        // Fill colour.
-        if is_selected {
-            let (r, g, b) = accent;
-            cr.set_source_rgb(r, g, b);
-        } else {
-            let (r, g, b) = palette.panel;
-            cr.set_source_rgb(r, g, b);
-        }
+        let (r, g, b) = accent;
+        cr.set_source_rgba(r, g, b, 0.08);
         let _ = cr.fill_preserve();
-
-        // Separator stroke.
-        {
-            let (r, g, b) = palette.muted;
-            cr.set_source_rgba(r, g, b, 0.25);
-        }
+        cr.set_source_rgba(r, g, b, 0.18);
         cr.set_line_width(1.0);
         let _ = cr.stroke();
     }
 
-    // ── Center dead zone ────────────────────────────────────────
+    // ── Outer circular boundary ring ────────────────────────────
+    cr.new_path();
+    cr.arc(cx, cy, outer + 6.0, 0.0, TAU);
+    {
+        let (r, g, b) = palette.muted;
+        cr.set_source_rgba(r, g, b, 0.35);
+    }
+    cr.set_line_width(1.5);
+    let _ = cr.stroke();
+
+    // ── Center hub circle ───────────────────────────────────────
     cr.new_path();
     cr.arc(cx, cy, dead, 0.0, TAU);
     cr.close_path();
@@ -1242,15 +1291,63 @@ fn draw_wheel(inner: &WheelInner, cr: &gtk::cairo::Context, width: f64, height: 
     let _ = cr.fill_preserve();
     {
         let (r, g, b) = palette.muted;
-        cr.set_source_rgba(r, g, b, 0.3);
+        cr.set_source_rgba(r, g, b, 0.4);
     }
-    cr.set_line_width(1.0);
+    cr.set_line_width(1.5);
     let _ = cr.stroke();
+
+    // ── Distinct rounded petal wedges ───────────────────────────
+    let mid_radius = (dead + outer) / 2.0;
+    let gap_px = 6.0;
+    let ang_gap = gap_px / mid_radius;
+    let corner_radius = 5.0;
+
+    for i in 0..count {
+        let a1 = -FRAC_PI_2 + (i as f64) * wedge_angle + ang_gap / 2.0;
+        let a2 = a1 + wedge_angle - ang_gap;
+
+        let is_selected = selected == Some(i);
+        let expand = if is_selected {
+            SELECTED_EXPAND_PX * sel_anim
+        } else {
+            0.0
+        };
+        let r_outer = outer + expand;
+        let r_inner = dead + 4.0;
+
+        cr.new_path();
+        cr.arc(cx, cy, r_outer, a1, a2);
+        cr.arc_negative(cx, cy, r_inner, a2, a1);
+        cr.close_path();
+
+        cr.set_line_join(gtk::cairo::LineJoin::Round);
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        cr.set_line_width(corner_radius * 2.0);
+
+        if is_selected {
+            let (r, g, b) = accent;
+            cr.set_source_rgb(r, g, b);
+            let _ = cr.stroke_preserve();
+            let _ = cr.fill_preserve();
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.25);
+            cr.set_line_width(1.5);
+            let _ = cr.stroke();
+        } else {
+            let (r, g, b) = palette.panel;
+            cr.set_source_rgba(r, g, b, 0.94);
+            let _ = cr.stroke_preserve();
+            let _ = cr.fill_preserve();
+            let (mr, mg, mb) = palette.muted;
+            cr.set_source_rgba(mr, mg, mb, 0.35);
+            cr.set_line_width(1.0);
+            let _ = cr.stroke();
+        }
+    }
 
     // ── Focus ring ──────────────────────────────────────────────
     if inner.focus_visible.get() {
         cr.new_path();
-        cr.arc(cx, cy, outer + 3.0, 0.0, TAU);
+        cr.arc(cx, cy, outer + 9.0, 0.0, TAU);
         let (r, g, b) = accent;
         cr.set_source_rgba(r, g, b, 0.6);
         cr.set_line_width(2.0);

@@ -10,6 +10,7 @@ mod platform;
 mod processing;
 mod selection;
 mod settings;
+mod sound;
 mod tray;
 mod wheel;
 

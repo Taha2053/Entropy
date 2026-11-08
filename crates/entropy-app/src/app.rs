@@ -874,7 +874,13 @@ fn build_window(app: &adw::Application, initial_paths: &[PathBuf]) {
                 .first()
                 .and_then(|file| file.path.file_name())
                 .and_then(|name| name.to_str());
-            wheel_c.set_selection_context(first_name, state.files.len());
+            let total_bytes: u64 = state.files.iter().map(|f| f.size).sum();
+            let size_str = if total_bytes > 0 {
+                Some(crate::wheel::format_file_size(total_bytes))
+            } else {
+                None
+            };
+            wheel_c.set_selection_context(first_name, state.files.len(), size_str.as_deref());
             if state.files.is_empty() {
                 drop_area_c.set_visible(true);
                 wheel_cont.set_visible(false);

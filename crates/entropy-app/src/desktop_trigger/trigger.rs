@@ -65,6 +65,21 @@ pub fn wheel_local_point(anchor: Point, point: Point, wheel_size: u32) -> (f64, 
     )
 }
 
+/// Convert a root-coordinate pointer into wheel-local coordinates for an overlay
+/// centered on `anchor` with a custom top padding offset.
+pub fn wheel_local_point_with_offset(
+    anchor: Point,
+    point: Point,
+    wheel_size: u32,
+    top_offset: f64,
+) -> (f64, f64) {
+    let half = f64::from(wheel_size) / 2.0;
+    (
+        half + f64::from(point.x - anchor.x),
+        half + top_offset + f64::from(point.y - anchor.y),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
