@@ -101,36 +101,11 @@ impl OverlaySession {
             .css_classes(["overlay-hud-label"])
             .build();
         let hud_progress = gtk::ProgressBar::builder().show_text(false).build();
-        let show_output = gtk::Button::builder()
-            .label("Show in folder")
-            .css_classes(["flat"])
-            .visible(false)
-            .build();
-        hud.append(&hud_label);
-        hud.append(&hud_progress);
-        hud.append(&show_output);
-        container.append(&hud);
-
-        let output_folder = Rc::new(RefCell::new(None::<PathBuf>));
-        {
-            let output_folder = output_folder.clone();
-            show_output.connect_clicked(move |_| {
-                let Some(folder) = output_folder.borrow().clone() else {
-                    return;
-                };
-                let file = gtk::gio::File::for_path(folder);
-                let _ = gtk::gio::AppInfo::launch_default_for_uri(
-                    &file.uri(),
-                    None::<&gtk::gio::AppLaunchContext>,
-                );
-            });
-        }
         {
             let hud = hud.clone();
             let label = hud_label.clone();
             let progress = hud_progress.clone();
-            let show = show_output.clone();
-            let output_folder = output_folder.clone();
+            let win = window.clone();
             status.connect_changed(move |state| {
                 let has_content = state.fatal_error.is_some()
                     || state.jobs.last().is_some()
@@ -143,7 +118,6 @@ impl OverlaySession {
                     label.set_label(error);
                     label.add_css_class("error");
                     progress.set_visible(false);
-                    show.set_visible(false);
                     return;
                 }
                 label.remove_css_class("error");
@@ -156,15 +130,10 @@ impl OverlaySession {
                     match job.status {
                         JobStatus::Pending | JobStatus::Running => {
                             label.set_label(&format!("{} in progress", job.label));
-                            show.set_visible(false);
                         }
                         JobStatus::Completed => {
-                            label.set_label(&format!("{} finished", job.label));
-                            if let Some(folder) = job.outputs.first().and_then(|path| path.parent())
-                            {
-                                *output_folder.borrow_mut() = Some(folder.to_path_buf());
-                                show.set_visible(true);
-                            }
+                            hud.set_visible(false);
+                            win.set_visible(false);
                         }
                         JobStatus::Failed | JobStatus::Cancelled => {
                             let detail = job.errors.first().map_or_else(
@@ -173,13 +142,11 @@ impl OverlaySession {
                             );
                             label.set_label(&format!("{}: {detail}", job.label));
                             label.add_css_class("error");
-                            show.set_visible(false);
                         }
                     }
                 } else if let Some(info) = &state.info_message {
                     label.set_label(info);
                     progress.set_visible(false);
-                    show.set_visible(false);
                 }
             });
         }
@@ -539,43 +506,17 @@ pub fn build_overlay_window(
         .css_classes(["overlay-hud-label"])
         .build();
     let hud_progress = gtk::ProgressBar::builder().show_text(false).build();
-    let show_output = gtk::Button::builder()
-        .label("Show in folder")
-        .css_classes(["flat"])
-        .visible(false)
-        .build();
-    hud.append(&hud_label);
-    hud.append(&hud_progress);
-    hud.append(&show_output);
-    container.append(&hud);
-
-    let output_folder = Rc::new(RefCell::new(None::<PathBuf>));
-    {
-        let output_folder = output_folder.clone();
-        show_output.connect_clicked(move |_| {
-            let Some(folder) = output_folder.borrow().clone() else {
-                return;
-            };
-            let file = gtk::gio::File::for_path(folder);
-            let _ = gtk::gio::AppInfo::launch_default_for_uri(
-                &file.uri(),
-                None::<&gtk::gio::AppLaunchContext>,
-            );
-        });
-    }
     {
         let hud = hud.clone();
         let label = hud_label.clone();
         let progress = hud_progress.clone();
-        let show = show_output.clone();
-        let output_folder = output_folder.clone();
+        let win = window.clone();
         status.connect_changed(move |state| {
             hud.set_visible(true);
             if let Some(error) = &state.fatal_error {
                 label.set_label(error);
                 label.add_css_class("error");
                 progress.set_visible(false);
-                show.set_visible(false);
                 return;
             }
             label.remove_css_class("error");
@@ -588,14 +529,9 @@ pub fn build_overlay_window(
                 match job.status {
                     JobStatus::Pending | JobStatus::Running => {
                         label.set_label(&format!("{} in progress", job.label));
-                        show.set_visible(false);
                     }
                     JobStatus::Completed => {
-                        label.set_label(&format!("{} finished", job.label));
-                        if let Some(folder) = job.outputs.first().and_then(|path| path.parent()) {
-                            *output_folder.borrow_mut() = Some(folder.to_path_buf());
-                            show.set_visible(true);
-                        }
+                        win.close();
                     }
                     JobStatus::Failed | JobStatus::Cancelled => {
                         let detail = job.errors.first().map_or_else(
@@ -604,13 +540,11 @@ pub fn build_overlay_window(
                         );
                         label.set_label(&format!("{}: {detail}", job.label));
                         label.add_css_class("error");
-                        show.set_visible(false);
                     }
                 }
             } else if let Some(info) = &state.info_message {
                 label.set_label(info);
                 progress.set_visible(false);
-                show.set_visible(false);
             }
         });
     }
@@ -631,6 +565,7 @@ pub fn build_overlay_window(
             return;
         }
 
+        let requires_dialog = crate::app::wheel_action_requires_dialog(&action);
         execute_wheel_action(
             action,
             &paths_clone,
@@ -643,6 +578,9 @@ pub fn build_overlay_window(
             &notif_clone,
             &sett_clone,
         );
+        if !requires_dialog {
+            action_parent.close();
+        }
     });
 
     let win_cancel = window.downgrade();
