@@ -25,12 +25,16 @@ use gtk::prelude::*;
 // ── Geometry constants ──────────────────────────────────────────────
 
 /// Minimum wheel diameter in logical pixels.
-pub const MIN_DIAMETER: f64 = 280.0;
+pub const MIN_DIAMETER: f64 = 240.0;
 /// Maximum wheel diameter in logical pixels.
 pub const MAX_DIAMETER: f64 = 440.0;
+/// Default wheel diameter in logical pixels.
+const DEFAULT_WHEEL_SIZE: i32 = 280;
+/// Wheel outer ring radius as a fraction of widget diameter.
+/// Provides clean vertical clearance for top category chips and bottom file selection badge.
+const RING_DIAMETER_RATIO: f64 = 0.74;
 /// Center dead-zone radius as a fraction of the outer radius.
 const DEAD_ZONE_FRACTION: f64 = 0.24;
-/// Extra radial expansion of the selected wedge, in logical pixels.
 const SELECTED_EXPAND_PX: f64 = 4.0;
 /// Ten 36° wedges remain readable at the minimum supported size.
 const MAX_WEDGES: usize = 10;
@@ -270,8 +274,8 @@ impl RadialWheel {
         let area = gtk::DrawingArea::new();
         area.set_can_focus(true);
         area.set_focusable(true);
-        area.set_content_width(360);
-        area.set_content_height(360);
+        area.set_content_width(DEFAULT_WHEEL_SIZE);
+        area.set_content_height(DEFAULT_WHEEL_SIZE);
         area.set_halign(gtk::Align::Center);
         area.set_valign(gtk::Align::Center);
         area.update_property(&[gtk::accessible::Property::Label("Action wheel")]);
@@ -279,7 +283,7 @@ impl RadialWheel {
         let content = gtk::Fixed::new();
         content.set_halign(gtk::Align::Center);
         content.set_valign(gtk::Align::Center);
-        content.set_size_request(360, 360);
+        content.set_size_request(DEFAULT_WHEEL_SIZE, DEFAULT_WHEEL_SIZE);
         content.set_opacity(0.0);
 
         let hub_category = gtk::Label::builder()
@@ -341,7 +345,7 @@ impl RadialWheel {
         root.add_overlay(&content);
         root.set_halign(gtk::Align::Center);
         root.set_valign(gtk::Align::Center);
-        root.set_size_request(360, 360);
+        root.set_size_request(DEFAULT_WHEEL_SIZE, DEFAULT_WHEEL_SIZE);
 
         let inner = Rc::new(WheelInner {
             root,
@@ -373,7 +377,7 @@ impl RadialWheel {
             focus_visible: Cell::new(false),
             on_action_activate: RefCell::new(None),
             on_cancel: RefCell::new(None),
-            wheel_size: Cell::new(360),
+            wheel_size: Cell::new(DEFAULT_WHEEL_SIZE),
         });
         update_hub(&inner);
 
@@ -803,15 +807,20 @@ fn install_entries(inner: &Rc<WheelInner>, all_entries: Vec<WheelEntry>) {
 
 fn position_static_widgets(inner: &WheelInner) {
     let size = inner.wheel_size.get() as f64;
+    let (outer, _) = effective_radii(inner);
+    let cy = size / 2.0;
+
     inner
         .content
-        .move_(&inner.hub, size / 2.0 - 80.0, size / 2.0 - 27.0);
+        .move_(&inner.hub, size / 2.0 - 80.0, cy - 27.0);
+    let top_y = (cy - outer - 28.0).max(4.0);
     inner
         .content
-        .move_(&inner.category_chip_box, size / 2.0 - 78.0, 8.0);
+        .move_(&inner.category_chip_box, size / 2.0 - 78.0, top_y);
+    let bot_y = (cy + outer + 10.0).min(size - 26.0);
     inner
         .content
-        .move_(&inner.selection_badge, size / 2.0 - 120.0, size - 30.0);
+        .move_(&inner.selection_badge, size / 2.0 - 110.0, bot_y);
 }
 
 fn rebuild_entry_widgets(inner: &Rc<WheelInner>) {
@@ -828,15 +837,16 @@ fn rebuild_entry_widgets(inner: &Rc<WheelInner>) {
 
     let size = inner.wheel_size.get() as f64;
     let center = size / 2.0;
-    let label_radius = size * 0.365;
-    let button_width = if count > 7 { 78 } else { 104 };
-    let button_height = if count > 7 { 50 } else { 58 };
+    let (outer, dead) = effective_radii(inner);
+    let label_radius = (outer + dead) / 2.0;
+    let button_width = if count > 7 { 64 } else { 82 };
+    let button_height = if count > 7 { 44 } else { 50 };
     let wedge_angle = TAU / count as f64;
     let mut buttons = Vec::with_capacity(count);
 
     for (index, entry) in entries.iter().enumerate() {
         let image = gtk::Image::from_icon_name(entry.icon_name());
-        image.set_pixel_size(if count > 7 { 18 } else { 22 });
+        image.set_pixel_size(if count > 7 { 16 } else { 20 });
         let label = gtk::Label::builder()
             .label(entry.label())
             .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -956,7 +966,7 @@ fn effective_radii(inner: &WheelInner) -> (f64, f64) {
     if diameter <= 0.0 {
         diameter = (inner.wheel_size.get() as f64).min(MAX_DIAMETER);
     }
-    let outer = diameter / 2.0;
+    let outer = (diameter * RING_DIAMETER_RATIO) / 2.0;
     let dead = outer * DEAD_ZONE_FRACTION;
     (outer, dead)
 }
@@ -1171,7 +1181,7 @@ fn draw_wheel(inner: &WheelInner, cr: &gtk::cairo::Context, width: f64, height: 
     let cx = width / 2.0;
     let cy = height / 2.0;
     let diameter = width.max(0.0).min(height.max(0.0)).min(MAX_DIAMETER);
-    let full_outer = diameter / 2.0;
+    let full_outer = (diameter * RING_DIAMETER_RATIO) / 2.0;
     // Scale the outer radius by animation progress so the wheel
     // expands/contracts smoothly.
     let outer = full_outer * progress;

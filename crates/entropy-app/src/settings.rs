@@ -434,8 +434,8 @@ impl SettingsState {
             self.wheel_error =
                 Some("Conversion, tools, and file actions need different modifiers".into());
             self.is_valid = false;
-        } else if !(280..=440).contains(&self.wheel_size) {
-            self.wheel_error = Some("Wheel size must be between 280 and 440 pixels".into());
+        } else if !(240..=440).contains(&self.wheel_size) {
+            self.wheel_error = Some("Wheel size must be between 240 and 440 pixels".into());
             self.is_valid = false;
         } else if !self.wheel_opacity.is_finite() || !(0.65..=1.0).contains(&self.wheel_opacity) {
             self.wheel_error = Some("Wheel opacity must be between 65% and 100%".into());
@@ -844,7 +844,7 @@ pub fn present_settings(
         .subtitle("Diameter in logical pixels")
         .adjustment(&gtk::Adjustment::new(
             current.wheel_size as f64,
-            280.0,
+            240.0,
             440.0,
             10.0,
             20.0,

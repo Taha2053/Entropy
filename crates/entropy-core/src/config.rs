@@ -161,7 +161,7 @@ pub struct Settings {
     pub conversion_modifier: ModifierKey,
     pub tools_modifier: ModifierKey,
     pub actions_modifier: ModifierKey,
-    /// Wheel diameter in logical pixels (280–440).
+    /// Wheel diameter in logical pixels (240–440).
     pub wheel_size: u32,
     /// Composite wheel opacity (0.65–1.0).
     pub wheel_opacity: f64,
@@ -225,7 +225,7 @@ impl Default for Settings {
             conversion_modifier: ModifierKey::Shift,
             tools_modifier: ModifierKey::Control,
             actions_modifier: ModifierKey::Alt,
-            wheel_size: 360,
+            wheel_size: 280,
             wheel_opacity: 0.96,
             hold_delay_ms: 350,
             sticky_keys_mode: false,
@@ -487,7 +487,7 @@ impl Settings {
         {
             errs.push(ValidationError::DuplicateWheelModifier);
         }
-        if !(280..=440).contains(&self.wheel_size) {
+        if !(240..=440).contains(&self.wheel_size) {
             errs.push(ValidationError::WheelSizeOutOfRange {
                 value: self.wheel_size,
             });
@@ -1119,7 +1119,7 @@ concurrency = 2
         assert_eq!(loaded.conversion_modifier, ModifierKey::Shift);
         assert_eq!(loaded.tools_modifier, ModifierKey::Control);
         assert_eq!(loaded.actions_modifier, ModifierKey::Alt);
-        assert_eq!(loaded.wheel_size, 360);
+        assert_eq!(loaded.wheel_size, 280);
         assert!((loaded.wheel_opacity - 0.96).abs() < f64::EPSILON);
         assert_eq!(loaded.hold_delay_ms, 350);
         assert!(loaded.conversion_enabled);
@@ -1204,14 +1204,14 @@ concurrency = 2
         let settings = Settings {
             conversion_modifier: ModifierKey::Shift,
             tools_modifier: ModifierKey::Shift,
-            wheel_size: 279,
+            wheel_size: 239,
             wheel_opacity: f64::NAN,
             hold_delay_ms: 1_001,
             ..Settings::default()
         };
         let errors = settings.validate();
         assert!(errors.contains(&ValidationError::DuplicateWheelModifier));
-        assert!(errors.contains(&ValidationError::WheelSizeOutOfRange { value: 279 }));
+        assert!(errors.contains(&ValidationError::WheelSizeOutOfRange { value: 239 }));
         assert!(errors.iter().any(
             |error| matches!(error, ValidationError::WheelOpacityOutOfRange { value } if value.is_nan())
         ));
