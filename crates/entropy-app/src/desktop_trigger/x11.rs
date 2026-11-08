@@ -733,6 +733,7 @@ impl X11Client {
 
     /// Collects candidate client windows from `_NET_CLIENT_LIST` or root `query_tree`.
     fn collect_candidate_windows(&self) -> Result<Vec<Window>, X11Error> {
+        let mut result = Vec::new();
         if let Ok(cookie) = self.conn.get_property(
             false,
             self.root,
@@ -746,24 +747,27 @@ impl X11Client {
                     && reply.format == 32
                     && reply.value.len() >= 4
                 {
-                    let mut result = Vec::with_capacity(reply.value.len() / 4);
                     for chunk in reply.value.chunks_exact(4) {
                         let win = u32::from_ne_bytes(chunk.try_into().unwrap());
                         if win != 0 && win != x11rb::NONE {
                             result.push(win);
                         }
                     }
-                    if !result.is_empty() {
-                        return Ok(result);
-                    }
                 }
             }
         }
 
-        let tree = self.conn.query_tree(self.root)?.reply()?;
-        Ok(tree.children)
+        if let Ok(tree) = self.conn.query_tree(self.root) {
+            if let Ok(reply) = tree.reply() {
+                for child in reply.children {
+                    if !result.contains(&child) {
+                        result.push(child);
+                    }
+                }
+            }
+        }
+        Ok(result)
     }
-
     /// Sets overlay window properties:
     /// - `WM_HINTS` input hint = false (no-focus)
     /// - `_NET_WM_WINDOW_TYPE` = popup menu / utility

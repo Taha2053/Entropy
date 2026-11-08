@@ -924,7 +924,7 @@ pub fn present_settings(
         .active(current.select_hold_enabled)
         .build();
     let drag_trigger_row = adw::SwitchRow::builder()
-        .title("Drag & drop trigger")
+        .title("Drag &amp; drop trigger")
         .subtitle("Drag files to display wheel drop destination under cursor")
         .active(current.drag_trigger_enabled)
         .build();
@@ -989,7 +989,7 @@ pub fn present_settings(
     // Shortcuts group
     let shortcut_group = adw::PreferencesGroup::builder()
         .title("Keyboard Shortcuts")
-        .description("GTK accelerator format (e.g. <Ctrl>o, <Alt>w, Space, Escape)")
+        .description("GTK accelerator format (e.g. &lt;Ctrl&gt;o, &lt;Alt&gt;w, Space, Escape)")
         .build();
 
     let state_borrow = state.borrow();
@@ -1122,7 +1122,7 @@ pub fn present_settings(
 
     // History and notifications group
     let data_group = adw::PreferencesGroup::builder()
-        .title("History & Notifications")
+        .title("History &amp; Notifications")
         .build();
 
     let history_row = adw::SwitchRow::builder()
