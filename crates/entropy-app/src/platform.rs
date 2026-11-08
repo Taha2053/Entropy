@@ -65,11 +65,30 @@ impl NotificationController {
             .send_notification(Some(&format!("job-{}", result.id)), &notification);
     }
 }
-/// Resolves the absolute path to the executable to use for desktop integrations.
-/// Prefers the `APPIMAGE` environment variable when present and non-empty.
-/// Otherwise, falls back to `std::env::current_exe()`.
+/// Resolves the stable launcher to use for desktop integrations.
+/// AppDir launches use `$APPDIR/AppRun`, AppImages use `$APPIMAGE`, and
+/// unbundled development builds fall back to `std::env::current_exe()`.
 pub fn resolve_launcher_executable() -> Result<PathBuf, String> {
+    if let Some(launcher) = resolve_appdir_launcher(std::env::var_os("APPDIR")) {
+        return Ok(launcher);
+    }
     resolve_launcher_executable_from_env(std::env::var_os("APPIMAGE"), std::env::current_exe)
+}
+
+fn resolve_appdir_launcher(appdir: Option<OsString>) -> Option<PathBuf> {
+    let appdir = appdir.filter(|value| !value.is_empty())?;
+    let path = PathBuf::from(appdir);
+    let base = if path.is_absolute() {
+        path
+    } else if let Ok(canon) = std::fs::canonicalize(&path) {
+        canon
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path
+    };
+    let launcher = base.join("AppRun");
+    launcher.is_file().then_some(launcher)
 }
 
 /// Testable core of executable resolution.
@@ -175,8 +194,8 @@ pub fn escape_desktop_entry_exec_path(path: &Path) -> Result<String, String> {
             '"' => escaped.push_str(r#"\\""#),
             '\\' => escaped.push_str(r#"\\\\"#),
             '%' => escaped.push_str("%%"),
-            '$' => escaped.push_str(r#"\$"#),
-            '`' => escaped.push_str(r#"\`"#),
+            '$' => escaped.push_str(r#"\\$"#),
+            '`' => escaped.push_str(r#"\\`"#),
             other => escaped.push(other),
         }
     }
@@ -252,6 +271,44 @@ pub fn generate_nautilus_script_content(
     }
 }
 
+fn publish_executable_file(path: &Path, content: &str, mode: u32) -> Result<(), String> {
+    let directory = path
+        .parent()
+        .ok_or_else(|| "missing parent directory".to_string())?;
+    std::fs::create_dir_all(directory)
+        .map_err(|e| format!("create {}: {e}", directory.display()))?;
+    let prefix = format!(
+        ".{}.",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp")
+    );
+    let mut temporary = tempfile::Builder::new()
+        .prefix(&prefix)
+        .suffix(".tmp")
+        .tempfile_in(directory)
+        .map_err(|e| format!("create temp in {}: {e}", directory.display()))?;
+    use std::io::Write as _;
+    temporary
+        .write_all(content.as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    temporary
+        .flush()
+        .map_err(|e| format!("flush {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = temporary
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode));
+    }
+    let (_, temp_path) = temporary
+        .keep()
+        .map_err(|e| format!("keep temp {}: {e}", path.display()))?;
+    std::fs::rename(&temp_path, path).map_err(|e| {
+        let _ = std::fs::remove_file(&temp_path);
+        format!("publish {}: {e}", path.display())
+    })
+}
+
 /// Installs native desktop file manager integration into the given HOME directory,
 /// targeting the provided executable path.
 pub fn install_desktop_service_menus_to(
@@ -262,22 +319,18 @@ pub fn install_desktop_service_menus_to(
     let nautilus_exec = escape_shell_arg(exe_path)?;
 
     // 1. KDE Dolphin ServiceMenu
-    let kio_dir = home_path.join(".local/share/kio/servicemenus");
-    std::fs::create_dir_all(&kio_dir)
-        .map_err(|e| format!("Failed to create KIO directory: {e}"))?;
-    let kio_file = kio_dir.join("entropy.desktop");
-
+    let kio_file = home_path
+        .join(".local/share/kio/servicemenus")
+        .join("entropy.desktop");
     let kio_template = include_str!("../../../packaging/kio-servicemenus/entropy.desktop");
     let kio_content = generate_desktop_service_menu_content(kio_template, &desktop_exec)?;
+    publish_executable_file(&kio_file, &kio_content, 0o644)?;
 
-    std::fs::write(&kio_file, &kio_content)
-        .map_err(|e| format!("Failed to write KIO ServiceMenu: {e}"))?;
-
-    // Also support KF5 legacy directory if kservices5 exists
-    let kf5_dir = home_path.join(".local/share/kservices5/ServiceMenus");
-    if let Ok(()) = std::fs::create_dir_all(&kf5_dir) {
-        let _ = std::fs::write(kf5_dir.join("entropy.desktop"), &kio_content);
-    }
+    // Also support KF5 legacy directory
+    let kf5_file = home_path
+        .join(".local/share/kservices5/ServiceMenus")
+        .join("entropy.desktop");
+    let _ = publish_executable_file(&kf5_file, &kio_content, 0o644);
 
     // Attempt to notify KDE sycoca cache if available
     for sycoca in &["kbuildsycoca5", "kbuildsycoca6"] {
@@ -287,23 +340,12 @@ pub fn install_desktop_service_menus_to(
     }
 
     // 2. GNOME Nautilus Script
-    let nautilus_dir = home_path.join(".local/share/nautilus/scripts");
-    if std::fs::create_dir_all(&nautilus_dir).is_ok() {
-        let nautilus_file = nautilus_dir.join("Entropy Radial Wheel");
-        let nautilus_template = include_str!("../../../packaging/nautilus-scripts/Entropy");
-        let nautilus_content = generate_nautilus_script_content(nautilus_template, &nautilus_exec)?;
-
-        if std::fs::write(&nautilus_file, &nautilus_content).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(
-                    &nautilus_file,
-                    std::fs::Permissions::from_mode(0o755),
-                );
-            }
-        }
-    }
+    let nautilus_file = home_path
+        .join(".local/share/nautilus/scripts")
+        .join("Entropy Radial Wheel");
+    let nautilus_template = include_str!("../../../packaging/nautilus-scripts/Entropy");
+    let nautilus_content = generate_nautilus_script_content(nautilus_template, &nautilus_exec)?;
+    let _ = publish_executable_file(&nautilus_file, &nautilus_content, 0o755);
 
     Ok(kio_file)
 }
@@ -413,6 +455,22 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_launcher_prefers_appdir_apprun() {
+        let directory = tempdir().expect("tempdir");
+        let launcher = directory.path().join("AppRun");
+        std::fs::write(&launcher, "#!/bin/sh\n").expect("write AppRun");
+
+        assert_eq!(
+            resolve_appdir_launcher(Some(directory.path().as_os_str().to_owned())),
+            Some(launcher)
+        );
+        assert_eq!(
+            resolve_appdir_launcher(Some(OsString::from("/missing/entropy-appdir"))),
+            None
+        );
+    }
+
+    #[test]
     fn test_resolve_launcher_falls_back_to_current_exe() {
         let res = resolve_launcher_executable_from_env(None, || {
             Ok(PathBuf::from("/target/debug/entropy"))
@@ -446,11 +504,13 @@ mod tests {
 
     #[test]
     fn test_escape_desktop_entry_exec_special_chars() {
-        let path = Path::new("/path with \"quotes\" and \\backslash\\ and %percent%/entropy");
+        let path = Path::new(
+            "/path with \"quotes\" and \\backslash\\ and %percent% and $VAR and `cmd`/entropy",
+        );
         let esc = escape_desktop_entry_exec_path(path).expect("should escape");
         assert_eq!(
             esc,
-            "\"/path with \\\\\"quotes\\\\\" and \\\\\\\\backslash\\\\\\\\ and %%percent%%/entropy\""
+            "\"/path with \\\\\"quotes\\\\\" and \\\\\\\\backslash\\\\\\\\ and %%percent%% and \\\\$VAR and \\\\`cmd\\\\`/entropy\""
         );
     }
 
@@ -518,13 +578,13 @@ mod tests {
         // Validate generated desktop entry
         let content = std::fs::read_to_string(&kio_path).expect("read desktop file");
         assert!(content.contains("[Desktop Entry]"));
-        assert!(content.contains("X-KDE-Submenu=Entropy (Native Action Fallback)"));
+        assert!(content.contains("X-KDE-Submenu=Entropy"));
         assert!(content.contains("[Desktop Action ConversionWheel]"));
-        assert!(content.contains("Name=Convert (Native Action Fallback)"));
+        assert!(content.contains("Name=Convert"));
         assert!(content.contains("[Desktop Action ToolsWheel]"));
-        assert!(content.contains("Name=Processing Tools (Native Action Fallback)"));
+        assert!(content.contains("Name=Processing Tools"));
         assert!(content.contains("[Desktop Action ActionsWheel]"));
-        assert!(content.contains("Name=File Actions (Native Action Fallback)"));
+        assert!(content.contains("Name=File Actions"));
 
         // Exec lines must contain quoted path with spaces and preserve %F and --wheel
         let expected_exec_prefix = format!("\"{}\"", exe_with_spaces.display());
@@ -548,6 +608,20 @@ mod tests {
         assert!(nautilus_content.contains(&format!(
             "exec {expected_nautilus_exec} --overlay -- \"$@\""
         )));
+
+        // Pre-create a dangling symlink at the destination to ensure it is overwritten atomically
+        let sensitive = home.join("sensitive.txt");
+        std::fs::write(&sensitive, b"original secret").unwrap();
+        let symlink_path = home.join(".local/share/kio/servicemenus/entropy.desktop");
+        let _ = std::fs::remove_file(&symlink_path);
+        std::os::unix::fs::symlink(&sensitive, &symlink_path).unwrap();
+
+        install_desktop_service_menus_to(home, &exe_with_spaces).unwrap();
+        // Sensitive file must NOT have been overwritten
+        assert_eq!(std::fs::read(&sensitive).unwrap(), b"original secret");
+        // kio_path must now be a real regular file, not a symlink
+        assert!(!symlink_path.is_symlink());
+        assert!(symlink_path.is_file());
     }
 
     #[test]

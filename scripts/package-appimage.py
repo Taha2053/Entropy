@@ -841,11 +841,11 @@ def build_appdir(
     if not apprun_path.is_file():
         raise PackagingError(f"AppRun source '{apprun_path}' does not exist")
 
-    desktop_path = desktop_src or repo_root / "packaging" / "appimage" / f"{DEFAULT_APP_ID}.desktop"
+    desktop_path = desktop_src or repo_root / "data" / f"{DEFAULT_APP_ID}.desktop"
     if not desktop_path.is_file():
         raise PackagingError(f"Desktop entry source '{desktop_path}' does not exist")
 
-    icon_path = icon_src or repo_root / "packaging" / "appimage" / f"{DEFAULT_APP_ID}.svg"
+    icon_path = icon_src or repo_root / "data" / "icons" / f"{DEFAULT_APP_ID}.svg"
     if not icon_path.is_file():
         raise PackagingError(f"SVG icon source '{icon_path}' does not exist")
     kio_path = (

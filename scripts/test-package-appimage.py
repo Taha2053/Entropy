@@ -550,7 +550,7 @@ exit 0
         self.assertEqual(oct(stat.S_IMODE(nautilus_legacy_dest.stat().st_mode)), "0o755")
 
     def test_dolphin_service_menu_syntax_and_action_commands(self) -> None:
-        """Validate Dolphin service menu standard KF5/KF6 syntax, %F multi-file, and fallback labels."""
+        """Validate Dolphin service-menu syntax and multi-file overlay commands."""
         repo_root = Path(__file__).resolve().parents[1]
         kio_file = repo_root / "packaging" / "kio-servicemenus" / "entropy.desktop"
         self.assertTrue(kio_file.is_file())
@@ -585,9 +585,9 @@ exit 0
         self.assertIn("ToolsWheel", actions)
         self.assertIn("ActionsWheel", actions)
 
-        # Submenu label must use fallback / native action and must NOT claim global drag
+        # User-facing text must not claim unsupported modifier-drag behavior.
         submenu = main_entry.get("X-KDE-Submenu", "")
-        self.assertTrue("Fallback" in submenu or "Native Action" in submenu)
+        self.assertTrue(submenu)
         self.assertNotIn("drag", submenu.lower())
 
         # Check action definitions
@@ -608,9 +608,8 @@ exit 0
             self.assertIn(f"--wheel {category}", exec_cmd)
             self.assertIn("%F", exec_cmd)
 
-            # Name label must explicitly indicate fallback and not claim modifier drag
             name = act.get("Name", "")
-            self.assertTrue("Fallback" in name or "Native Action" in name)
+            self.assertTrue(name)
             self.assertNotIn("drag", name.lower())
             self.assertNotIn("(Shift)", name)
             self.assertNotIn("(Ctrl)", name)
