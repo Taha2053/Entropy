@@ -708,7 +708,7 @@ impl RadialWheel {
     }
 }
 
-fn register_icon_resources() {
+pub(crate) fn register_icon_resources() {
     static REGISTER: Once = Once::new();
     REGISTER.call_once(|| {
         let bytes = glib::Bytes::from_static(include_bytes!(concat!(
@@ -718,8 +718,10 @@ fn register_icon_resources() {
         let resource = gio::Resource::from_data(&bytes).expect("valid Entropy icon resource");
         gio::resources_register(&resource);
         if let Some(display) = gdk::Display::default() {
-            gtk::IconTheme::for_display(&display)
-                .add_resource_path("/io/entropy/Entropy/icons/scalable/actions");
+            let theme = gtk::IconTheme::for_display(&display);
+            theme.add_resource_path("/io/entropy/Entropy/icons");
+            theme.add_resource_path("/io/entropy/Entropy/icons/scalable/actions");
+            theme.add_resource_path("/io/entropy/Entropy/icons/scalable/apps");
         }
     });
 }

@@ -166,8 +166,8 @@
 }
 
 .wheel-keycap.active {
-    border: 2px solid #c2380c;
-    background: alpha(#c2380c, 0.16);
+    border: 2px solid @accent_color;
+    background: alpha(@accent_color, 0.16);
     color: @window_fg_color;
 }
 
@@ -307,15 +307,19 @@
 }
 
 .onboarding-keycap {
-    min-width: 96px;
-    padding: 8px 10px;
+    min-width: 110px;
+    padding: 8px 14px;
     border-radius: 10px;
-    border: 1px solid alpha(@window_fg_color, 0.24);
-    background: alpha(@window_fg_color, 0.05);
-    font-weight: 600;
+    border: 1px solid alpha(@window_fg_color, 0.18);
+    background: alpha(@window_fg_color, 0.04);
 }
 
 .onboarding-keycap.active {
-    border: 2px solid #c2380c;
-    background: alpha(#c2380c, 0.16);
+    border: 2px solid @accent_color;
+    background: alpha(@accent_color, 0.16);
+}
+
+.onboarding-card-title {
+    font-weight: 600;
+    font-size: 13px;
 }

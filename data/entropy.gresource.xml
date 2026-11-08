@@ -19,4 +19,7 @@
     <file alias="entropy-rename-symbolic.svg">icons/wheel/rename-symbolic.svg</file>
     <file alias="entropy-more-symbolic.svg">icons/wheel/more-symbolic.svg</file>
   </gresource>
+  <gresource prefix="/io/entropy/Entropy/icons/scalable/apps">
+    <file alias="io.entropy.Entropy.svg">icons/io.entropy.Entropy.svg</file>
+  </gresource>
 </gresources>

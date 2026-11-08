@@ -13,6 +13,10 @@ fn main() {
         "cargo:rerun-if-changed={}",
         data_dir.join("icons/wheel").display()
     );
+    println!(
+        "cargo:rerun-if-changed={}",
+        data_dir.join("icons/io.entropy.Entropy.svg").display()
+    );
 
     let status = Command::new("glib-compile-resources")
         .arg("--target")

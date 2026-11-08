@@ -272,6 +272,7 @@ pub fn build_app() -> adw::Application {
         .build();
 
     app.connect_startup(|_app| {
+        crate::wheel::register_icon_resources();
         load_css();
     });
 
@@ -492,6 +493,116 @@ fn open_settings_ui(app: &adw::Application) {
     present_standalone_settings(app, settings, config_store);
 }
 
+fn build_onboarding_content_box(
+    subtitle: &str,
+    hint: &str,
+) -> (gtk::Box, gtk::Button, Vec<gtk::Label>) {
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(16)
+        .margin_top(24)
+        .margin_bottom(24)
+        .margin_start(28)
+        .margin_end(28)
+        .css_classes(["onboarding"])
+        .build();
+
+    let app_icon = gtk::Image::builder()
+        .icon_name("io.entropy.Entropy")
+        .pixel_size(64)
+        .halign(gtk::Align::Center)
+        .css_classes(["onboarding-app-icon"])
+        .build();
+    content.append(&app_icon);
+
+    content.append(
+        &gtk::Label::builder()
+            .label("File actions at the point of intent")
+            .css_classes(["title-1"])
+            .wrap(true)
+            .justify(gtk::Justification::Center)
+            .build(),
+    );
+
+    content.append(
+        &gtk::Label::builder()
+            .label(subtitle)
+            .wrap(true)
+            .max_width_chars(52)
+            .justify(gtk::Justification::Center)
+            .build(),
+    );
+
+    let demo = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(12)
+        .halign(gtk::Align::Center)
+        .build();
+
+    let cards = [
+        ("Shift", "entropy-convert-symbolic", "Convert"),
+        ("Ctrl", "entropy-compress-symbolic", "Tools"),
+        ("Alt", "entropy-duplicate-symbolic", "Actions"),
+    ];
+
+    let mut key_badges = Vec::new();
+    for (key, icon_name, label) in cards {
+        let card = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .valign(gtk::Align::Center)
+            .css_classes(["onboarding-keycap"])
+            .build();
+        let key_label = gtk::Label::builder()
+            .label(key)
+            .css_classes(["wheel-keycap", "active"])
+            .build();
+        key_badges.push(key_label.clone());
+        let icon = gtk::Image::builder()
+            .icon_name(icon_name)
+            .pixel_size(20)
+            .build();
+        let name_label = gtk::Label::builder()
+            .label(label)
+            .css_classes(["onboarding-card-title"])
+            .build();
+        card.append(&key_label);
+        card.append(&icon);
+        card.append(&name_label);
+        demo.append(&card);
+    }
+    content.append(&demo);
+
+    let hint_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .halign(gtk::Align::Center)
+        .css_classes(["dim-label"])
+        .build();
+    let hint_icon = gtk::Image::builder()
+        .icon_name("entropy-more-symbolic")
+        .pixel_size(16)
+        .build();
+    let hint_label = gtk::Label::builder()
+        .label(hint)
+        .wrap(true)
+        .max_width_chars(52)
+        .justify(gtk::Justification::Center)
+        .build();
+    hint_row.append(&hint_icon);
+    hint_row.append(&hint_label);
+    content.append(&hint_row);
+
+    let done = gtk::Button::builder()
+        .label("Start using Entropy")
+        .halign(gtk::Align::Center)
+        .css_classes(["suggested-action", "pill"])
+        .build();
+    content.append(&done);
+
+    (content, done, key_badges)
+}
+
 fn present_standalone_onboarding(
     app: &adw::Application,
     settings: Rc<RefCell<Settings>>,
@@ -508,66 +619,13 @@ fn present_standalone_onboarding(
     let window = adw::Window::builder()
         .application(app)
         .title("Welcome to Entropy")
-        .default_width(500)
-        .default_height(390)
+        .default_width(540)
+        .default_height(470)
         .build();
-    let content = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(18)
-        .margin_top(28)
-        .margin_bottom(28)
-        .margin_start(32)
-        .margin_end(32)
-        .css_classes(["onboarding"])
-        .build();
-    content.append(
-        &gtk::Label::builder()
-            .label("File actions at the point of intent")
-            .css_classes(["title-1"])
-            .wrap(true)
-            .build(),
+    let (content, done, _keycaps) = build_onboarding_content_box(
+        "Select files in Dolphin and hold Shift (Convert), Ctrl (Tools), or Alt (Actions) to trigger the wheel. Or drag files directly.",
+        "Drag files from Dolphin directly, or right-click files → Actions → Entropy.",
     );
-    content.append(
-        &gtk::Label::builder()
-            .label("Select files in Dolphin and hold Shift (Convert), Ctrl (Tools), or Alt (Actions) to trigger the wheel. Or drag files directly.")
-            .wrap(true)
-            .max_width_chars(52)
-            .justify(gtk::Justification::Center)
-            .build(),
-    );
-    let keycaps = ["Shift  Convert", "Ctrl  Tools", "Alt  Actions"]
-        .into_iter()
-        .map(|label| {
-            gtk::Label::builder()
-                .label(label)
-                .css_classes(["onboarding-keycap"])
-                .build()
-        })
-        .collect::<Vec<_>>();
-    let demo = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(10)
-        .halign(gtk::Align::Center)
-        .build();
-    for keycap in &keycaps {
-        demo.append(keycap);
-    }
-    content.append(&demo);
-    content.append(
-        &gtk::Label::builder()
-            .label("Dolphin accessibility (AT-SPI) enables selection reading without clipboard interference.")
-            .wrap(true)
-            .max_width_chars(52)
-            .justify(gtk::Justification::Center)
-            .css_classes(["dim-label"])
-            .build(),
-    );
-    let done = gtk::Button::builder()
-        .label("Start using Entropy")
-        .halign(gtk::Align::Center)
-        .css_classes(["suggested-action", "pill"])
-        .build();
-    content.append(&done);
     window.set_content(Some(&content));
 
     let completed = Rc::new(Cell::new(false));
@@ -1146,66 +1204,13 @@ fn present_onboarding(
         .transient_for(parent)
         .modal(true)
         .title("Welcome to Entropy")
-        .default_width(500)
-        .default_height(390)
+        .default_width(540)
+        .default_height(470)
         .build();
-    let content = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(18)
-        .margin_top(28)
-        .margin_bottom(28)
-        .margin_start(32)
-        .margin_end(32)
-        .css_classes(["onboarding"])
-        .build();
-    content.append(
-        &gtk::Label::builder()
-            .label("File actions at the point of intent")
-            .css_classes(["title-1"])
-            .wrap(true)
-            .build(),
+    let (content, done, keycaps) = build_onboarding_content_box(
+        "Drop files into Entropy. Hold a category key while dropping, move toward an action, then release.",
+        "Dolphin right-click actions remain available when dragging is not convenient.",
     );
-    content.append(
-        &gtk::Label::builder()
-            .label("Drop files into Entropy. Hold a category key while dropping, move toward an action, then release.")
-            .wrap(true)
-            .max_width_chars(52)
-            .justify(gtk::Justification::Center)
-            .build(),
-    );
-    let keycaps = ["Shift  Convert", "Ctrl  Tools", "Alt  Actions"]
-        .into_iter()
-        .map(|label| {
-            gtk::Label::builder()
-                .label(label)
-                .css_classes(["onboarding-keycap"])
-                .build()
-        })
-        .collect::<Vec<_>>();
-    let demo = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(10)
-        .halign(gtk::Align::Center)
-        .build();
-    for keycap in &keycaps {
-        demo.append(keycap);
-    }
-    content.append(&demo);
-    content.append(
-        &gtk::Label::builder()
-            .label("Dolphin right-click actions remain available when dragging is not convenient.")
-            .wrap(true)
-            .max_width_chars(52)
-            .justify(gtk::Justification::Center)
-            .css_classes(["dim-label"])
-            .build(),
-    );
-    let done = gtk::Button::builder()
-        .label("Start using Entropy")
-        .halign(gtk::Align::Center)
-        .css_classes(["suggested-action", "pill"])
-        .build();
-    content.append(&done);
     window.set_content(Some(&content));
 
     let completed = Rc::new(Cell::new(false));
