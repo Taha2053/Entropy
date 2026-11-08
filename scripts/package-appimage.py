@@ -35,7 +35,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 DEFAULT_APP_ID = "io.entropy.Entropy"
 DEFAULT_APP_NAME = "Entropy"
 DEFAULT_BINARY_NAME = "entropy"
-DEFAULT_SOURCE_DATE_EPOCH = 1700000000
+DEFAULT_SOURCE_DATE_EPOCH = int(os.environ.get("SOURCE_DATE_EPOCH", 1700000000))
 
 # Required engine kinds in manifest
 REQUIRED_ENGINE_KINDS = ("ffmpeg", "ffprobe", "qpdf", "ghostscript", "pdfium")
@@ -819,7 +819,7 @@ def build_appdir(
     icon_src: Optional[Path] = None,
     kio_servicemenu_src: Optional[Path] = None,
     nautilus_script_src: Optional[Path] = None,
-    source_date_epoch: int = DEFAULT_SOURCE_DATE_EPOCH,
+    source_date_epoch: Optional[int] = None,
     skip_smoke: bool = False,
     allow_dependencies: Optional[List[str]] = None,
 ) -> Tuple[Path, Optional[Path]]:
@@ -875,6 +875,11 @@ def build_appdir(
     tmp_parent = output_dir
 
     exclusions = set(DEFAULT_EXCLUDED_DEPENDENCIES)
+    epoch = (
+        source_date_epoch
+        if source_date_epoch is not None
+        else int(os.environ.get("SOURCE_DATE_EPOCH", int(time.time())))
+    )
     if allow_dependencies:
         # Remove explicitly allowed dependencies from exclusion if needed
         pass
@@ -946,7 +951,7 @@ def build_appdir(
         collect_gio_modules(tmp_appdir, exclusions)
 
         # 6. Normalize permissions and timestamps
-        normalize_permissions_and_timestamps(tmp_appdir, source_date_epoch)
+        normalize_permissions_and_timestamps(tmp_appdir, epoch)
 
         # 7. Validations
         validate_no_symlinks_and_safety(tmp_appdir)
@@ -968,7 +973,7 @@ def build_appdir(
             final_appdir,
             out_appimage_path,
             appimagetool_path,
-            source_date_epoch,
+            epoch,
         )
 
     return final_appdir, created_appimage
@@ -1049,8 +1054,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--source-date-epoch",
         type=int,
-        default=int(os.environ.get("SOURCE_DATE_EPOCH", DEFAULT_SOURCE_DATE_EPOCH)),
-        help=f"Deterministic timestamp epoch (default: {DEFAULT_SOURCE_DATE_EPOCH}).",
+        default=int(os.environ.get("SOURCE_DATE_EPOCH", int(time.time()))),
+        help="Timestamp epoch for packaging (default: current build time).",
     )
     parser.add_argument(
         "--skip-smoke",

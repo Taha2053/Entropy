@@ -331,6 +331,16 @@ def install_user(
         ).encode()
         _publish_file(autostart_entry, autostart_content, 0o600, replace, suffix)
 
+    bin_dir = home / ".local/bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    cli_link = bin_dir / "entropy"
+    if os.path.lexists(cli_link):
+        if replace or cli_link.is_symlink():
+            cli_link.unlink()
+            cli_link.symlink_to(launcher)
+    else:
+        cli_link.symlink_to(launcher)
+
     return InstallResult(
         install_root=install_root,
         desktop_entry=desktop_entry,

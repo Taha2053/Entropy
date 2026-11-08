@@ -18,6 +18,15 @@ fn main() {
         data_dir.join("icons/io.entropy.Entropy.svg").display()
     );
 
+    let git_commit = Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "release".to_string());
+    println!("cargo:rustc-env=ENTROPY_BUILD_COMMIT={}", git_commit);
     let status = Command::new("glib-compile-resources")
         .arg("--target")
         .arg(&target)

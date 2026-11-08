@@ -179,6 +179,7 @@ impl Default for StatusModel {
 pub enum LaunchCommand {
     Daemon,
     Settings,
+    Onboarding,
     Standard {
         paths: Vec<PathBuf>,
     },
@@ -204,6 +205,7 @@ pub fn parse_launch_command(args: &[String]) -> Result<LaunchCommand, String> {
     let mut is_daemon = false;
     let mut is_overlay = false;
     let mut show_settings = false;
+    let mut show_onboarding = false;
     let mut category: Option<WheelCategory> = None;
     let mut install_menus = false;
     let mut paths = Vec::new();
@@ -221,6 +223,8 @@ pub fn parse_launch_command(args: &[String]) -> Result<LaunchCommand, String> {
             show_settings = true;
         } else if arg == "--overlay" {
             is_overlay = true;
+        } else if arg == "--onboarding" {
+            show_onboarding = true;
         } else if arg == "--install-service-menus" {
             install_menus = true;
         } else if arg == "--wheel" {
@@ -240,15 +244,20 @@ pub fn parse_launch_command(args: &[String]) -> Result<LaunchCommand, String> {
     }
 
     if is_daemon {
-        if is_overlay || show_settings || install_menus || !paths.is_empty() {
+        if is_overlay || show_settings || show_onboarding || install_menus || !paths.is_empty() {
             return Err("cannot combine --daemon with other options or paths".to_string());
         }
         Ok(LaunchCommand::Daemon)
     } else if show_settings {
-        if is_overlay || install_menus || !paths.is_empty() {
+        if is_overlay || show_onboarding || install_menus || !paths.is_empty() {
             return Err("cannot combine --settings with other options or paths".to_string());
         }
         Ok(LaunchCommand::Settings)
+    } else if show_onboarding {
+        if is_overlay || install_menus || !paths.is_empty() {
+            return Err("cannot combine --onboarding with other options or paths".to_string());
+        }
+        Ok(LaunchCommand::Onboarding)
     } else if install_menus {
         Ok(LaunchCommand::InstallServiceMenus)
     } else if is_overlay {
@@ -328,7 +337,8 @@ fn on_command_line(
             }
             LaunchCommand::InstallServiceMenus
             | LaunchCommand::Daemon
-            | LaunchCommand::Settings => {}
+            | LaunchCommand::Settings
+            | LaunchCommand::Onboarding => {}
         }
     }
 
@@ -339,6 +349,19 @@ fn on_command_line(
         }
         LaunchCommand::Settings => {
             open_settings_ui(app);
+            glib::ExitCode::SUCCESS
+        }
+        LaunchCommand::Onboarding => {
+            ensure_daemon_running(app);
+            let config_store = Rc::new(ConfigStore::default_location());
+            let settings = config_store.load().unwrap_or_default();
+            let status = StatusModel::new();
+            present_standalone_onboarding(
+                app,
+                Rc::new(RefCell::new(settings)),
+                config_store,
+                status,
+            );
             glib::ExitCode::SUCCESS
         }
         LaunchCommand::InstallServiceMenus => {
