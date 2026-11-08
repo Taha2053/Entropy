@@ -15,7 +15,7 @@ use std::time::Duration;
 use entropy_core::capabilities::{
     Capability, FileManagementAction, LossClass, OperationId, WheelAction, WheelCategory, WheelItem,
 };
-use entropy_core::config::WheelMode;
+use entropy_core::config::{HexColor, WheelMode};
 use gtk::gdk;
 use gtk::gio;
 use gtk::glib;
@@ -42,24 +42,21 @@ const SELECT_DURATION: Duration = Duration::from_millis(80);
 // ── Design tokens ───────────────────────────────────────────────────
 
 struct Palette {
-    accent: (f64, f64, f64),
     surface: (f64, f64, f64),
     panel: (f64, f64, f64),
     muted: (f64, f64, f64),
 }
 
 const PALETTE_LIGHT: Palette = Palette {
-    accent: (0.761, 0.220, 0.047),  // #C2380C
-    surface: (0.980, 0.973, 0.961), // #FAF8F5
+    surface: (0.969, 0.973, 0.988), // #F7F8FC
     panel: (1.0, 1.0, 1.0),         // #FFFFFF
-    muted: (0.388, 0.345, 0.314),   // #635850
+    muted: (0.392, 0.420, 0.478),   // #646B7A
 };
 
 const PALETTE_DARK: Palette = Palette {
-    accent: (1.0, 0.573, 0.239),    // #FF923D
-    surface: (0.094, 0.082, 0.075), // #181513
-    panel: (0.153, 0.133, 0.122),   // #27221F
-    muted: (0.745, 0.678, 0.627),   // #BEADA0
+    surface: (0.090, 0.098, 0.122), // #17191F
+    panel: (0.133, 0.145, 0.176),   // #22252D
+    muted: (0.682, 0.710, 0.765),   // #AEB5C3
 };
 
 // ── Hit testing ─────────────────────────────────────────────────────
@@ -244,6 +241,8 @@ struct WheelInner {
     on_activate: RefCell<Option<ActivateCallback>>,
     /// Current dark-mode state for palette selection.
     is_dark: Cell<bool>,
+    /// User-selected accent used for the active wedge and focus ring.
+    accent: Cell<(f64, f64, f64)>,
     on_action_activate: RefCell<Option<ActionActivateCallback>>,
     /// Cancellation callback.
     on_cancel: RefCell<Option<Box<dyn Fn() + 'static>>>,
@@ -369,6 +368,7 @@ impl RadialWheel {
             pointer_held: Cell::new(false),
             on_activate: RefCell::new(None),
             is_dark: Cell::new(false),
+            accent: Cell::new((0.192, 0.341, 0.835)), // #3157D5
             focus_visible: Cell::new(false),
             on_action_activate: RefCell::new(None),
             on_cancel: RefCell::new(None),
@@ -619,11 +619,22 @@ impl RadialWheel {
         }
     }
 
-    /// Apply persisted size, opacity, and animation preferences.
-    pub fn set_visual_options(&self, size: u32, opacity: f64, animations_enabled: bool) {
+    /// Apply persisted size, opacity, animation, and accent preferences.
+    pub fn set_visual_options(
+        &self,
+        size: u32,
+        opacity: f64,
+        animations_enabled: bool,
+        accent: &HexColor,
+    ) {
         let size = size.clamp(MIN_DIAMETER as u32, MAX_DIAMETER as u32) as i32;
         self.inner.wheel_size.set(size);
         self.inner.animations_enabled.set(animations_enabled);
+        self.inner.accent.set((
+            f64::from(accent.r) / 255.0,
+            f64::from(accent.g) / 255.0,
+            f64::from(accent.b) / 255.0,
+        ));
         let system_reduced =
             gtk::Settings::default().is_some_and(|settings| !settings.is_gtk_enable_animations());
         self.inner
@@ -1128,6 +1139,7 @@ fn draw_wheel(inner: &WheelInner, cr: &gtk::cairo::Context, width: f64, height: 
     } else {
         &PALETTE_LIGHT
     };
+    let accent = inner.accent.get();
 
     let cx = width / 2.0;
     let cy = height / 2.0;
@@ -1165,7 +1177,7 @@ fn draw_wheel(inner: &WheelInner, cr: &gtk::cairo::Context, width: f64, height: 
 
         // Fill colour.
         if is_selected {
-            let (r, g, b) = palette.accent;
+            let (r, g, b) = accent;
             cr.set_source_rgb(r, g, b);
         } else {
             let (r, g, b) = palette.panel;
@@ -1202,7 +1214,7 @@ fn draw_wheel(inner: &WheelInner, cr: &gtk::cairo::Context, width: f64, height: 
     if inner.focus_visible.get() {
         cr.new_path();
         cr.arc(cx, cy, outer + 3.0, 0.0, TAU);
-        let (r, g, b) = palette.accent;
+        let (r, g, b) = accent;
         cr.set_source_rgba(r, g, b, 0.6);
         cr.set_line_width(2.0);
         let _ = cr.stroke();

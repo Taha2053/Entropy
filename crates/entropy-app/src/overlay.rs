@@ -68,11 +68,15 @@ impl OverlaySession {
         let status = StatusModel::new();
         let selection = SelectionModel::new();
         let wheel = Rc::new(RadialWheel::new());
-        wheel.set_visual_options(
-            settings.borrow().wheel_size,
-            settings.borrow().wheel_opacity,
-            settings.borrow().animations_enabled,
-        );
+        {
+            let current = settings.borrow();
+            wheel.set_visual_options(
+                current.wheel_size,
+                current.wheel_opacity,
+                current.animations_enabled,
+                &current.accent_color,
+            );
+        }
 
         let container = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -400,6 +404,7 @@ impl OverlaySession {
             new_settings.wheel_size,
             new_settings.wheel_opacity,
             new_settings.animations_enabled,
+            &new_settings.accent_color,
         );
     }
 
@@ -492,11 +497,15 @@ pub fn build_overlay_window(
         .build();
 
     let wheel = Rc::new(RadialWheel::new());
-    wheel.set_visual_options(
-        settings.borrow().wheel_size,
-        settings.borrow().wheel_opacity,
-        settings.borrow().animations_enabled,
-    );
+    {
+        let current = settings.borrow();
+        wheel.set_visual_options(
+            current.wheel_size,
+            current.wheel_opacity,
+            current.animations_enabled,
+            &current.accent_color,
+        );
+    }
     let first_name = paths
         .first()
         .and_then(|path| path.file_name())

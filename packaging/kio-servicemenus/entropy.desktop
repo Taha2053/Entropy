@@ -3,20 +3,20 @@ Type=Service
 X-KDE-ServiceTypes=KonqPopupMenu/Plugin
 MimeType=all/allfiles;inode/directory;
 Actions=ConversionWheel;ToolsWheel;ActionsWheel;
-X-KDE-Submenu=Entropy (Native Action Fallback)
+X-KDE-Submenu=Entropy
 X-KDE-Priority=TopLevel
 
 [Desktop Action ConversionWheel]
-Name=Convert (Native Action Fallback)
+Name=Convert
 Icon=io.entropy.Entropy
 Exec=@ENTROPY_EXEC@ --overlay --wheel conversion -- %F
 
 [Desktop Action ToolsWheel]
-Name=Processing Tools (Native Action Fallback)
+Name=Processing Tools
 Icon=io.entropy.Entropy
 Exec=@ENTROPY_EXEC@ --overlay --wheel tools -- %F
 
 [Desktop Action ActionsWheel]
-Name=File Actions (Native Action Fallback)
+Name=File Actions
 Icon=io.entropy.Entropy
 Exec=@ENTROPY_EXEC@ --overlay --wheel actions -- %F

@@ -2,8 +2,8 @@
 Version=1.5
 Type=Application
 Name=Entropy
-GenericName=File Action Workspace
-Comment=Local and offline file action workspace with radial controls
+GenericName=Radial File Actions
+Comment=Run local file actions from a cursor-centered wheel
 Exec=entropy %F
 TryExec=entropy
 Icon=io.entropy.Entropy
@@ -13,12 +13,7 @@ MimeType=image/png;image/jpeg;image/webp;image/avif;image/gif;image/tiff;image/b
 Keywords=file;converter;organizer;wheel;radial;local;offline;privacy;
 StartupNotify=true
 StartupWMClass=io.entropy.Entropy
-Actions=open-files;settings;
-
-[Desktop Action open-files]
-Name=Open Files…
-Exec=entropy %F
-Icon=document-open-symbolic
+Actions=settings;
 
 [Desktop Action settings]
 Name=Settings

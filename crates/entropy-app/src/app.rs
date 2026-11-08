@@ -178,6 +178,7 @@ impl Default for StatusModel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchCommand {
     Daemon,
+    Settings,
     Standard {
         paths: Vec<PathBuf>,
     },
@@ -202,6 +203,7 @@ fn parse_wheel_category(s: &str) -> Result<WheelCategory, String> {
 pub fn parse_launch_command(args: &[String]) -> Result<LaunchCommand, String> {
     let mut is_daemon = false;
     let mut is_overlay = false;
+    let mut show_settings = false;
     let mut category: Option<WheelCategory> = None;
     let mut install_menus = false;
     let mut paths = Vec::new();
@@ -215,6 +217,8 @@ pub fn parse_launch_command(args: &[String]) -> Result<LaunchCommand, String> {
             after_dash_dash = true;
         } else if arg == "--daemon" {
             is_daemon = true;
+        } else if arg == "--settings" {
+            show_settings = true;
         } else if arg == "--overlay" {
             is_overlay = true;
         } else if arg == "--install-service-menus" {
@@ -236,10 +240,15 @@ pub fn parse_launch_command(args: &[String]) -> Result<LaunchCommand, String> {
     }
 
     if is_daemon {
-        if is_overlay || install_menus || !paths.is_empty() {
+        if is_overlay || show_settings || install_menus || !paths.is_empty() {
             return Err("cannot combine --daemon with other options or paths".to_string());
         }
         Ok(LaunchCommand::Daemon)
+    } else if show_settings {
+        if is_overlay || install_menus || !paths.is_empty() {
+            return Err("cannot combine --settings with other options or paths".to_string());
+        }
+        Ok(LaunchCommand::Settings)
     } else if install_menus {
         Ok(LaunchCommand::InstallServiceMenus)
     } else if is_overlay {
@@ -316,13 +325,19 @@ fn on_command_line(
                     }
                 }
             }
-            LaunchCommand::InstallServiceMenus | LaunchCommand::Daemon => {}
+            LaunchCommand::InstallServiceMenus
+            | LaunchCommand::Daemon
+            | LaunchCommand::Settings => {}
         }
     }
 
     match cmd {
         LaunchCommand::Daemon => {
             ensure_daemon_running(app);
+            glib::ExitCode::SUCCESS
+        }
+        LaunchCommand::Settings => {
+            open_settings_ui(app);
             glib::ExitCode::SUCCESS
         }
         LaunchCommand::InstallServiceMenus => {
@@ -468,6 +483,13 @@ fn open_main_ui(app: &adw::Application) {
     } else {
         present_standalone_settings(app, settings, config_store);
     }
+}
+
+fn open_settings_ui(app: &adw::Application) {
+    ensure_daemon_running(app);
+    let config_store = Rc::new(ConfigStore::default_location());
+    let settings = config_store.load().unwrap_or_default();
+    present_standalone_settings(app, settings, config_store);
 }
 
 fn present_standalone_onboarding(
@@ -637,11 +659,15 @@ fn build_window(app: &adw::Application, initial_paths: &[PathBuf]) {
     let selection = SelectionModel::new();
     let status = StatusModel::new();
     let wheel = Rc::new(RadialWheel::new());
-    wheel.set_visual_options(
-        settings.borrow().wheel_size,
-        settings.borrow().wheel_opacity,
-        settings.borrow().animations_enabled,
-    );
+    {
+        let current = settings.borrow();
+        wheel.set_visual_options(
+            current.wheel_size,
+            current.wheel_opacity,
+            current.animations_enabled,
+            &current.accent_color,
+        );
+    }
     let processing = match engine_install_root().and_then(|root| {
         ProcessingService::new(
             root,
@@ -1523,6 +1549,7 @@ fn install_actions(
                     new_settings.wheel_size,
                     new_settings.wheel_opacity,
                     new_settings.animations_enabled,
+                    &new_settings.accent_color,
                 );
                 if let Err(error) = store_c.save(&new_settings) {
                     status_c2.set_fatal(format!("Could not save settings: {error}"));
@@ -3340,6 +3367,9 @@ mod tests {
         let cmd5 =
             parse_launch_command(&["entropy".to_string(), "--install-service-menus".to_string()]);
         assert_eq!(cmd5, Ok(LaunchCommand::InstallServiceMenus));
+
+        let cmd6 = parse_launch_command(&["entropy".to_string(), "--settings".to_string()]);
+        assert_eq!(cmd6, Ok(LaunchCommand::Settings));
     }
 
     #[test]
@@ -3444,6 +3474,14 @@ mod tests {
                 "entropy".to_string(),
                 "--overlay".to_string(),
                 "--wheel".to_string(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_launch_command(&[
+                "entropy".to_string(),
+                "--settings".to_string(),
+                "/path/to/file.png".to_string(),
             ])
             .is_err()
         );

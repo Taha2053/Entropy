@@ -204,16 +204,16 @@ pub struct Settings {
     pub notifications_enabled: bool,
 }
 
-/// Warm orange accessible defaults.
+/// Cobalt accessible defaults matching the bundled icon and wheel identity.
 impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::System,
-            // Burnt-orange accent with AA contrast on the light surface.
+            // Cobalt accent with AA contrast on the light surface.
             accent_color: HexColor {
-                r: 0xC2,
-                g: 0x38,
-                b: 0x0C,
+                r: 0x31,
+                g: 0x57,
+                b: 0xD5,
             },
             // Near-black text on light surfaces.
             text_color: HexColor {

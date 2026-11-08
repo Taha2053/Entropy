@@ -20,7 +20,7 @@ fn main() -> glib::ExitCode {
     let args: Vec<_> = std::env::args_os().collect();
     if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") {
         println!(
-            "Usage: entropy [--daemon]\n\
+            "Usage: entropy [--daemon | --settings]\n\
              \x20      entropy [--overlay --wheel conversion|tools|actions -- FILE…]\n\
              \x20      entropy --install-service-menus\n\
              \x20      entropy [FILE…]"
