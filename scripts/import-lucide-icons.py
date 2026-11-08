@@ -16,9 +16,9 @@ import sys
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ICONS_DIR = REPO_ROOT / "data" / "icons"
 WHEEL_DIR = ICONS_DIR / "wheel"
+FORMAT_DIR = ICONS_DIR / "format"
 UI_DIR = ICONS_DIR / "ui"
 RESOURCE_XML = REPO_ROOT / "data" / "entropy.gresource.xml"
-
 # Wheel operation mapping: (Entropy symbolic name, Official Lucide icon name)
 WHEEL_ICONS: dict[str, str] = {
     "entropy-convert-symbolic.svg": "refresh-cw.svg",
@@ -38,6 +38,28 @@ WHEEL_ICONS: dict[str, str] = {
     "entropy-search-symbolic.svg": "search.svg",
     "entropy-rename-symbolic.svg": "pencil.svg",
     "entropy-more-symbolic.svg": "more-horizontal.svg",
+}
+
+# Format-specific conversion icons: (Entropy symbolic name, Official Lucide icon name)
+FORMAT_ICONS: dict[str, str] = {
+    "entropy-format-webp-symbolic.svg": "globe.svg",
+    "entropy-format-png-symbolic.svg": "image.svg",
+    "entropy-format-jpeg-symbolic.svg": "camera.svg",
+    "entropy-format-avif-symbolic.svg": "sparkles.svg",
+    "entropy-format-tiff-symbolic.svg": "scan.svg",
+    "entropy-format-bmp-symbolic.svg": "grid.svg",
+    "entropy-format-pdf-symbolic.svg": "file-text.svg",
+    "entropy-format-mp4-symbolic.svg": "video.svg",
+    "entropy-format-webm-symbolic.svg": "monitor-play.svg",
+    "entropy-format-mkv-symbolic.svg": "clapperboard.svg",
+    "entropy-format-gif-symbolic.svg": "film.svg",
+    "entropy-format-mp3-symbolic.svg": "music.svg",
+    "entropy-format-flac-symbolic.svg": "headphones.svg",
+    "entropy-format-wav-symbolic.svg": "audio-waveform.svg",
+    "entropy-format-ogg-symbolic.svg": "radio.svg",
+    "entropy-format-opus-symbolic.svg": "volume-2.svg",
+    "entropy-format-aac-symbolic.svg": "speaker.svg",
+    "entropy-mute-symbolic.svg": "volume-x.svg",
 }
 
 # UI and window controls mapping: (Entropy symbolic name, Official Lucide icon name)
@@ -76,6 +98,7 @@ def ensure_lucide_package() -> Path:
 
 def import_icons(source_dir: Path) -> None:
     WHEEL_DIR.mkdir(parents=True, exist_ok=True)
+    FORMAT_DIR.mkdir(parents=True, exist_ok=True)
     UI_DIR.mkdir(parents=True, exist_ok=True)
 
     for target_name, src_name in WHEEL_ICONS.items():
@@ -93,6 +116,14 @@ def import_icons(source_dir: Path) -> None:
             raise FileNotFoundError(f"Missing upstream Lucide icon: {src_file}")
         shutil.copyfile(src_file, dest_file)
         print(f"Imported UI icon: {src_name} -> {dest_file.name}")
+
+    for target_name, src_name in FORMAT_ICONS.items():
+        src_file = source_dir / src_name
+        dest_file = FORMAT_DIR / target_name.replace("entropy-", "")
+        if not src_file.is_file():
+            raise FileNotFoundError(f"Missing upstream Lucide icon: {src_file}")
+        shutil.copyfile(src_file, dest_file)
+        print(f"Imported format icon: {src_name} -> {dest_file.name}")
 
 
 def generate_gresource_xml() -> None:
@@ -112,6 +143,10 @@ def generate_gresource_xml() -> None:
         path = f"icons/ui/{target_name.replace('entropy-', '')}"
         lines.append(f'    <file alias="{alias}">{path}</file>')
 
+    for target_name in sorted(FORMAT_ICONS.keys()):
+        alias = target_name
+        path = f"icons/format/{target_name.replace('entropy-', '')}"
+        lines.append(f'    <file alias="{alias}">{path}</file>')
     lines.append('  </gresource>')
     lines.append('  <gresource prefix="/io/entropy/Entropy/icons/scalable/apps">')
     lines.append('    <file alias="io.entropy.Entropy.svg">icons/io.entropy.Entropy.svg</file>')

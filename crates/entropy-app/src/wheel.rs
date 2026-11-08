@@ -16,6 +16,7 @@ use entropy_core::capabilities::{
     Capability, FileManagementAction, LossClass, OperationId, WheelAction, WheelCategory, WheelItem,
 };
 use entropy_core::config::{HexColor, WheelMode};
+use entropy_core::jobs::ConvertFormat;
 use gtk::gdk;
 use gtk::gio;
 use gtk::glib;
@@ -146,7 +147,7 @@ impl WheelEntry {
 
     fn icon_name(&self) -> &'static str {
         match self.action() {
-            Some(WheelAction::Convert(_)) => "entropy-convert-symbolic",
+            Some(WheelAction::Convert(format)) => format_icon_name(format),
             Some(WheelAction::Tool(operation)) => operation_icon_name(operation),
             Some(WheelAction::FileAction(action)) => file_action_icon_name(action),
             Some(WheelAction::More) | None => "entropy-more-symbolic",
@@ -726,6 +727,28 @@ pub(crate) fn register_icon_resources() {
     });
 }
 
+fn format_icon_name(format: ConvertFormat) -> &'static str {
+    match format {
+        ConvertFormat::WebP => "entropy-format-webp-symbolic",
+        ConvertFormat::Png => "entropy-format-png-symbolic",
+        ConvertFormat::Jpeg => "entropy-format-jpeg-symbolic",
+        ConvertFormat::Avif => "entropy-format-avif-symbolic",
+        ConvertFormat::Tiff => "entropy-format-tiff-symbolic",
+        ConvertFormat::Bmp => "entropy-format-bmp-symbolic",
+        ConvertFormat::Pdf => "entropy-format-pdf-symbolic",
+        ConvertFormat::Mp4 => "entropy-format-mp4-symbolic",
+        ConvertFormat::Webm => "entropy-format-webm-symbolic",
+        ConvertFormat::Mkv => "entropy-format-mkv-symbolic",
+        ConvertFormat::Gif => "entropy-format-gif-symbolic",
+        ConvertFormat::Mp3 => "entropy-format-mp3-symbolic",
+        ConvertFormat::Flac => "entropy-format-flac-symbolic",
+        ConvertFormat::Wav => "entropy-format-wav-symbolic",
+        ConvertFormat::Ogg => "entropy-format-ogg-symbolic",
+        ConvertFormat::Opus => "entropy-format-opus-symbolic",
+        ConvertFormat::Aac => "entropy-format-aac-symbolic",
+    }
+}
+
 fn operation_icon_name(operation: OperationId) -> &'static str {
     match operation {
         OperationId::Convert | OperationId::ChangeBitrate => "entropy-convert-symbolic",
@@ -733,11 +756,13 @@ fn operation_icon_name(operation: OperationId) -> &'static str {
         OperationId::Resize => "entropy-resize-symbolic",
         OperationId::Crop => "entropy-crop-symbolic",
         OperationId::Rotate => "entropy-rotate-symbolic",
-        OperationId::RemoveMetadata | OperationId::RemoveAudio => "entropy-metadata-symbolic",
+        OperationId::RemoveMetadata => "entropy-metadata-symbolic",
+        OperationId::RemoveAudio => "entropy-mute-symbolic",
         OperationId::Trim | OperationId::Split | OperationId::ExtractPages => {
             "entropy-trim-symbolic"
         }
-        OperationId::ExtractAudio | OperationId::ExtractFrames => "entropy-convert-symbolic",
+        OperationId::ExtractAudio => "entropy-format-mp3-symbolic",
+        OperationId::ExtractFrames => "entropy-format-png-symbolic",
         OperationId::Inspect => "entropy-inspect-symbolic",
         OperationId::Merge | OperationId::OrganizePdf => "entropy-pdf-symbolic",
         OperationId::CreateArchive | OperationId::ExtractArchive => "entropy-archive-symbolic",

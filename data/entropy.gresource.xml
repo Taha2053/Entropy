@@ -32,6 +32,24 @@
     <file alias="entropy-trash-symbolic.svg">icons/ui/trash-symbolic.svg</file>
     <file alias="entropy-undo-symbolic.svg">icons/ui/undo-symbolic.svg</file>
     <file alias="entropy-wheel-symbolic.svg">icons/ui/wheel-symbolic.svg</file>
+    <file alias="entropy-format-aac-symbolic.svg">icons/format/format-aac-symbolic.svg</file>
+    <file alias="entropy-format-avif-symbolic.svg">icons/format/format-avif-symbolic.svg</file>
+    <file alias="entropy-format-bmp-symbolic.svg">icons/format/format-bmp-symbolic.svg</file>
+    <file alias="entropy-format-flac-symbolic.svg">icons/format/format-flac-symbolic.svg</file>
+    <file alias="entropy-format-gif-symbolic.svg">icons/format/format-gif-symbolic.svg</file>
+    <file alias="entropy-format-jpeg-symbolic.svg">icons/format/format-jpeg-symbolic.svg</file>
+    <file alias="entropy-format-mkv-symbolic.svg">icons/format/format-mkv-symbolic.svg</file>
+    <file alias="entropy-format-mp3-symbolic.svg">icons/format/format-mp3-symbolic.svg</file>
+    <file alias="entropy-format-mp4-symbolic.svg">icons/format/format-mp4-symbolic.svg</file>
+    <file alias="entropy-format-ogg-symbolic.svg">icons/format/format-ogg-symbolic.svg</file>
+    <file alias="entropy-format-opus-symbolic.svg">icons/format/format-opus-symbolic.svg</file>
+    <file alias="entropy-format-pdf-symbolic.svg">icons/format/format-pdf-symbolic.svg</file>
+    <file alias="entropy-format-png-symbolic.svg">icons/format/format-png-symbolic.svg</file>
+    <file alias="entropy-format-tiff-symbolic.svg">icons/format/format-tiff-symbolic.svg</file>
+    <file alias="entropy-format-wav-symbolic.svg">icons/format/format-wav-symbolic.svg</file>
+    <file alias="entropy-format-webm-symbolic.svg">icons/format/format-webm-symbolic.svg</file>
+    <file alias="entropy-format-webp-symbolic.svg">icons/format/format-webp-symbolic.svg</file>
+    <file alias="entropy-mute-symbolic.svg">icons/format/mute-symbolic.svg</file>
   </gresource>
   <gresource prefix="/io/entropy/Entropy/icons/scalable/apps">
     <file alias="io.entropy.Entropy.svg">icons/io.entropy.Entropy.svg</file>
