@@ -15,6 +15,10 @@ fn main() {
     );
     println!(
         "cargo:rerun-if-changed={}",
+        data_dir.join("icons/ui").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
         data_dir.join("icons/io.entropy.Entropy.svg").display()
     );
 

@@ -1,11 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
-  <!-- Waypoints and connecting path line with arrow -->
-  <!-- Start node (filled dot) -->
-  <circle cx="5" cy="18" r="2.5"/>
-  <!-- End node (target pin) -->
-  <circle cx="19" cy="6" r="2.5"/>
-  <!-- Connecting route path with branch / waypoints -->
-  <path d="M5 14v-4a4 4 0 0 1 4-4h2v2H9a2 2 0 0 0-2 2v4H5zm9-6h2a2 2 0 0 1 2 2v4h2v-4a4 4 0 0 0-4-4h-2v2z"/>
-  <!-- Direction chevron midway -->
-  <path d="M12 4l3 3-3 3V8h-2V6h2V4z"/>
+<!-- @license lucide-static v1.70.0 - ISC -->
+<svg
+  class="lucide lucide-link-2"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M9 17H7A5 5 0 0 1 7 7h2" />
+  <path d="M15 7h2a5 5 0 1 1 0 10h-2" />
+  <line x1="8" x2="16" y1="12" y2="12" />
 </svg>

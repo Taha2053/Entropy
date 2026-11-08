@@ -311,7 +311,7 @@ pub fn build_selection_strip(model: &SelectionModel) -> gtk::Box {
 
             // Remove button
             let remove_btn = gtk::Button::builder()
-                .icon_name("window-close-symbolic")
+                .icon_name("entropy-close-symbolic")
                 .has_frame(false)
                 .tooltip_text("Remove from selection")
                 .css_classes(["flat", "circular"])

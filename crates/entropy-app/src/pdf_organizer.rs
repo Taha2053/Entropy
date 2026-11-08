@@ -102,15 +102,15 @@ pub fn present_pdf_organizer(parent: &adw::ApplicationWindow, paths: Vec<PathBuf
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let header = adw::HeaderBar::new();
     let add = gtk::Button::builder()
-        .icon_name("list-add-symbolic")
+        .icon_name("entropy-add-symbolic")
         .tooltip_text("Add PDF files")
         .build();
     let undo = gtk::Button::builder()
-        .icon_name("edit-undo-symbolic")
+        .icon_name("entropy-undo-symbolic")
         .tooltip_text("Undo")
         .build();
     let redo = gtk::Button::builder()
-        .icon_name("edit-redo-symbolic")
+        .icon_name("entropy-redo-symbolic")
         .tooltip_text("Redo")
         .build();
     let export = gtk::Button::builder()
@@ -131,10 +131,10 @@ pub fn present_pdf_organizer(parent: &adw::ApplicationWindow, paths: Vec<PathBuf
         .margin_start(12)
         .margin_end(12)
         .build();
-    let duplicate = toolbar_button("edit-copy-symbolic", "Duplicate");
-    let rotate_left = toolbar_button("object-rotate-left-symbolic", "Rotate left");
-    let rotate_right = toolbar_button("object-rotate-right-symbolic", "Rotate right");
-    let delete = toolbar_button("user-trash-symbolic", "Delete");
+    let duplicate = toolbar_button("entropy-duplicate-symbolic", "Duplicate");
+    let rotate_left = toolbar_button("entropy-rotate-symbolic", "Rotate left");
+    let rotate_right = toolbar_button("entropy-rotate-symbolic", "Rotate right");
+    let delete = toolbar_button("entropy-trash-symbolic", "Delete");
     let extract = gtk::Button::with_label("Extract selection");
     let split = gtk::Button::with_label("Split at selection");
     for button in [

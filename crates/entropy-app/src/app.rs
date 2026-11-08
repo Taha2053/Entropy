@@ -779,17 +779,16 @@ fn build_window(app: &adw::Application, initial_paths: &[PathBuf]) {
     let header = adw::HeaderBar::builder().build();
 
     let settings_button = gtk::Button::builder()
-        .icon_name("emblem-system-symbolic")
+        .icon_name("entropy-settings-symbolic")
         .tooltip_text("Settings")
         .action_name("win.open-settings")
         .build();
 
     let history_button = gtk::Button::builder()
-        .icon_name("document-open-recent-symbolic")
+        .icon_name("entropy-history-symbolic")
         .tooltip_text("History")
         .action_name("win.open-history")
         .build();
-
     header.pack_end(&settings_button);
     header.pack_end(&history_button);
 
@@ -1409,7 +1408,7 @@ fn build_status_bar(status: &StatusModel, processing: Option<&Rc<ProcessingServi
             {
                 let id = job.id;
                 let cancel = gtk::Button::builder()
-                    .icon_name("process-stop-symbolic")
+                    .icon_name("entropy-close-symbolic")
                     .tooltip_text("Cancel operation")
                     .css_classes(["flat"])
                     .build();
@@ -1420,7 +1419,7 @@ fn build_status_bar(status: &StatusModel, processing: Option<&Rc<ProcessingServi
             } else if let Some(output) = job.outputs.first() {
                 let file = gio::File::for_path(output);
                 let open = gtk::Button::builder()
-                    .icon_name("folder-open-symbolic")
+                    .icon_name("entropy-output-symbolic")
                     .tooltip_text("Open output")
                     .css_classes(["flat"])
                     .build();

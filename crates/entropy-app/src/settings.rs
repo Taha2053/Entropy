@@ -697,7 +697,7 @@ pub fn present_settings(
     // ── Page 1: General ─────────────────────────────────────────────
     let appearance_page = adw::PreferencesPage::builder()
         .title("General")
-        .icon_name("preferences-desktop-appearance-symbolic")
+        .icon_name("entropy-general-symbolic")
         .build();
 
     // Validation summary banner
@@ -790,7 +790,7 @@ pub fn present_settings(
     // ── Page 2: Wheel ───────────────────────────────────────────────
     let input_page = adw::PreferencesPage::builder()
         .title("Wheel")
-        .icon_name("view-grid-symbolic")
+        .icon_name("entropy-wheel-symbolic")
         .build();
 
     // Wheel mode group
@@ -982,7 +982,7 @@ pub fn present_settings(
 
     let shortcuts_page = adw::PreferencesPage::builder()
         .title("Shortcuts")
-        .icon_name("input-keyboard-symbolic")
+        .icon_name("entropy-shortcuts-symbolic")
         .build();
     input_page.add(&wheel_group);
 
@@ -1041,7 +1041,7 @@ pub fn present_settings(
     // ── Page 4: Output ──────────────────────────────────────────────
     let output_page = adw::PreferencesPage::builder()
         .title("Output")
-        .icon_name("folder-symbolic")
+        .icon_name("entropy-output-symbolic")
         .build();
 
     // Output files group
@@ -1116,7 +1116,7 @@ pub fn present_settings(
     processing_group.add(&concurrency_row);
     let advanced_page = adw::PreferencesPage::builder()
         .title("Advanced")
-        .icon_name("preferences-other-symbolic")
+        .icon_name("entropy-advanced-symbolic")
         .build();
     advanced_page.add(&processing_group);
 

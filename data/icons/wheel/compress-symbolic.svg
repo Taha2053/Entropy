@@ -1,12 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
-  <!-- Top clamping plate -->
-  <path d="M4 2h16v3H4z"/>
-  <!-- Downward arrow into center -->
-  <path d="M12 11l4-4h-3V6h-2v1H8z"/>
-  <!-- Center compressed block / payload -->
-  <rect x="6" y="11" width="12" height="2" rx="0.5"/>
-  <!-- Upward arrow into center -->
-  <path d="M12 13l-4 4h3v1h2v-1h3z"/>
-  <!-- Bottom clamping plate -->
-  <path d="M4 19h16v3H4z"/>
+<!-- @license lucide-static v1.70.0 - ISC -->
+<svg
+  class="lucide lucide-minimize-2"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="m14 10 7-7" />
+  <path d="M20 10h-6V4" />
+  <path d="m3 21 7-7" />
+  <path d="M4 14h6v6" />
 </svg>
