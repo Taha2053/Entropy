@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""Install a verified Entropy AppDir for one desktop user.
+
+The installer copies an already-built AppDir into a stable per-user location,
+then installs launcher, icon, autostart, Dolphin, and Nautilus integration files.
+Existing installations are never overwritten unless --replace is explicit; a
+replacement preserves the previous installation and integration files as
+.timestamped backups.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import shlex
+import shutil
+import stat
+import tempfile
+import time
+from typing import Iterable
+
+APP_ID = "io.entropy.Entropy"
+APP_DIR_NAME = "app"
+MAX_MANIFEST_BYTES = 1024 * 1024
+
+
+class InstallError(RuntimeError):
+    """A user-install validation or publication failure."""
+
+
+@dataclass(frozen=True)
+class InstallResult:
+    install_root: Path
+    desktop_entry: Path
+    autostart_entry: Path | None
+    service_menu: Path
+    backup_root: Path | None
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _safe_manifest_path(root: Path, value: object) -> Path:
+    if not isinstance(value, str) or not value:
+        raise InstallError("Engine manifest contains an empty or non-string path")
+    relative = PurePosixPath(value)
+    if relative.is_absolute() or ".." in relative.parts or "." in relative.parts:
+        raise InstallError(f"Engine manifest contains unsafe path: {value!r}")
+    resolved = root.joinpath(*relative.parts)
+    if not resolved.is_file() or resolved.is_symlink():
+        raise InstallError(f"Engine manifest file is missing or unsafe: {value}")
+    return resolved
+
+
+def validate_appdir(appdir: Path) -> None:
+    """Validate the package surface and every manifest-protected engine file."""
+    appdir = appdir.resolve()
+    required = [
+        appdir / "AppRun",
+        appdir / f"{APP_ID}.desktop",
+        appdir / f"{APP_ID}.svg",
+        appdir / "usr/bin/entropy",
+        appdir / "usr/share/entropy/engine-manifest.json",
+        appdir / "usr/share/kio/servicemenus/entropy.desktop",
+    ]
+    missing = [str(path) for path in required if not path.is_file()]
+    if missing:
+        raise InstallError("AppDir is incomplete; missing: " + ", ".join(missing))
+    if not os.access(appdir / "AppRun", os.X_OK):
+        raise InstallError("AppDir AppRun is not executable")
+    if not os.access(appdir / "usr/bin/entropy", os.X_OK):
+        raise InstallError("AppDir Entropy binary is not executable")
+
+    for root, directories, files in os.walk(appdir):
+        for name in directories:
+            candidate = Path(root) / name
+            if candidate.is_symlink() or not candidate.is_dir():
+                raise InstallError(f"AppDir contains non-directory entry: {candidate}")
+        for name in files:
+            candidate = Path(root) / name
+            if candidate.is_symlink() or not candidate.is_file():
+                raise InstallError(f"AppDir contains non-regular file entry: {candidate}")
+
+    manifest_path = appdir / "usr/share/entropy/engine-manifest.json"
+    if manifest_path.stat().st_size > MAX_MANIFEST_BYTES:
+        raise InstallError("Engine manifest exceeds the 1 MiB install limit")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise InstallError(f"Engine manifest is unreadable: {error}") from error
+    if manifest.get("schema_version") != 1:
+        raise InstallError("Engine manifest schema_version must be 1")
+
+    records: Iterable[tuple[str, object]] = [
+        *(manifest.get("engines") or {}).items(),
+        *(manifest.get("libraries") or {}).items(),
+    ]
+    seen = 0
+    for name, raw_info in records:
+        if not isinstance(raw_info, dict):
+            raise InstallError(f"Engine manifest entry {name!r} is not an object")
+        file_path = _safe_manifest_path(appdir / "usr", raw_info.get("path", name))
+        expected = raw_info.get("sha256")
+        if not isinstance(expected, str) or len(expected) != 64:
+            raise InstallError(f"Engine manifest entry {name!r} has no valid SHA-256")
+        actual = _sha256(file_path)
+        if actual != expected.lower():
+            raise InstallError(
+                f"Engine manifest checksum mismatch for {name!r}: expected {expected}, got {actual}"
+            )
+        seen += 1
+    if seen == 0:
+        raise InstallError("Engine manifest contains no protected files")
+
+
+def _desktop_exec(path: Path) -> str:
+    value = str(path)
+    if not value or any(character in value for character in "\n\r\0") or "=" in value:
+        raise InstallError("Launcher path cannot be represented in a desktop entry")
+    reserved = set(" \t\"\\'<>~|&;$*?#()`%")
+    if not any(character in reserved for character in value):
+        return value
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\\\"')
+        .replace("%", "%%")
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+    )
+    return f'"{escaped}"'
+
+
+def _rewrite_desktop_entry(template: str, launcher: Path) -> str:
+    command = _desktop_exec(launcher)
+    output: list[str] = []
+    replaced_exec = False
+    for line in template.splitlines():
+        if line.startswith("Exec=entropy"):
+            line = f"Exec={command}{line[len('Exec=entropy'):]}"
+            replaced_exec = True
+        elif line.startswith("TryExec="):
+            line = f"TryExec={launcher.resolve()}"
+        output.append(line)
+    if not replaced_exec:
+        raise InstallError("Desktop entry has no Entropy Exec line")
+    return "\n".join(output) + "\n"
+
+
+def _rewrite_service_menu(template: str, launcher: Path) -> str:
+    command = _desktop_exec(launcher)
+    if "@ENTROPY_EXEC@" in template:
+        return template.replace("@ENTROPY_EXEC@", command)
+    if "Exec=entropy " in template:
+        return template.replace("Exec=entropy ", f"Exec={command} ")
+    raise InstallError("Dolphin ServiceMenu has no launcher placeholder")
+
+
+def _rewrite_nautilus_script(template: str, launcher: Path) -> str:
+    command = shlex.quote(str(launcher))
+    if "@ENTROPY_EXEC@" in template:
+        return template.replace("@ENTROPY_EXEC@", command)
+    if "exec entropy " in template:
+        return template.replace("exec entropy ", f"exec {command} ")
+    raise InstallError("Nautilus script has no launcher placeholder")
+
+
+def _backup_path(path: Path, suffix: str) -> Path:
+    candidate = path.with_name(f"{path.name}.backup-{suffix}")
+    counter = 1
+    while os.path.lexists(candidate):
+        candidate = path.with_name(f"{path.name}.backup-{suffix}-{counter}")
+        counter += 1
+    return candidate
+
+
+def _publish_file(path: Path, content: bytes, mode: int, replace: bool, suffix: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        if path.is_symlink() or not path.is_file():
+            raise InstallError(f"Refusing to replace non-regular integration path: {path}")
+        if path.read_bytes() == content:
+            os.chmod(path, mode)
+            return
+        if not replace:
+            raise InstallError(f"Integration file already exists; use --replace: {path}")
+        backup = _backup_path(path, suffix)
+        if os.path.lexists(backup) and os.path.islink(backup):
+            os.unlink(backup)
+        shutil.copy2(path, backup, follow_symlinks=False)
+
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _copy_and_publish_appdir(
+    source: Path, destination: Path, replace: bool, suffix: str
+) -> Path | None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        if destination.is_symlink() or not destination.is_dir():
+            raise InstallError(f"Refusing to replace non-directory install path: {destination}")
+        if not replace:
+            raise InstallError(f"Entropy is already installed at {destination}; use --replace")
+    staging_parent = Path(
+        tempfile.mkdtemp(prefix=f".{destination.name}.stage-", dir=destination.parent)
+    )
+    staged = staging_parent / destination.name
+    backup: Path | None = None
+    try:
+        shutil.copytree(source, staged, symlinks=True)
+        validate_appdir(staged)
+        if destination.exists():
+            backup = _backup_path(destination, suffix)
+            os.replace(destination, backup)
+        try:
+            os.replace(staged, destination)
+        except BaseException:
+            if backup is not None and not destination.exists():
+                os.replace(backup, destination)
+            raise
+    finally:
+        shutil.rmtree(staging_parent, ignore_errors=True)
+    return backup
+
+
+def install_user(
+    source_appdir: Path,
+    home: Path,
+    install_root: Path | None = None,
+    *,
+    replace: bool = False,
+    autostart: bool = True,
+    xdg_data_home: Path | None = None,
+    xdg_config_home: Path | None = None,
+) -> InstallResult:
+    source = source_appdir.expanduser().resolve()
+    home = home.expanduser().resolve()
+    data_home = (xdg_data_home or home / ".local/share").expanduser().resolve()
+    config_home = (xdg_config_home or home / ".config").expanduser().resolve()
+    install_root = (
+        install_root.expanduser().resolve()
+        if install_root is not None
+        else data_home / "entropy" / APP_DIR_NAME
+    )
+    validate_appdir(source)
+    if (
+        install_root == source
+        or source in install_root.parents
+        or install_root in source.parents
+    ):
+        raise InstallError("Install source and destination must not contain each other")
+    if not (install_root.is_relative_to(home) or install_root.is_relative_to(data_home)):
+        raise InstallError(
+            "Install destination must reside within the target user home or data directory"
+        )
+
+    suffix = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    backup = _copy_and_publish_appdir(source, install_root, replace, suffix)
+
+    launcher = install_root / "AppRun"
+    desktop_template = (install_root / f"{APP_ID}.desktop").read_text(encoding="utf-8")
+    desktop_content = _rewrite_desktop_entry(desktop_template, launcher).encode()
+    desktop_entry = data_home / "applications" / f"{APP_ID}.desktop"
+    _publish_file(desktop_entry, desktop_content, 0o644, replace, suffix)
+
+    icon_source = install_root / f"{APP_ID}.svg"
+    icon_destination = data_home / "icons/hicolor/scalable/apps" / f"{APP_ID}.svg"
+    _publish_file(icon_destination, icon_source.read_bytes(), 0o644, replace, suffix)
+
+    service_template = (
+        install_root / "usr/share/kio/servicemenus/entropy.desktop"
+    ).read_text(encoding="utf-8")
+    service_content = _rewrite_service_menu(service_template, launcher).encode()
+    service_menu = data_home / "kio/servicemenus/entropy.desktop"
+    _publish_file(service_menu, service_content, 0o644, replace, suffix)
+    _publish_file(
+        data_home / "kservices5/ServiceMenus/entropy.desktop",
+        service_content,
+        0o644,
+        replace,
+        suffix,
+    )
+
+    nautilus_template_path = install_root / "usr/share/nautilus/scripts/Entropy"
+    if not nautilus_template_path.is_file():
+        nautilus_template_path = install_root / "usr/share/nautilus-scripts/Entropy"
+    if nautilus_template_path.is_file():
+        nautilus_content = _rewrite_nautilus_script(
+            nautilus_template_path.read_text(encoding="utf-8"), launcher
+        ).encode()
+        _publish_file(
+            data_home / "nautilus/scripts/Entropy",
+            nautilus_content,
+            0o755,
+            replace,
+            suffix,
+        )
+
+    autostart_entry: Path | None = None
+    if autostart:
+        autostart_entry = config_home / "autostart" / f"{APP_ID}.desktop"
+        autostart_content = (
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=Entropy\n"
+            "Comment=Run the local Entropy file-action wheel\n"
+            f"Exec={_desktop_exec(launcher)} --daemon\n"
+            f"Icon={APP_ID}\n"
+            "Terminal=false\n"
+            "NoDisplay=true\n"
+            "X-GNOME-Autostart-enabled=true\n"
+        ).encode()
+        _publish_file(autostart_entry, autostart_content, 0o600, replace, suffix)
+
+    return InstallResult(
+        install_root=install_root,
+        desktop_entry=desktop_entry,
+        autostart_entry=autostart_entry,
+        service_menu=service_menu,
+        backup_root=backup,
+    )
+
+
+def _default_paths(home: Path) -> tuple[Path, Path, Path]:
+    data_home = Path(os.environ.get("XDG_DATA_HOME", home / ".local/share"))
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME", home / ".config"))
+    return data_home, config_home, data_home / "entropy" / APP_DIR_NAME
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Install a verified Entropy AppDir for the current desktop user."
+    )
+    parser.add_argument("--appdir", required=True, type=Path, help="Built Entropy AppDir")
+    parser.add_argument("--home", type=Path, default=Path.home(), help=argparse.SUPPRESS)
+    parser.add_argument("--install-root", type=Path, default=None)
+    parser.add_argument("--xdg-data-home", type=Path, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--xdg-config-home", type=Path, default=None, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--replace",
+        action="store_true",
+        help="Replace an existing install after preserving timestamped backups.",
+    )
+    parser.add_argument(
+        "--no-autostart",
+        action="store_true",
+        help="Do not create the per-user login autostart entry.",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    try:
+        result = install_user(
+            args.appdir,
+            args.home,
+            args.install_root,
+            replace=args.replace,
+            autostart=not args.no_autostart,
+            xdg_data_home=args.xdg_data_home,
+            xdg_config_home=args.xdg_config_home,
+        )
+    except (InstallError, OSError) as error:
+        print(f"Entropy install failed: {error}", file=os.sys.stderr)
+        return 1
+
+    print(f"Installed Entropy AppDir: {result.install_root}")
+    print(f"Installed application launcher: {result.desktop_entry}")
+    print(f"Installed Dolphin integration: {result.service_menu}")
+    if result.autostart_entry is not None:
+        print(f"Enabled login autostart: {result.autostart_entry}")
+    if result.backup_root is not None:
+        print(f"Preserved previous install: {result.backup_root}")
+    print(f"Start now: {result.install_root / 'AppRun'} --daemon")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

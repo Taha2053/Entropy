@@ -548,6 +548,13 @@ class NestedXdndTestRunner:
 
 
 def main() -> int:
+    if os.environ.get("ENTROPY_NESTED_DBUS") != "1":
+        dbus_session_bin = shutil.which("dbus-run-session")
+        if dbus_session_bin:
+            env = os.environ.copy()
+            env["ENTROPY_NESTED_DBUS"] = "1"
+            proc = subprocess.run([dbus_session_bin, "--", sys.executable, *sys.argv], env=env)
+            return proc.returncode
     runner = NestedXdndTestRunner()
     try:
         runner.start_environment()

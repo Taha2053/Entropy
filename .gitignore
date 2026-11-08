@@ -2,6 +2,7 @@
 /.sysroot/
 /dist/
 /dist-rebuild/
+/dist-native/
 /benchmarks/results/
 *.tmp
 *.partial
