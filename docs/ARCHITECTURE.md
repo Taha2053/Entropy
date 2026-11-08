@@ -6,7 +6,7 @@ Entropy uses Rust 2024 with GTK 4.14 and libadwaita 1.5 for Ubuntu 24.04. GTK wi
 
 GTK and libadwaita are normal desktop runtime requirements. Every file-processing engine is private application data and is resolved by absolute path from the installation root. Entropy never searches `PATH` for an engine.
 
-Wayland and modern Linux desktop security boundaries do not permit arbitrary global pointer inspection, cross-application drag payload snooping, or unprivileged top-level positioning. Evaluated against the observed host environment (KDE Plasma 5.27.11, KWin 5.27.11, Dolphin 23.08.5 on X11; Wayland untested), there is no supported or safe portable integration for global modifier-drag interception across desktop environments, and unsafe snooping is prohibited by product constraints. The supported architecture implements Outcome B: native desktop file manager action (KIO ServiceMenu / Nautilus script) launching a dedicated frameless preselected radial overlay (`entropy --overlay --wheel <category> -- <paths...>`), while in-app drag-and-drop handles modifier dragging natively over Entropy's own surfaces. (Note: End-to-end overlay and Dolphin runtime verification remains pending orchestrator verification.)
+KDE Plasma / X11 supports the signature drag gesture through an active XDND v5 destination, not passive payload observation. XFixes reports `XdndSelection` owner changes; button-1 state and pointer motion establish a drag; an override-redirect `XdndAware` window maps under the cursor before Dolphin resolves its target. The destination accepts only `text/uri-list`, negotiates Copy exclusively, validates every local filesystem object, and unmaps on every terminal state. Shift, Ctrl, and Alt state selects the wheel category without reading key content. Wayland intentionally disables this global trigger because its compositor security model does not expose equivalent positioning or cross-client drag targeting; KIO ServiceMenu and Nautilus actions launch the preselected overlay there.
 
 ## Workspace
 
@@ -95,23 +95,24 @@ pub trait OutputValidator: Send + Sync {
 5. Success is emitted only after semantic validation: image decode and dimensions, FFprobe stream/container checks, `lopdf` PDF reopen and page-count checks, or archive re-open and entry audit.
 6. Archive extraction rejects absolute paths, `..`, Windows prefixes, device nodes, links, duplicate normalized names, and quota overruns before publication.
 7. Organizer state is a manifest of immutable source pages. Undo and redo replace manifests; sources are never modified. Export is structural through `lopdf`.
-8. Configuration is local TOML written atomically. History is local, bounded, and may be disabled. There is no telemetry, account, upload, network processing, or global-input daemon. A short-lived UI timer polls only the in-process job service while work is active.
+8. Configuration is local TOML written atomically. History is local, bounded, and may be disabled. There is no telemetry, account, upload, or network processing. The X11 tray daemon observes only modifier/button state, pointer coordinates, XFixes selection ownership, and XDND protocol messages; it never opens `/dev/input`, grabs global input, or records key content.
 
 ## Platform boundary
 
 Core and engine crates accept `Path` values and callbacks; they do not import GTK, D-Bus, X11, Wayland, or Linux-only filesystem APIs. `entropy-app` owns file dialogs, drag-and-drop, notifications, shortcuts, monitor geometry, and desktop files. Architecture boundaries within `entropy-app`:
 - **Processing Core & Engine Adapters**: Subprocess execution and job queueing; headless, isolated, and completely decoupled from UI widgets.
 - **Controllers**: State models for selection (`SelectionModel`), job status (`StatusModel`), and background notification (`NotificationController`).
-- **Radial Wheel Component**: Unified rendering and wedge math (`RadialWheel`), shared between the main window and overlay.
-- **Preselected Radial Overlay (`overlay.rs`)**: Standalone frameless window presenting contextual actions for preselected file paths, dismissible via Escape/focus loss.
-- **Desktop Integration (`platform.rs`)**: ServiceMenu (`~/.local/share/kio/servicemenus/entropy.desktop`) installer and Nautilus script generator.
+- **Radial Wheel Component (`wheel.rs`)**: Unified rendering, bundled symbolic icons, category switching, and wedge math shared by all overlay entry points.
+- **X11 Trigger and XDND Destination (`desktop_trigger/`)**: Idle XFixes detection, bounded state sampling, active Copy-only drop destination, strict URI/path validation, and terminal-state cleanup.
+- **Overlay (`overlay.rs`)**: Cursor-centered transient wheel for active drags and a preselected frameless wheel for file-manager actions.
+- **Desktop Integration (`platform.rs`)**: Stable AppDir/AppImage launcher resolution, autostart, Dolphin ServiceMenu, and Nautilus script generation.
 
 Linux process-group cancellation is behind an engine adapter; future Windows and macOS adapters implement the same cancellation contract.
 
-Wayland status: Observed host environment was Plasma 5.27.11 / X11. Native Wayland execution remains explicitly untested for global compositor hooks, though standard in-app GTK4 drop targets function portably across both display protocols. End-to-end desktop file manager and overlay runtime verification is pending completion by the orchestrator.
+Wayland status: global drag and selection-hold triggers are disabled by design. The tray, settings, explicit-path overlay, Dolphin ServiceMenu, and Nautilus action remain available. X11 behavior is covered in isolated Xvfb sessions with a controlled XDND source and real Dolphin; live Plasma verification remains a manual device check.
 ## Critical path
 1. Domain values, detection, capabilities, settings, and organizer model.
-2. In-app modifier-driven drag radial wheel (Shift = Conversion, Ctrl = Tools, Alt = Actions).
+2. X11 file-manager drag destination and modifier-switched radial wheel (Shift = Conversion, Ctrl = Tools, Alt = Actions).
 3. Output transaction, bundle locator, process runner, scheduler, and job history.
 4. Working image, media, PDF, and archive backends with validators.
 5. Organizer UI and thumbnail worker over the manifest model.

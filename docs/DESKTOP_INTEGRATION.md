@@ -10,15 +10,20 @@ This document records the empirical protocol investigation, architectural constr
 - **Window Manager / Compositor**: KWin 5.27.11 (observed via host commands)
 - **File Manager**: Dolphin 23.08.5 (observed via host commands)
 - **Active Display Session**: X11 (`DISPLAY=:0`, `XDG_SESSION_TYPE=x11`) (observed via host environment)
-- **Untested Status**: Native Wayland sessions (`XDG_SESSION_TYPE=wayland`) were not the active host session during testing and remain explicitly unverified for live compositor-level drag snooping.
+- **Wayland Status**: Global drag and selection-hold triggers are disabled because the compositor does not expose equivalent cross-client targeting or absolute overlay positioning. Explicit file-manager actions remain supported.
 
-### Feasibility Gate & Outcome Evaluation
+### Feasibility result
 
-A feasibility investigation evaluated whether an unprivileged background or standalone application can detect arbitrary file drags originating inside KDE Dolphin over the desktop or other windows.
+The original passive XDND observer was rejected: Dolphin transfers
+`text/uri-list` only to the registered destination under the pointer. The X11
+implementation therefore becomes a real destination. XFixes reports
+`XdndSelection` ownership, button-1 motion confirms the drag, and Entropy maps
+an override-redirect `XdndAware` v5 window under the cursor before Dolphin
+resolves its target. The destination accepts `text/uri-list`, responds with
+Copy only, and reads the payload from the resulting XDND transaction.
 
-**Gate Result**:
-- **Outcome A (Arbitrary Global Drag Interception)**: **REJECTED / INFEASIBLE**. While global pointer monitoring or X11 event eavesdropping may be technically attempted via low-level primitives (such as `XQueryPointer` or `XRecord`), there is no supported or safe portable integration across modern Linux desktop environments. Furthermore, unsafe input snooping violates desktop security policies and is strictly prohibited by Entropy's product constraints. In Wayland, compositor isolation prevents unprivileged clients from snooping cross-window drag state entirely by design.
-- **Outcome B (Native Selection Action Fallback)**: **ACCEPTED & IMPLEMENTED (Runtime Verification Pending)**. Native Dolphin selection action via KIO ServiceMenu (`~/.local/share/kio/servicemenus/entropy.desktop` and legacy `~/.local/share/kservices5/ServiceMenus/entropy.desktop`) triggers a lightweight, frameless, preselected radial overlay window (`entropy --overlay --wheel <category> -- <paths...>`). Inside Entropy's own surfaces, standard GTK4 drag-and-drop handles `Shift`, `Ctrl`, and `Alt` natively. Note: Implementation is complete, but end-to-end runtime verification remains pending until orchestrator verification completes.
+KIO ServiceMenu and Nautilus actions remain explicit-path fallbacks, especially
+on Wayland.
 
 ---
 
@@ -47,87 +52,73 @@ An exhaustive review of Linux desktop subsystems reveals why arbitrary Dolphin d
 - **Limitation**: The compositor dispatches `wl_data_device.enter` and `wl_data_device.motion` **exclusively** to the Wayland surface currently under the cursor. Surfaces belonging to other clients receive zero events. Furthermore, global coordinates are withheld from client surfaces, and unprivileged clients cannot create arbitrary global override-redirect overlays without privileged protocol extensions (`zwlr_layer_shell_v1`), which standard user applications cannot unilaterally bind without compositor authorization.
 
 ### 2.6 X11 XDND Protocol (X Drag and Drop)
-- **Protocol & API Scope**: The XDND protocol uses client messages (`XdndEnter`, `XdndPosition`, `XdndStatus`, `XdndLeave`, `XdndDrop`) sent between the drag source window and the target X11 window beneath the pointer.
-- **Limitation**: While an X11 client can query pointer state or hook events via legacy X11 APIs, there is no supported, safe, or portable integration across Linux desktops. Unsafe input snooping and eavesdropping are explicitly prohibited by project security and architecture constraints. Such techniques fail completely under Wayland, violate compositor isolation boundaries, and fail in sandboxed environments.
+- **Protocol & API Scope**: XDND uses `XdndEnter`, `XdndPosition`, `XdndStatus`, `XdndLeave`, and `XdndDrop` client messages between a drag source and the registered target window beneath the pointer.
+- **Decision**: Passive observation cannot receive Dolphin's selection. Entropy uses XFixes only to detect `XdndSelection` owner changes, then maps a real override-redirect target after button-1 motion crosses the configured threshold. It requests only `text/uri-list`, derives hover from `XdndPosition`, and advertises `XdndActionCopy` in every status and finished reply.
 ---
 
-## 3. Supported Architecture: Native Fallback Integration (Outcome B)
+## 3. Supported Architecture
 
-Entropy implements a strictly truthful, robust fallback architecture that preserves all data integrity, processing core isolation, and user ergonomics without bypassing security restrictions.
+### X11 drag path
 
-```
-┌────────────────────────────────────────────────────────────────────────┐
-│                 KDE DOLPHIN FILE MANAGER (23.08.5)                     │
-│                                                                        │
-│  User selects files -> Right-click Context Menu                        │
-│    └─ "Entropy (Native Action Fallback)"                               │
-│         ├─ "Convert (Native Action Fallback)"                          │
-│         ├─ "Processing Tools (Native Action Fallback)"                 │
-│         └─ "File Actions (Native Action Fallback)"                     │
-└──────────────────────────────────┬─────────────────────────────────────┘
-                                   │
-                                   │ Launches: entropy --overlay --wheel <cat> -- %F
-                                   ▼
-┌────────────────────────────────────────────────────────────────────────┐
-│                 ENTROPY PRESELECTED RADIAL OVERLAY                     │
-│ ┌────────────────────────────────────────────────────────────────────┐ │
-│ │               Frameless, Translucent Overlay Window                │ │
-│ │                                                                    │ │
-│ │  • Binds directly to selected file paths                           │ │
-│ │  • Displays contextual radial wheel immediately                    │ │
-│ │  • Category Switchable via keyboard modifiers:                     │ │
-│ │      - Shift -> Conversion (WebP, AVIF, PNG, JPEG, PDF, etc.)      │ │
-│ │      - Ctrl  -> Processing Tools (Compress, Resize, Crop, etc.)    │ │
-│ │      - Alt   -> File Actions (Duplicate, Copy Path, Move, etc.)    │ │
-│ │  • Wedge Selection: Mouse click or keyboard arrow + Enter          │ │
-│ │  • Dismissal: Escape key or focus loss safely destroys overlay     │ │
-│ │  • Execution: Dispatches non-blocking async Job to ProcessingCore  │ │
-│ └────────────────────────────────────────────────────────────────────┘ │
-└──────────────────────────────────┬─────────────────────────────────────┘
-                                   │
-                                   ▼
-┌────────────────────────────────────────────────────────────────────────┐
-│                      PROCESSING CORE / ADAPTER                         │
-│  • entropy-core: Capability registry, transaction validation           │
-│  • entropy-engine: FFmpeg, QPDF, Ghostscript, Oxipng, BLAKE3           │
-│  • Desktop Notifications on job completion                             │
-└────────────────────────────────────────────────────────────────────────┘
-```
+1. The windowless tray daemon is idle until XFixes reports a new
+   `XdndSelection` owner.
+2. Button-1 state and pointer motion confirm a drag. After the configured
+   hover delay, Entropy maps an override-redirect XDND v5 target centered under
+   the cursor.
+3. Dolphin sends `XdndEnter` and `XdndPosition`. Entropy accepts only
+   `text/uri-list`, sends Copy-only status, polls only modifier/button state,
+   and switches wheel category on Shift, Ctrl, or Alt.
+4. On drop, Entropy converts the selection, rejects the whole transaction
+   unless every URI is a local regular file or directory with no symlink in
+   its path, and maps the pointer position to a wedge.
+5. A valid wedge dispatches through the normal action handler off the GTK
+   thread. The overlay unmaps on drop, leave, Escape, source cancel,
+   rejection, or daemon failure.
+
+### Explicit file-manager path
+
+Dolphin's **Actions → Entropy** menu launches
+`entropy --overlay --wheel <category> -- %F`. The frameless overlay receives
+explicit paths, supports modifier category switching, and executes through the
+same action handler. This path does not depend on the global X11 trigger.
 
 ### Architecture Boundaries
 
 1. **Core Domain (`entropy-core`)**: Platform-independent capability matrix, operation definitions, validation rules, and configuration models. Completely decoupled from UI and IPC.
 2. **Engine Runner (`entropy-engine`)**: Manages process execution of bundled engines (FFmpeg, QPDF, etc.) with absolute paths. Never searches `PATH`.
-3. **Application & Overlay Controller (`entropy-app`)**:
-   - `overlay.rs`: Builds the dedicated frameless radial overlay window with no main window chrome.
-   - `wheel.rs`: Unified radial wheel rendering and interaction component used by both the main window and overlay.
-   - `platform.rs`: Desktop integration installer managing Dolphin ServiceMenus and Nautilus scripts.
+3. **Application and desktop adapters (`entropy-app`)**:
+   - `desktop_trigger/`: XFixes drag detection, state sampling, XDND destination, URI/path validation, and cleanup.
+   - `overlay.rs`: Cursor-centered drag wheel and explicit-path frameless overlay.
+   - `wheel.rs`: Unified geometry, bundled symbolic icons, category switching, and accessible controls.
+   - `platform.rs`: Stable packaged-launcher resolution, autostart, Dolphin ServiceMenus, and Nautilus scripts.
 
 ---
 
 ## 4. Installation, Usage, and Verification Commands
 
-*(Implementation complete; end-to-end runtime verification by the orchestrator is pending.)*
-
-### 4.1 Installing the ServiceMenu Fallback
-
-Entropy includes an automated installer for desktop integration:
+### 4.1 Native per-user installation
 
 ```bash
-# Install native Dolphin ServiceMenus and GNOME Nautilus scripts
-entropy --install-service-menus
+python3 scripts/install-user.py \
+    --appdir dist-native/io.entropy.Entropy.AppDir
+~/.local/share/entropy/app/AppRun --daemon
 ```
 
-This writes the desktop service action definitions to:
-- `~/.local/share/kio/servicemenus/entropy.desktop` (KDE Plasma 5 & 6 standard)
-- `~/.local/share/kservices5/ServiceMenus/entropy.desktop` (KDE Plasma 5 fallback)
+The installer publishes the verified AppDir under
+`~/.local/share/entropy/app`, installs the application icon and launcher,
+enables login autostart, and writes:
 
-And notifies the KDE system configuration cache:
+- `~/.local/share/kio/servicemenus/entropy.desktop`
+- `~/.local/share/kservices5/ServiceMenus/entropy.desktop`
+- `~/.local/share/nautilus/scripts/Entropy`
+
+For an uninstalled development binary only:
+
 ```bash
-kbuildsycoca5 --noincremental
+target/debug/entropy --install-service-menus
 ```
 
-### 4.2 Manual Verification Commands (Pending Runtime Verification)
+### 4.2 Manual overlay verification
 To verify the overlay directly from the terminal with test files:
 
 ```bash
@@ -141,7 +132,7 @@ entropy --overlay --wheel tools -- /path/to/document.pdf
 entropy --overlay --wheel actions -- /path/to/file.txt
 ```
 
-### 4.3 Verifying ServiceMenu Registration in Dolphin (Pending Runtime Verification)
+### 4.3 Verifying ServiceMenu registration in Dolphin
 ```bash
 # Inspect installed ServiceMenu file
 cat ~/.local/share/kio/servicemenus/entropy.desktop

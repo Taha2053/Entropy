@@ -47,7 +47,7 @@ PDF engine roles follow source, not package inventory: `lopdf` performs structur
 
 ## Packaging choice
 
-The implemented artifact is a standalone AppDir/AppImage built by `scripts/package-appimage.py`. The repository has no Debian package builder; `/opt/entropy` describes a possible system-install layout, not a produced `.deb`. Flatpak remains a later distribution channel because host-file workflows and file-manager extensions require additional integration work.
+The implemented artifact is a standalone AppDir/AppImage built by `scripts/package-appimage.py`. `scripts/install-user.py` validates that AppDir and publishes a rootless per-user installation while preserving `AppRun` as the launcher. The repository has no Debian package builder; `/opt/entropy` describes a possible system-install layout, not a produced `.deb`. Flatpak remains a later distribution channel because host-file workflows and file-manager extensions require additional integration work.
 
 The application relies on documented Ubuntu 24.04 desktop infrastructure: glibc, GTK 4.14, libadwaita 1.5, and D-Bus. It does not search host `PATH` for processing utilities.
 

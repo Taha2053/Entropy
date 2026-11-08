@@ -29,9 +29,11 @@
 
 ## Milestone 4 — integration and distribution
 
-- Desktop actions open Entropy with selected paths on supported GNOME and KDE installations. Unsupported global-overlay behavior is not advertised.
-- Wheel placement and scaling are covered by geometry tests; visual inspection is intentionally outside the automated gate.
-- The AppImage packages and launches with its private engine manifest; no Debian artifact is produced.
+- On X11, dragging local files from Dolphin maps a cursor-centered active XDND destination; modifier taps switch category; dropping on a valid wedge executes through the normal action path.
+- The destination negotiates Copy only, rejects unsafe/non-local payloads, preserves source hashes, and unmaps on drop, leave, Escape, source cancel, rejection, or daemon failure.
+- Desktop actions open the preselected overlay with explicit local paths on supported GNOME and KDE installations; Wayland does not advertise a global trigger.
+- Wheel placement, scaling, hit zones, and bundled symbolic icon resolution are covered by geometry and nested-session tests.
+- The AppDir/AppImage packages with its private engine manifest; the per-user installer validates and publishes it without root or silent overwrite. No Debian artifact is produced.
 - Network-denied processing succeeds. Static review finds no telemetry or account path.
 - Security review covers argument construction, environment, permissions, staging, archives, malformed files, and dependency advisories.
 - Recorded measurements include cold startup, idle RSS/CPU, operation throughput, peak RSS, wheel input-to-frame latency, and package size with commands and environment.

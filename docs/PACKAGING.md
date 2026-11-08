@@ -17,6 +17,25 @@ Entropy's implemented release target is a self-contained AppDir/AppImage for Ubu
 
 The same directory shape can be installed under `/opt/entropy`, but this repository does not produce or verify a `.deb`.
 
+### Per-user native install
+
+`scripts/install-user.py` publishes a validated AppDir without root:
+
+```bash
+python3 scripts/install-user.py \
+    --appdir /path/to/io.entropy.Entropy.AppDir
+```
+
+The default destination is `$XDG_DATA_HOME/entropy/app` (normally
+`~/.local/share/entropy/app`). The installer verifies the package and engine
+manifest, copies to a sibling staging directory, validates the staged copy,
+then atomically publishes it. Existing installs and integration files are
+refused unless `--replace` is explicit; replacements retain timestamped
+backups. It installs the desktop launcher, application icon, X11 tray-daemon
+autostart entry, Dolphin ServiceMenus, and Nautilus script. `AppRun` remains
+the stable launcher so `APPDIR`, private libraries, and
+`ENTROPY_INSTALL_ROOT` are always established.
+
 ---
 
 ## 2. Directory Layout Inside AppDir / Installation Root

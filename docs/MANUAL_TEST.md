@@ -4,11 +4,11 @@ Entropy's global selection and drag triggers are X11-only. Wayland intentionally
 
 ## Prerequisites
 
-1. Build the application: `cargo build --bin entropy`.
-2. In Dolphin, enable accessibility: **Settings → Configure Dolphin → Interface → Enable accessibility** (wording varies by Dolphin version), then restart Dolphin.
+1. Install the verified AppDir with `python3 scripts/install-user.py --appdir dist-native/io.entropy.Entropy.AppDir` or build `cargo build --bin entropy` for development.
+2. In Dolphin, enable accessibility only if testing the optional selection-hold trigger; the drag destination does not depend on AT-SPI.
 3. Ensure the session is X11: `echo "$XDG_SESSION_TYPE"` must print `x11`.
-4. Start the daemon: `target/debug/entropy --daemon`.
-5. Confirm the tray reports **Global wheel triggers active**. If it reports Wayland unavailable or accessibility unavailable, use the ServiceMenu fallback instead.
+4. Start the installed daemon with `~/.local/share/entropy/app/AppRun --daemon` (or `target/debug/entropy --daemon` for development).
+5. Confirm the tray reports **Global wheel triggers active**.
 
 The daemon never reads `/dev/input`, requires no root access, and does not use clipboard contents. It observes modifier/button state through X11 and resolves selected files through AT-SPI only while a Dolphin window is active.
 
@@ -81,11 +81,13 @@ The selection script covers select-hold, short-tap cancellation, Ctrl+C cancella
 
 ## ServiceMenu fallback
 
-Install integrations:
+Install integrations as part of the native user install:
 
 ```bash
-target/debug/entropy --install-service-menus
+python3 scripts/install-user.py --appdir dist-native/io.entropy.Entropy.AppDir
 ```
+
+For a development binary only, run `target/debug/entropy --install-service-menus`.
 
 In Dolphin, select local files and open **Actions → Entropy**. The overlay receives explicit paths from Dolphin and does not depend on AT-SPI selection resolution.
 
