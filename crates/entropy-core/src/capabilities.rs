@@ -664,6 +664,13 @@ pub fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
                     description: "Convert to MP3 audio",
                 },
                 WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Aac),
+                    label: "M4A",
+                    icon: "audio-x-generic-symbolic",
+                    loss: LossClass::Lossy,
+                    description: "Convert to M4A (AAC) audio",
+                },
+                WheelItem {
                     action: WheelAction::Convert(ConvertFormat::Wav),
                     label: "WAV",
                     icon: "audio-x-generic-symbolic",
@@ -692,11 +699,18 @@ pub fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
                     description: "Convert to high-efficiency Opus",
                 },
                 WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Aac),
-                    label: "AAC",
+                    action: WheelAction::Convert(ConvertFormat::Aiff),
+                    label: "AIFF",
+                    icon: "audio-x-generic-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert to uncompressed AIFF",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Wma),
+                    label: "WMA",
                     icon: "audio-x-generic-symbolic",
                     loss: LossClass::Lossy,
-                    description: "Convert to AAC audio",
+                    description: "Convert to Windows Media Audio",
                 },
             ],
             FileKind::Pdf => vec![
@@ -1443,10 +1457,15 @@ mod tests {
 
         let aud = make_file(FileKind::Audio);
         let aud_items = conversion_wheel_items(&[aud]);
+        assert_eq!(aud_items.len(), 8);
         assert!(aud_items.iter().any(|i| i.label == "MP3"));
-        assert!(aud_items.iter().any(|i| i.label == "FLAC"));
+        assert!(aud_items.iter().any(|i| i.label == "M4A"));
         assert!(aud_items.iter().any(|i| i.label == "WAV"));
-
+        assert!(aud_items.iter().any(|i| i.label == "FLAC"));
+        assert!(aud_items.iter().any(|i| i.label == "OGG"));
+        assert!(aud_items.iter().any(|i| i.label == "Opus"));
+        assert!(aud_items.iter().any(|i| i.label == "AIFF"));
+        assert!(aud_items.iter().any(|i| i.label == "WMA"));
         let pdf = make_file(FileKind::Pdf);
         let pdf_items = conversion_wheel_items(&[pdf]);
         assert!(pdf_items.iter().any(|i| i.label == "Render PNG"));

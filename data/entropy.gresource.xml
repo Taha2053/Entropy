@@ -33,6 +33,7 @@
     <file alias="entropy-undo-symbolic.svg">icons/ui/undo-symbolic.svg</file>
     <file alias="entropy-wheel-symbolic.svg">icons/ui/wheel-symbolic.svg</file>
     <file alias="entropy-format-aac-symbolic.svg">icons/format/format-aac-symbolic.svg</file>
+    <file alias="entropy-format-aiff-symbolic.svg">icons/format/format-aiff-symbolic.svg</file>
     <file alias="entropy-format-avif-symbolic.svg">icons/format/format-avif-symbolic.svg</file>
     <file alias="entropy-format-bmp-symbolic.svg">icons/format/format-bmp-symbolic.svg</file>
     <file alias="entropy-format-flac-symbolic.svg">icons/format/format-flac-symbolic.svg</file>
@@ -50,6 +51,8 @@
     <file alias="entropy-format-wav-symbolic.svg">icons/format/format-wav-symbolic.svg</file>
     <file alias="entropy-format-webm-symbolic.svg">icons/format/format-webm-symbolic.svg</file>
     <file alias="entropy-format-webp-symbolic.svg">icons/format/format-webp-symbolic.svg</file>
+    <file alias="entropy-format-m4a-symbolic.svg">icons/format/format-m4a-symbolic.svg</file>
+    <file alias="entropy-format-wma-symbolic.svg">icons/format/format-wma-symbolic.svg</file>
     <file alias="entropy-mute-symbolic.svg">icons/format/mute-symbolic.svg</file>
   </gresource>
   <gresource prefix="/io/entropy/Entropy/icons/scalable/apps">

@@ -802,7 +802,9 @@ fn format_icon_name(format: ConvertFormat) -> &'static str {
         ConvertFormat::Wav => "entropy-format-wav-symbolic",
         ConvertFormat::Ogg => "entropy-format-ogg-symbolic",
         ConvertFormat::Opus => "entropy-format-opus-symbolic",
-        ConvertFormat::Aac => "entropy-format-aac-symbolic",
+        ConvertFormat::Aac => "entropy-format-m4a-symbolic",
+        ConvertFormat::Aiff => "entropy-format-aiff-symbolic",
+        ConvertFormat::Wma => "entropy-format-wma-symbolic",
     }
 }
 

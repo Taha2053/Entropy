@@ -164,6 +164,24 @@ fn detect_with_metadata(
         });
     }
 
+    if is_aiff(&header) {
+        return Ok(DetectedFile {
+            path: path.to_path_buf(),
+            kind: FileKind::Audio,
+            mime: "audio/x-aiff".to_owned(),
+            size,
+        });
+    }
+
+    if is_wma(&header) {
+        return Ok(DetectedFile {
+            path: path.to_path_buf(),
+            kind: FileKind::Audio,
+            mime: "audio/x-ms-wma".to_owned(),
+            size,
+        });
+    }
+
     if let Some(inferred) = infer::get(&header) {
         let mime_str = inferred.mime_type();
         let kind = mime_to_kind(mime_str);
@@ -238,6 +256,21 @@ fn is_heic(buf: &[u8]) -> bool {
         &buf[8..12],
         b"heic" | b"heix" | b"heim" | b"heis" | b"mif1" | b"msf1" | b"heif"
     )
+}
+
+/// Returns `true` if `buf` starts with AIFF container magic bytes.
+fn is_aiff(buf: &[u8]) -> bool {
+    buf.len() >= 12
+        && buf.starts_with(b"FORM")
+        && (&buf[8..12] == b"AIFF" || &buf[8..12] == b"AIFC")
+}
+
+/// Returns `true` if `buf` starts with ASF/WMA GUID header.
+fn is_wma(buf: &[u8]) -> bool {
+    buf.starts_with(&[
+        0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE,
+        0x6C,
+    ])
 }
 
 /// Map a MIME type string to a [`FileKind`].
@@ -724,5 +757,30 @@ mod tests {
         let det = detect_file(&p).unwrap();
         assert_eq!(det.kind, FileKind::Image);
         assert_eq!(det.mime, "image/heic");
+    }
+    #[test]
+    fn detect_aiff_by_content() {
+        let dir = TempDir::new().unwrap();
+        let mut aiff_bytes = vec![0u8; 16];
+        aiff_bytes[0..4].copy_from_slice(b"FORM");
+        aiff_bytes[8..12].copy_from_slice(b"AIFF");
+        let p = write_file(dir.path(), "track.bin", &aiff_bytes);
+        let det = detect_file(&p).unwrap();
+        assert_eq!(det.kind, FileKind::Audio);
+        assert_eq!(det.mime, "audio/x-aiff");
+    }
+
+    #[test]
+    fn detect_wma_by_content() {
+        let dir = TempDir::new().unwrap();
+        let mut asf_bytes = vec![0u8; 32];
+        asf_bytes[0..16].copy_from_slice(&[
+            0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
+            0xCE, 0x6C,
+        ]);
+        let p = write_file(dir.path(), "song.dat", &asf_bytes);
+        let det = detect_file(&p).unwrap();
+        assert_eq!(det.kind, FileKind::Audio);
+        assert_eq!(det.mime, "audio/x-ms-wma");
     }
 }

@@ -132,15 +132,17 @@ fn populate_formats(combo: &Choice, kind: FileKind) {
         FileKind::Audio => {
             for (id, label) in [
                 ("mp3", "MP3"),
+                ("m4a", "M4A"),
                 ("wav", "WAV"),
                 ("flac", "FLAC"),
-                ("ogg", "Ogg Vorbis"),
+                ("ogg", "OGG"),
                 ("opus", "Opus"),
-                ("aac", "AAC"),
+                ("aiff", "AIFF"),
+                ("wma", "WMA"),
             ] {
                 add_format(combo, id, label);
             }
-            combo.set_active_id("opus");
+            combo.set_active_id("mp3");
         }
         FileKind::Pdf => {
             add_format(combo, "png", "PNG pages");
@@ -168,7 +170,9 @@ fn selected_format(combo: &Choice) -> Result<ConvertFormat, String> {
         Some("flac") => Ok(ConvertFormat::Flac),
         Some("ogg") => Ok(ConvertFormat::Ogg),
         Some("opus") => Ok(ConvertFormat::Opus),
-        Some("aac") => Ok(ConvertFormat::Aac),
+        Some("m4a") | Some("aac") => Ok(ConvertFormat::Aac),
+        Some("aiff") => Ok(ConvertFormat::Aiff),
+        Some("wma") => Ok(ConvertFormat::Wma),
         Some("gif") => Ok(ConvertFormat::Gif),
         Some("pdf") => Ok(ConvertFormat::Pdf),
         _ => Err("Choose an output format".into()),

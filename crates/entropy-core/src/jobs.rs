@@ -120,6 +120,8 @@ pub enum ConvertFormat {
     Wav,
     Opus,
     Aac,
+    Aiff,
+    Wma,
     Gif,
     Pdf,
 }
@@ -129,7 +131,14 @@ impl ConvertFormat {
     pub fn is_audio(&self) -> bool {
         matches!(
             self,
-            Self::Mp3 | Self::Flac | Self::Ogg | Self::Wav | Self::Opus | Self::Aac
+            Self::Mp3
+                | Self::Flac
+                | Self::Ogg
+                | Self::Wav
+                | Self::Opus
+                | Self::Aac
+                | Self::Aiff
+                | Self::Wma
         )
     }
 

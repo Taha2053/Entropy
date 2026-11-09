@@ -275,7 +275,9 @@ fn format_to_extension(fmt: ConvertFormat) -> &'static str {
         ConvertFormat::Ogg => "ogg",
         ConvertFormat::Wav => "wav",
         ConvertFormat::Opus => "opus",
-        ConvertFormat::Aac => "aac",
+        ConvertFormat::Aac => "m4a",
+        ConvertFormat::Aiff => "aiff",
+        ConvertFormat::Wma => "wma",
         ConvertFormat::Gif => "gif",
         ConvertFormat::Pdf => "pdf",
     }

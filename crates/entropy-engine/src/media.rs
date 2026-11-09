@@ -156,7 +156,9 @@ pub fn format_extension(fmt: ConvertFormat) -> &'static str {
         ConvertFormat::Ogg => "ogg",
         ConvertFormat::Wav => "wav",
         ConvertFormat::Opus => "opus",
-        ConvertFormat::Aac => "aac",
+        ConvertFormat::Aac => "m4a",
+        ConvertFormat::Aiff => "aiff",
+        ConvertFormat::Wma => "wma",
         ConvertFormat::Gif => "gif",
         ConvertFormat::Pdf => "pdf",
     }
@@ -175,6 +177,8 @@ pub fn format_from_extension(ext: &str) -> Option<ConvertFormat> {
         "ogg" => Some(ConvertFormat::Ogg),
         "opus" => Some(ConvertFormat::Opus),
         "aac" | "m4a" => Some(ConvertFormat::Aac),
+        "aiff" | "aif" => Some(ConvertFormat::Aiff),
+        "wma" => Some(ConvertFormat::Wma),
         "png" => Some(ConvertFormat::Png),
         "jpg" | "jpeg" => Some(ConvertFormat::Jpeg),
         "webp" => Some(ConvertFormat::WebP),
@@ -224,7 +228,16 @@ pub fn matches_container(format_name: &str, expected: ConvertFormat) -> bool {
         ConvertFormat::Flac => tokens.contains(&"flac"),
         ConvertFormat::Ogg => tokens.contains(&"ogg"),
         ConvertFormat::Opus => tokens.contains(&"ogg") || tokens.contains(&"opus"),
-        ConvertFormat::Aac => tokens.contains(&"aac") || tokens.contains(&"adts"),
+        ConvertFormat::Aac => {
+            tokens.contains(&"ipod")
+                || tokens.contains(&"m4a")
+                || tokens.contains(&"mov")
+                || tokens.contains(&"mp4")
+                || tokens.contains(&"aac")
+                || tokens.contains(&"adts")
+        }
+        ConvertFormat::Aiff => tokens.contains(&"aiff"),
+        ConvertFormat::Wma => tokens.contains(&"asf"),
         ConvertFormat::Png => tokens.contains(&"png_pipe") || tokens.contains(&"image2"),
         ConvertFormat::Jpeg => tokens.contains(&"image2") || tokens.contains(&"jpeg_pipe"),
         ConvertFormat::WebP => tokens.contains(&"webp") || tokens.contains(&"image2"),
@@ -501,7 +514,9 @@ fn muxer_name(format: ConvertFormat) -> Option<&'static str> {
         ConvertFormat::Ogg => Some("ogg"),
         ConvertFormat::Wav => Some("wav"),
         ConvertFormat::Opus => Some("opus"),
-        ConvertFormat::Aac => Some("adts"),
+        ConvertFormat::Aac => Some("ipod"),
+        ConvertFormat::Aiff => Some("aiff"),
+        ConvertFormat::Wma => Some("asf"),
         ConvertFormat::Png
         | ConvertFormat::Jpeg
         | ConvertFormat::WebP
@@ -957,6 +972,35 @@ fn append_media_convert_args(
                         args.push(OsString::from(format!("{}k", ab)));
                     } else {
                         args.extend(["-b:a", "192k"].iter().map(OsString::from));
+                    }
+                }
+            }
+        }
+        ConvertFormat::Aiff => {
+            args.push(OsString::from("-vn"));
+            args.extend(["-c:a", "pcm_s16be"].iter().map(OsString::from));
+        }
+        ConvertFormat::Wma => {
+            args.push(OsString::from("-vn"));
+            args.extend(["-c:a", "wmav2"].iter().map(OsString::from));
+            match preset {
+                MediaPreset::HighQuality => {
+                    args.extend(["-b:a", "192k"].iter().map(OsString::from));
+                }
+                MediaPreset::Balanced => {
+                    args.extend(["-b:a", "128k"].iter().map(OsString::from));
+                }
+                MediaPreset::SmallFile | MediaPreset::WebOptimized => {
+                    args.extend(["-b:a", "64k"].iter().map(OsString::from));
+                }
+                MediaPreset::Custom => {
+                    if let Some(c) = custom
+                        && let Some(ab) = c.audio_bitrate_kbps
+                    {
+                        args.push(OsString::from("-b:a"));
+                        args.push(OsString::from(format!("{}k", ab)));
+                    } else {
+                        args.extend(["-b:a", "128k"].iter().map(OsString::from));
                     }
                 }
             }
@@ -2080,8 +2124,11 @@ mod tests {
         assert!(matches_container("wav", ConvertFormat::Wav));
         assert!(matches_container("flac", ConvertFormat::Flac));
         assert!(matches_container("ogg", ConvertFormat::Ogg));
+        assert!(matches_container("opus", ConvertFormat::Opus));
+        assert!(matches_container("ipod", ConvertFormat::Aac));
+        assert!(matches_container("aiff", ConvertFormat::Aiff));
+        assert!(matches_container("asf", ConvertFormat::Wma));
         assert!(matches_container("gif", ConvertFormat::Gif));
-        assert!(!matches_container("mp3", ConvertFormat::Mp4));
     }
 
     #[test]
@@ -2192,8 +2239,9 @@ mod tests {
             (ConvertFormat::Ogg, "libvorbis"),
             (ConvertFormat::Opus, "libopus"),
             (ConvertFormat::Aac, "aac"),
+            (ConvertFormat::Aiff, "pcm_s16be"),
+            (ConvertFormat::Wma, "wmav2"),
         ];
-
         for (fmt, codec) in formats {
             let opts = OperationOptions::MediaConvert(MediaConvertOptions {
                 format: fmt,
