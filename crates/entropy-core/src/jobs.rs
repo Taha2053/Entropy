@@ -112,8 +112,11 @@ pub enum ConvertFormat {
     Tiff,
     Bmp,
     Mp4,
+    Mov,
     Mkv,
     Webm,
+    Avi,
+    Wmv,
     Mp3,
     Flac,
     Ogg,
@@ -144,7 +147,10 @@ impl ConvertFormat {
 
     /// Return true if the format is a video or animated media format.
     pub fn is_video(&self) -> bool {
-        matches!(self, Self::Mp4 | Self::Mkv | Self::Webm | Self::Gif)
+        matches!(
+            self,
+            Self::Mp4 | Self::Mov | Self::Mkv | Self::Webm | Self::Avi | Self::Wmv | Self::Gif
+        )
     }
 
     /// Return true if the format is an audio or video media format.

@@ -620,11 +620,11 @@ pub fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
                     description: "Convert to MP4 (H.264/AAC)",
                 },
                 WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Webm),
-                    label: "WebM",
+                    action: WheelAction::Convert(ConvertFormat::Mov),
+                    label: "MOV",
                     icon: "video-x-generic-symbolic",
                     loss: LossClass::Configurable,
-                    description: "Convert to WebM (VP9/Opus)",
+                    description: "Convert to QuickTime MOV",
                 },
                 WheelItem {
                     action: WheelAction::Convert(ConvertFormat::Mkv),
@@ -634,25 +634,39 @@ pub fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
                     description: "Convert to Matroska MKV",
                 },
                 WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Webm),
+                    label: "WebM",
+                    icon: "video-x-generic-symbolic",
+                    loss: LossClass::Configurable,
+                    description: "Convert to WebM (VP9/Opus)",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Avi),
+                    label: "AVI",
+                    icon: "video-x-generic-symbolic",
+                    loss: LossClass::Configurable,
+                    description: "Convert to AVI (MPEG-4/MP3)",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Wmv),
+                    label: "WMV",
+                    icon: "video-x-generic-symbolic",
+                    loss: LossClass::Lossy,
+                    description: "Convert to Windows Media Video",
+                },
+                WheelItem {
                     action: WheelAction::Convert(ConvertFormat::Gif),
                     label: "GIF",
                     icon: "image-x-generic-symbolic",
                     loss: LossClass::Lossy,
-                    description: "Convert video to animated GIF",
+                    description: "Convert to animated GIF",
                 },
                 WheelItem {
                     action: WheelAction::Convert(ConvertFormat::Mp3),
-                    label: "Extract MP3",
+                    label: "MP3",
                     icon: "audio-x-generic-symbolic",
                     loss: LossClass::Lossy,
-                    description: "Extract audio stream to MP3",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Wav),
-                    label: "Extract WAV",
-                    icon: "audio-x-generic-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Extract audio stream to lossless WAV",
+                    description: "Export audio stream to MP3",
                 },
             ],
             FileKind::Audio => vec![
@@ -1450,10 +1464,15 @@ mod tests {
 
         let vid = make_file(FileKind::Video);
         let vid_items = conversion_wheel_items(&[vid]);
+        assert_eq!(vid_items.len(), 8);
         assert!(vid_items.iter().any(|i| i.label == "MP4"));
+        assert!(vid_items.iter().any(|i| i.label == "MOV"));
+        assert!(vid_items.iter().any(|i| i.label == "MKV"));
         assert!(vid_items.iter().any(|i| i.label == "WebM"));
+        assert!(vid_items.iter().any(|i| i.label == "AVI"));
+        assert!(vid_items.iter().any(|i| i.label == "WMV"));
         assert!(vid_items.iter().any(|i| i.label == "GIF"));
-        assert!(vid_items.iter().any(|i| i.label == "Extract MP3"));
+        assert!(vid_items.iter().any(|i| i.label == "MP3"));
 
         let aud = make_file(FileKind::Audio);
         let aud_items = conversion_wheel_items(&[aud]);

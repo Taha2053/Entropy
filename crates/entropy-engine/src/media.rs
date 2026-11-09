@@ -149,8 +149,11 @@ pub fn format_extension(fmt: ConvertFormat) -> &'static str {
         ConvertFormat::Tiff => "tiff",
         ConvertFormat::Bmp => "bmp",
         ConvertFormat::Mp4 => "mp4",
+        ConvertFormat::Mov => "mov",
         ConvertFormat::Mkv => "mkv",
         ConvertFormat::Webm => "webm",
+        ConvertFormat::Avi => "avi",
+        ConvertFormat::Wmv => "wmv",
         ConvertFormat::Mp3 => "mp3",
         ConvertFormat::Flac => "flac",
         ConvertFormat::Ogg => "ogg",
@@ -168,8 +171,11 @@ pub fn format_extension(fmt: ConvertFormat) -> &'static str {
 pub fn format_from_extension(ext: &str) -> Option<ConvertFormat> {
     match ext.to_ascii_lowercase().as_str() {
         "mp4" | "m4v" => Some(ConvertFormat::Mp4),
+        "mov" | "qt" => Some(ConvertFormat::Mov),
         "mkv" => Some(ConvertFormat::Mkv),
         "webm" => Some(ConvertFormat::Webm),
+        "avi" => Some(ConvertFormat::Avi),
+        "wmv" => Some(ConvertFormat::Wmv),
         "gif" => Some(ConvertFormat::Gif),
         "mp3" => Some(ConvertFormat::Mp3),
         "wav" => Some(ConvertFormat::Wav),
@@ -215,6 +221,12 @@ pub fn matches_container(format_name: &str, expected: ConvertFormat) -> bool {
                 || tokens.contains(&"m4a")
                 || tokens.contains(&"3gp")
         }
+        ConvertFormat::Mov => {
+            tokens.contains(&"mov")
+                || tokens.contains(&"mp4")
+                || tokens.contains(&"m4a")
+                || tokens.contains(&"3gp")
+        }
         ConvertFormat::Mkv => tokens.contains(&"matroska"),
         ConvertFormat::Webm => {
             tokens.contains(&"webm")
@@ -222,6 +234,8 @@ pub fn matches_container(format_name: &str, expected: ConvertFormat) -> bool {
                 || lower.contains("webm")
                 || lower.contains("matroska")
         }
+        ConvertFormat::Avi => tokens.contains(&"avi"),
+        ConvertFormat::Wmv => tokens.contains(&"asf"),
         ConvertFormat::Gif => tokens.contains(&"gif"),
         ConvertFormat::Mp3 => tokens.contains(&"mp3"),
         ConvertFormat::Wav => tokens.contains(&"wav"),
@@ -506,8 +520,11 @@ pub fn build_ffmpeg_args(ctx: &FfmpegArgContext) -> Result<Vec<OsString>, JobErr
 fn muxer_name(format: ConvertFormat) -> Option<&'static str> {
     match format {
         ConvertFormat::Mp4 => Some("mp4"),
+        ConvertFormat::Mov => Some("mov"),
         ConvertFormat::Mkv => Some("matroska"),
         ConvertFormat::Webm => Some("webm"),
+        ConvertFormat::Avi => Some("avi"),
+        ConvertFormat::Wmv => Some("asf"),
         ConvertFormat::Gif => Some("gif"),
         ConvertFormat::Mp3 => Some("mp3"),
         ConvertFormat::Flac => Some("flac"),
@@ -558,7 +575,7 @@ fn append_media_convert_args(
     }
 
     match format {
-        ConvertFormat::Mp4 => {
+        ConvertFormat::Mp4 | ConvertFormat::Mov => {
             args.extend(["-c:v", "libx264"].iter().map(OsString::from));
             match preset {
                 MediaPreset::HighQuality => {
@@ -777,6 +794,156 @@ fn append_media_convert_args(
                         }
                         if probe.has_audio() {
                             args.extend(["-c:a", "libopus"].iter().map(OsString::from));
+                            if let Some(ab) = c.audio_bitrate_kbps {
+                                args.push(OsString::from("-b:a"));
+                                args.push(OsString::from(format!("{}k", ab)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ConvertFormat::Avi => {
+            args.extend(["-c:v", "mpeg4"].iter().map(OsString::from));
+            match preset {
+                MediaPreset::HighQuality => {
+                    args.extend(
+                        ["-q:v", "2", "-pix_fmt", "yuv420p"]
+                            .iter()
+                            .map(OsString::from),
+                    );
+                    if probe.has_audio() {
+                        args.extend(
+                            ["-c:a", "libmp3lame", "-b:a", "256k"]
+                                .iter()
+                                .map(OsString::from),
+                        );
+                    }
+                }
+                MediaPreset::Balanced => {
+                    args.extend(
+                        ["-q:v", "4", "-pix_fmt", "yuv420p"]
+                            .iter()
+                            .map(OsString::from),
+                    );
+                    if probe.has_audio() {
+                        args.extend(
+                            ["-c:a", "libmp3lame", "-b:a", "192k"]
+                                .iter()
+                                .map(OsString::from),
+                        );
+                    }
+                }
+                MediaPreset::SmallFile => {
+                    args.extend(
+                        ["-q:v", "7", "-pix_fmt", "yuv420p"]
+                            .iter()
+                            .map(OsString::from),
+                    );
+                    if probe.has_audio() {
+                        args.extend(
+                            ["-c:a", "libmp3lame", "-b:a", "128k"]
+                                .iter()
+                                .map(OsString::from),
+                        );
+                    }
+                }
+                MediaPreset::WebOptimized => {
+                    args.extend(
+                        ["-q:v", "5", "-pix_fmt", "yuv420p"]
+                            .iter()
+                            .map(OsString::from),
+                    );
+                    if probe.has_audio() {
+                        args.extend(
+                            ["-c:a", "libmp3lame", "-b:a", "128k"]
+                                .iter()
+                                .map(OsString::from),
+                        );
+                    }
+                }
+                MediaPreset::Custom => {
+                    args.extend(["-pix_fmt", "yuv420p"].iter().map(OsString::from));
+                    if let Some(c) = custom {
+                        if let Some(vb) = c.video_bitrate_kbps {
+                            args.push(OsString::from("-b:v"));
+                            args.push(OsString::from(format!("{}k", vb)));
+                        } else {
+                            args.extend(["-q:v", "4"].iter().map(OsString::from));
+                        }
+                        if let (Some(w), Some(h)) = (c.width, c.height) {
+                            args.push(OsString::from("-vf"));
+                            args.push(OsString::from(format!("scale={}:{}", w, h)));
+                        }
+                        if probe.has_audio() {
+                            args.extend(["-c:a", "libmp3lame"].iter().map(OsString::from));
+                            if let Some(ab) = c.audio_bitrate_kbps {
+                                args.push(OsString::from("-b:a"));
+                                args.push(OsString::from(format!("{}k", ab)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ConvertFormat::Wmv => {
+            args.extend(["-c:v", "wmv2"].iter().map(OsString::from));
+            match preset {
+                MediaPreset::HighQuality => {
+                    args.extend(
+                        ["-b:v", "2500k", "-pix_fmt", "yuv420p"]
+                            .iter()
+                            .map(OsString::from),
+                    );
+                    if probe.has_audio() {
+                        args.extend(["-c:a", "wmav2", "-b:a", "192k"].iter().map(OsString::from));
+                    }
+                }
+                MediaPreset::Balanced => {
+                    args.extend(
+                        ["-b:v", "1500k", "-pix_fmt", "yuv420p"]
+                            .iter()
+                            .map(OsString::from),
+                    );
+                    if probe.has_audio() {
+                        args.extend(["-c:a", "wmav2", "-b:a", "128k"].iter().map(OsString::from));
+                    }
+                }
+                MediaPreset::SmallFile => {
+                    args.extend(
+                        ["-b:v", "800k", "-pix_fmt", "yuv420p"]
+                            .iter()
+                            .map(OsString::from),
+                    );
+                    if probe.has_audio() {
+                        args.extend(["-c:a", "wmav2", "-b:a", "64k"].iter().map(OsString::from));
+                    }
+                }
+                MediaPreset::WebOptimized => {
+                    args.extend(
+                        ["-b:v", "1000k", "-pix_fmt", "yuv420p"]
+                            .iter()
+                            .map(OsString::from),
+                    );
+                    if probe.has_audio() {
+                        args.extend(["-c:a", "wmav2", "-b:a", "96k"].iter().map(OsString::from));
+                    }
+                }
+                MediaPreset::Custom => {
+                    args.extend(["-pix_fmt", "yuv420p"].iter().map(OsString::from));
+                    if let Some(c) = custom {
+                        if let Some(vb) = c.video_bitrate_kbps {
+                            args.push(OsString::from("-b:v"));
+                            args.push(OsString::from(format!("{}k", vb)));
+                        } else {
+                            args.extend(["-b:v", "1500k"].iter().map(OsString::from));
+                        }
+                        if let (Some(w), Some(h)) = (c.width, c.height) {
+                            args.push(OsString::from("-vf"));
+                            args.push(OsString::from(format!("scale={}:{}", w, h)));
+                        }
+                        if probe.has_audio() {
+                            args.extend(["-c:a", "wmav2"].iter().map(OsString::from));
                             if let Some(ab) = c.audio_bitrate_kbps {
                                 args.push(OsString::from("-b:a"));
                                 args.push(OsString::from(format!("{}k", ab)));
@@ -2128,7 +2295,51 @@ mod tests {
         assert!(matches_container("ipod", ConvertFormat::Aac));
         assert!(matches_container("aiff", ConvertFormat::Aiff));
         assert!(matches_container("asf", ConvertFormat::Wma));
+        assert!(matches_container(
+            "mov,mp4,m4a,3gp,3g2,mj2",
+            ConvertFormat::Mov
+        ));
+        assert!(matches_container("avi", ConvertFormat::Avi));
+        assert!(matches_container("asf", ConvertFormat::Wmv));
         assert!(matches_container("gif", ConvertFormat::Gif));
+    }
+
+    #[test]
+    fn test_build_ffmpeg_args_avi_and_wmv() {
+        let input = Path::new("/test/video.mp4");
+        let stage_avi = Path::new("/test/.stage.avi");
+        let stage_wmv = Path::new("/test/.stage.wmv");
+        let probe = make_test_probe(true, true, "mp4", Some(10.0));
+
+        let ctx_avi = FfmpegArgContext {
+            input_path: input,
+            staging_path: stage_avi,
+            options: &OperationOptions::MediaConvert(MediaConvertOptions {
+                format: ConvertFormat::Avi,
+                preset: MediaPreset::Balanced,
+                custom: None,
+            }),
+            input_probe: &probe,
+            target_format: Some(ConvertFormat::Avi),
+        };
+        let args_avi = build_ffmpeg_args(&ctx_avi).expect("avi args build ok");
+        assert!(args_avi.contains(&OsString::from("mpeg4")));
+        assert!(args_avi.contains(&OsString::from("libmp3lame")));
+
+        let ctx_wmv = FfmpegArgContext {
+            input_path: input,
+            staging_path: stage_wmv,
+            options: &OperationOptions::MediaConvert(MediaConvertOptions {
+                format: ConvertFormat::Wmv,
+                preset: MediaPreset::Balanced,
+                custom: None,
+            }),
+            input_probe: &probe,
+            target_format: Some(ConvertFormat::Wmv),
+        };
+        let args_wmv = build_ffmpeg_args(&ctx_wmv).expect("wmv args build ok");
+        assert!(args_wmv.contains(&OsString::from("wmv2")));
+        assert!(args_wmv.contains(&OsString::from("wmav2")));
     }
 
     #[test]

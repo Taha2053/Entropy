@@ -171,6 +171,60 @@ async fn real_ffmpeg_video_audio_and_trim_outputs_validate() {
         )
         .await;
     assert_completed(&m4a);
+
+    let mov = backend
+        .execute(
+            JobRequest {
+                id: JobId::new(),
+                operation: OperationId::Convert,
+                inputs: vec![source.clone()],
+                output: output(temp.path(), "_mov"),
+                options: OperationOptions::MediaConvert(MediaConvertOptions {
+                    format: ConvertFormat::Mov,
+                    preset: MediaPreset::Balanced,
+                    custom: None,
+                }),
+            },
+            context(),
+        )
+        .await;
+    assert_completed(&mov);
+
+    let avi = backend
+        .execute(
+            JobRequest {
+                id: JobId::new(),
+                operation: OperationId::Convert,
+                inputs: vec![source.clone()],
+                output: output(temp.path(), "_avi"),
+                options: OperationOptions::MediaConvert(MediaConvertOptions {
+                    format: ConvertFormat::Avi,
+                    preset: MediaPreset::Balanced,
+                    custom: None,
+                }),
+            },
+            context(),
+        )
+        .await;
+    assert_completed(&avi);
+
+    let wmv = backend
+        .execute(
+            JobRequest {
+                id: JobId::new(),
+                operation: OperationId::Convert,
+                inputs: vec![source.clone()],
+                output: output(temp.path(), "_wmv"),
+                options: OperationOptions::MediaConvert(MediaConvertOptions {
+                    format: ConvertFormat::Wmv,
+                    preset: MediaPreset::Balanced,
+                    custom: None,
+                }),
+            },
+            context(),
+        )
+        .await;
+    assert_completed(&wmv);
     let trimmed = backend
         .execute(
             JobRequest {

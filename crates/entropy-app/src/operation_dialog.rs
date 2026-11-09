@@ -121,9 +121,13 @@ fn populate_formats(combo: &Choice, kind: FileKind) {
         FileKind::Video => {
             for (id, label) in [
                 ("mp4", "MP4"),
+                ("mov", "QuickTime MOV"),
                 ("mkv", "Matroska"),
                 ("webm", "WebM"),
+                ("avi", "AVI"),
+                ("wmv", "WMV"),
                 ("gif", "GIF"),
+                ("mp3", "Extract MP3"),
             ] {
                 add_format(combo, id, label);
             }
@@ -163,8 +167,11 @@ fn selected_format(combo: &Choice) -> Result<ConvertFormat, String> {
         Some("tiff") => Ok(ConvertFormat::Tiff),
         Some("bmp") => Ok(ConvertFormat::Bmp),
         Some("mp4") => Ok(ConvertFormat::Mp4),
+        Some("mov") | Some("qt") => Ok(ConvertFormat::Mov),
         Some("mkv") => Ok(ConvertFormat::Mkv),
         Some("webm") => Ok(ConvertFormat::Webm),
+        Some("avi") => Ok(ConvertFormat::Avi),
+        Some("wmv") => Ok(ConvertFormat::Wmv),
         Some("mp3") => Ok(ConvertFormat::Mp3),
         Some("wav") => Ok(ConvertFormat::Wav),
         Some("flac") => Ok(ConvertFormat::Flac),

@@ -1212,8 +1212,12 @@ fn is_image_path(path: &Path) -> bool {
             ext_lower.as_str(),
             "pdf"
                 | "mp4"
+                | "mov"
+                | "qt"
                 | "mkv"
                 | "webm"
+                | "avi"
+                | "wmv"
                 | "mp3"
                 | "flac"
                 | "ogg"

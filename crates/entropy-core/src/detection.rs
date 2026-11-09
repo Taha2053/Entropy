@@ -182,6 +182,15 @@ fn detect_with_metadata(
         });
     }
 
+    if is_avi(&header) {
+        return Ok(DetectedFile {
+            path: path.to_path_buf(),
+            kind: FileKind::Video,
+            mime: "video/x-msvideo".to_owned(),
+            size,
+        });
+    }
+
     if let Some(inferred) = infer::get(&header) {
         let mime_str = inferred.mime_type();
         let kind = mime_to_kind(mime_str);
@@ -271,6 +280,11 @@ fn is_wma(buf: &[u8]) -> bool {
         0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE,
         0x6C,
     ])
+}
+
+/// Returns `true` if `buf` starts with AVI RIFF magic bytes.
+fn is_avi(buf: &[u8]) -> bool {
+    buf.len() >= 12 && buf.starts_with(b"RIFF") && &buf[8..12] == b"AVI "
 }
 
 /// Map a MIME type string to a [`FileKind`].
@@ -782,5 +796,17 @@ mod tests {
         let det = detect_file(&p).unwrap();
         assert_eq!(det.kind, FileKind::Audio);
         assert_eq!(det.mime, "audio/x-ms-wma");
+    }
+
+    #[test]
+    fn detect_avi_by_content() {
+        let dir = TempDir::new().unwrap();
+        let mut avi_bytes = vec![0u8; 16];
+        avi_bytes[0..4].copy_from_slice(b"RIFF");
+        avi_bytes[8..12].copy_from_slice(b"AVI ");
+        let p = write_file(dir.path(), "clip.bin", &avi_bytes);
+        let det = detect_file(&p).unwrap();
+        assert_eq!(det.kind, FileKind::Video);
+        assert_eq!(det.mime, "video/x-msvideo");
     }
 }
