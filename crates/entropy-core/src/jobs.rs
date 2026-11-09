@@ -107,6 +107,7 @@ pub enum ConvertFormat {
     Png,
     Jpeg,
     WebP,
+    Heic,
     Avif,
     Tiff,
     Bmp,
@@ -146,7 +147,14 @@ impl ConvertFormat {
     pub fn is_image(&self) -> bool {
         matches!(
             self,
-            Self::Png | Self::Jpeg | Self::WebP | Self::Avif | Self::Tiff | Self::Bmp | Self::Gif
+            Self::Png
+                | Self::Jpeg
+                | Self::WebP
+                | Self::Heic
+                | Self::Avif
+                | Self::Tiff
+                | Self::Bmp
+                | Self::Gif
         )
     }
 

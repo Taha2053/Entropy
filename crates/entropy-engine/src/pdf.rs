@@ -241,7 +241,17 @@ fn is_image_path(path: &Path) -> bool {
         let ext_lower = ext.to_ascii_lowercase();
         matches!(
             ext_lower.as_str(),
-            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tiff" | "tif" | "avif"
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "bmp"
+                | "tiff"
+                | "tif"
+                | "avif"
+                | "heic"
+                | "heif"
+                | "svg"
         )
     } else {
         false
@@ -253,6 +263,7 @@ fn format_to_extension(fmt: ConvertFormat) -> &'static str {
         ConvertFormat::Png => "png",
         ConvertFormat::Jpeg => "jpg",
         ConvertFormat::WebP => "webp",
+        ConvertFormat::Heic => "heic",
         ConvertFormat::Avif => "avif",
         ConvertFormat::Tiff => "tiff",
         ConvertFormat::Bmp => "bmp",
@@ -698,7 +709,10 @@ pub fn remove_metadata_doc(doc: &mut Document) -> Result<(), JobError> {
 }
 
 /// Convert multiple image files into a single multi-page PDF document.
-pub fn images_to_pdf(image_paths: &[PathBuf]) -> Result<Document, JobError> {
+pub fn images_to_pdf(
+    image_paths: &[PathBuf],
+    runner: Option<&ProcessRunner>,
+) -> Result<Document, JobError> {
     if image_paths.is_empty() {
         return Err(JobError::InvalidRequest {
             message: "no images provided to convert to PDF".to_string(),
@@ -718,9 +732,7 @@ pub fn images_to_pdf(image_paths: &[PathBuf]) -> Result<Document, JobError> {
                 path: img_path.clone(),
             });
         }
-        let dynamic_img = image::open(img_path).map_err(|e| JobError::InvalidRequest {
-            message: format!("failed to decode image {}: {e}", img_path.display()),
-        })?;
+        let dynamic_img = crate::image_backend::load_image_with_limits(img_path, runner)?;
         let (width, height) = dynamic_img.dimensions();
         let rgb_img = dynamic_img.to_rgb8();
         let raw_bytes = rgb_img.into_raw();
@@ -1729,7 +1741,7 @@ impl PdfBackend {
     ) {
         if options.format == ConvertFormat::Pdf {
             // Images to PDF conversion
-            let mut doc = match images_to_pdf(&request.inputs) {
+            let mut doc = match images_to_pdf(&request.inputs, self.runner.as_deref()) {
                 Ok(d) => d,
                 Err(e) => {
                     errors.push(e);
@@ -2484,6 +2496,40 @@ mod tests {
         let p2_mb = p2_dict.get(b"MediaBox").and_then(Object::as_array).unwrap();
         assert_eq!(p2_mb[2].as_i64().unwrap(), 32);
         assert_eq!(p2_mb[3].as_i64().unwrap(), 24);
+    }
+    #[tokio::test]
+    async fn test_images_to_pdf_conversion_with_svg() {
+        let temp = tempdir().unwrap();
+        let svg_path = temp.path().join("drawing.svg");
+        let svg_data = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+            <rect width="40" height="40" fill="#3157D5"/>
+        </svg>"##;
+        fs::write(&svg_path, svg_data).unwrap();
+
+        let backend = PdfBackend::default();
+        let (ctx, _rx) = make_context();
+
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Convert,
+            inputs: vec![svg_path.clone()],
+            output: make_output_spec(temp.path(), CollisionPolicy::Fail),
+            options: OperationOptions::Convert(ConvertOptions {
+                format: ConvertFormat::Pdf,
+                quality: None,
+            }),
+        };
+
+        assert!(backend.supports(&req));
+        let res = backend.execute(req, ctx).await;
+
+        assert_eq!(res.status, JobStatus::Completed);
+        assert_eq!(res.outputs.len(), 1);
+
+        PdfOutputValidator::new()
+            .with_pages(1)
+            .validate(&res.outputs[0])
+            .unwrap();
     }
 
     #[tokio::test]

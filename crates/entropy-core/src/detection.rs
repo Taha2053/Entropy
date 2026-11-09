@@ -146,6 +146,24 @@ fn detect_with_metadata(
         });
     }
 
+    if is_svg(&header) {
+        return Ok(DetectedFile {
+            path: path.to_path_buf(),
+            kind: FileKind::Image,
+            mime: "image/svg+xml".to_owned(),
+            size,
+        });
+    }
+
+    if is_heic(&header) {
+        return Ok(DetectedFile {
+            path: path.to_path_buf(),
+            kind: FileKind::Image,
+            mime: "image/heic".to_owned(),
+            size,
+        });
+    }
+
     if let Some(inferred) = infer::get(&header) {
         let mime_str = inferred.mime_type();
         let kind = mime_to_kind(mime_str);
@@ -191,6 +209,35 @@ fn read_header(path: &Path) -> Result<Vec<u8>, DetectionError> {
 /// little-endian (`II*\0`) or big-endian (`MM\0*`).
 fn is_tiff(buf: &[u8]) -> bool {
     buf.starts_with(b"II*\0") || buf.starts_with(b"MM\0*")
+}
+
+/// Returns `true` if `buf` represents an SVG document.
+fn is_svg(buf: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(buf) else {
+        return false;
+    };
+    let s_trimmed = s.trim_start();
+    if s_trimmed.starts_with("<svg") {
+        return true;
+    }
+    if s_trimmed.starts_with("<?xml") || s_trimmed.starts_with("<!DOCTYPE") {
+        return s_trimmed.contains("<svg");
+    }
+    false
+}
+
+/// Returns `true` if `buf` starts with ISO BMFF HEIC/HEIF brand signatures.
+fn is_heic(buf: &[u8]) -> bool {
+    if buf.len() < 12 {
+        return false;
+    }
+    if &buf[4..8] != b"ftyp" {
+        return false;
+    }
+    matches!(
+        &buf[8..12],
+        b"heic" | b"heix" | b"heim" | b"heis" | b"mif1" | b"msf1" | b"heif"
+    )
 }
 
 /// Map a MIME type string to a [`FileKind`].
@@ -644,5 +691,38 @@ mod tests {
         let det = detect_file(&link).unwrap();
         assert_eq!(det.kind, FileKind::Image);
         assert_eq!(det.mime, "image/png");
+    }
+    #[test]
+    fn detect_svg_by_content() {
+        let dir = TempDir::new().unwrap();
+        let p1 = write_file(
+            dir.path(),
+            "graphic.dat",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><circle r=\"10\"/></svg>",
+        );
+        let det1 = detect_file(&p1).unwrap();
+        assert_eq!(det1.kind, FileKind::Image);
+        assert_eq!(det1.mime, "image/svg+xml");
+
+        let p2 = write_file(
+            dir.path(),
+            "xml_graphic.dat",
+            b"<?xml version=\"1.0\"?>\n<svg viewBox=\"0 0 100 100\"></svg>",
+        );
+        let det2 = detect_file(&p2).unwrap();
+        assert_eq!(det2.kind, FileKind::Image);
+        assert_eq!(det2.mime, "image/svg+xml");
+    }
+
+    #[test]
+    fn detect_heic_by_content() {
+        let dir = TempDir::new().unwrap();
+        let mut heic_bytes = vec![0u8; 16];
+        heic_bytes[4..8].copy_from_slice(b"ftyp");
+        heic_bytes[8..12].copy_from_slice(b"heic");
+        let p = write_file(dir.path(), "photo.bin", &heic_bytes);
+        let det = detect_file(&p).unwrap();
+        assert_eq!(det.kind, FileKind::Image);
+        assert_eq!(det.mime, "image/heic");
     }
 }

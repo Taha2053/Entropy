@@ -105,11 +105,12 @@ fn populate_formats(combo: &Choice, kind: FileKind) {
     match kind {
         FileKind::Image => {
             for (id, label) in [
+                ("jpeg", "JPG"),
                 ("png", "PNG"),
-                ("jpeg", "JPEG"),
                 ("webp", "WebP"),
-                ("avif", "AVIF"),
+                ("heic", "HEIC"),
                 ("tiff", "TIFF"),
+                ("avif", "AVIF"),
                 ("bmp", "BMP"),
                 ("pdf", "PDF"),
             ] {
@@ -155,6 +156,7 @@ fn selected_format(combo: &Choice) -> Result<ConvertFormat, String> {
         Some("png") => Ok(ConvertFormat::Png),
         Some("jpeg") => Ok(ConvertFormat::Jpeg),
         Some("webp") => Ok(ConvertFormat::WebP),
+        Some("heic") => Ok(ConvertFormat::Heic),
         Some("avif") => Ok(ConvertFormat::Avif),
         Some("tiff") => Ok(ConvertFormat::Tiff),
         Some("bmp") => Ok(ConvertFormat::Bmp),

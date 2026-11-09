@@ -788,6 +788,7 @@ fn format_icon_name(format: ConvertFormat) -> &'static str {
         ConvertFormat::WebP => "entropy-format-webp-symbolic",
         ConvertFormat::Png => "entropy-format-png-symbolic",
         ConvertFormat::Jpeg => "entropy-format-jpeg-symbolic",
+        ConvertFormat::Heic => "entropy-format-heic-symbolic",
         ConvertFormat::Avif => "entropy-format-avif-symbolic",
         ConvertFormat::Tiff => "entropy-format-tiff-symbolic",
         ConvertFormat::Bmp => "entropy-format-bmp-symbolic",

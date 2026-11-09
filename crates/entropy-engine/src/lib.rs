@@ -17,6 +17,7 @@
 pub mod archive;
 pub mod bundle;
 pub mod file_utils;
+pub mod heif;
 pub mod image_backend;
 pub mod media;
 pub mod output;

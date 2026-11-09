@@ -144,6 +144,7 @@ pub fn format_extension(fmt: ConvertFormat) -> &'static str {
         ConvertFormat::Png => "png",
         ConvertFormat::Jpeg => "jpg",
         ConvertFormat::WebP => "webp",
+        ConvertFormat::Heic => "heic",
         ConvertFormat::Avif => "avif",
         ConvertFormat::Tiff => "tiff",
         ConvertFormat::Bmp => "bmp",
@@ -177,8 +178,8 @@ pub fn format_from_extension(ext: &str) -> Option<ConvertFormat> {
         "png" => Some(ConvertFormat::Png),
         "jpg" | "jpeg" => Some(ConvertFormat::Jpeg),
         "webp" => Some(ConvertFormat::WebP),
+        "heic" | "heif" => Some(ConvertFormat::Heic),
         "avif" => Some(ConvertFormat::Avif),
-        "tiff" | "tif" => Some(ConvertFormat::Tiff),
         "bmp" => Some(ConvertFormat::Bmp),
         "pdf" => Some(ConvertFormat::Pdf),
         _ => None,
@@ -504,6 +505,7 @@ fn muxer_name(format: ConvertFormat) -> Option<&'static str> {
         ConvertFormat::Png
         | ConvertFormat::Jpeg
         | ConvertFormat::WebP
+        | ConvertFormat::Heic
         | ConvertFormat::Avif
         | ConvertFormat::Tiff
         | ConvertFormat::Bmp => Some("image2"),

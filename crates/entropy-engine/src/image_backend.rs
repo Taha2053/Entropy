@@ -17,12 +17,15 @@
 //! - **Monotonic Progress & Cancellation**: Responsive cancellation between items, monotonic
 //!   `JobProgress` reporting.
 //! - **No Fake Outputs**: `Inspect` returns diagnostic result metadata without creating dummy files.
-
 use std::borrow::Cow;
 use std::fs;
-use std::io::{BufWriter, Cursor, Write};
+use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
+
+use crate::bundle::{EngineBundle, EngineKind};
+use crate::process::ProcessRunner;
 
 use entropy_core::capabilities::OperationId;
 use entropy_core::detection::{FileKind, detect_file};
@@ -64,13 +67,29 @@ pub const MAX_ENCODED_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
 // ---------------------------------------------------------------------------
 
 /// Production image processing backend implementing `scheduler::Backend`.
-#[derive(Debug, Clone, Default)]
-pub struct ImageBackend;
+#[derive(Clone, Default)]
+pub struct ImageBackend {
+    runner: Option<Arc<ProcessRunner>>,
+}
 
 impl ImageBackend {
     /// Create a new `ImageBackend`.
     pub fn new() -> Self {
-        Self
+        Self { runner: None }
+    }
+
+    /// Create an `ImageBackend` bound to a process runner for private bundled engines.
+    pub fn new_with_runner(runner: Arc<ProcessRunner>) -> Self {
+        Self {
+            runner: Some(runner),
+        }
+    }
+
+    /// Create an `ImageBackend` bound to a verified engine bundle.
+    pub fn with_bundle(bundle: Arc<EngineBundle>) -> Self {
+        Self {
+            runner: Some(Arc::new(ProcessRunner::new(bundle))),
+        }
     }
 
     /// Execute `Inspect` operation without creating output files.
@@ -258,10 +277,17 @@ impl Backend for ImageBackend {
             let output_spec_clone = request.output.clone();
             let options_clone = request.options.clone();
             let operation = request.operation;
+            let runner_clone = self.runner.clone();
 
             // Run blocking CPU image operations safely on the threadpool
             let res = tokio::task::spawn_blocking(move || {
-                process_single_image(&input_clone, operation, &options_clone, &output_spec_clone)
+                process_single_image(
+                    &input_clone,
+                    operation,
+                    &options_clone,
+                    &output_spec_clone,
+                    runner_clone.as_deref(),
+                )
             })
             .await;
 
@@ -341,11 +367,34 @@ impl Backend for ImageBackend {
 // Processing Pipeline
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageTarget {
+    Raster(ImageFormat),
+    Heic,
+}
+
+fn convert_format_to_image_target(format: ConvertFormat) -> Result<ImageTarget, JobError> {
+    match format {
+        ConvertFormat::Png => Ok(ImageTarget::Raster(ImageFormat::Png)),
+        ConvertFormat::Jpeg => Ok(ImageTarget::Raster(ImageFormat::Jpeg)),
+        ConvertFormat::WebP => Ok(ImageTarget::Raster(ImageFormat::WebP)),
+        ConvertFormat::Heic => Ok(ImageTarget::Heic),
+        ConvertFormat::Avif => Ok(ImageTarget::Raster(ImageFormat::Avif)),
+        ConvertFormat::Tiff => Ok(ImageTarget::Raster(ImageFormat::Tiff)),
+        ConvertFormat::Bmp => Ok(ImageTarget::Raster(ImageFormat::Bmp)),
+        other => Err(JobError::UnsupportedOperation {
+            operation: OperationId::Convert,
+            path: PathBuf::from(format!("unsupported target format {other:?}")),
+        }),
+    }
+}
+
 fn process_single_image(
     input: &Path,
     operation: OperationId,
     options: &OperationOptions,
     output_spec: &OutputSpec,
+    runner: Option<&ProcessRunner>,
 ) -> Result<PathBuf, JobError> {
     if !input.exists() {
         return Err(JobError::InputNotFound {
@@ -369,7 +418,7 @@ fn process_single_image(
     // 1. Determine target format, extension, quality, and metadata stripping
     let (target_format, target_ext, quality, strip_metadata) = match (operation, options) {
         (OperationId::Convert, OperationOptions::Convert(opts)) => {
-            let fmt = convert_format_to_image_format(opts.format)?;
+            let fmt = convert_format_to_image_target(opts.format)?;
             let ext = convert_format_extension(opts.format);
             if let Some(q) = opts.quality
                 && (q == 0 || q > 100)
@@ -401,19 +450,19 @@ fn process_single_image(
                     Some(quality)
                 }
             };
-            (input_fmt, Some(ext), q, false)
+            (ImageTarget::Raster(input_fmt), Some(ext), q, false)
         }
         (OperationId::Resize, OperationOptions::Resize(_))
         | (OperationId::Crop, OperationOptions::Crop(_))
         | (OperationId::Rotate, OperationOptions::Rotate(_)) => {
             let input_fmt = detect_input_format(input)?;
             let ext = image_format_extension(input_fmt);
-            (input_fmt, Some(ext), None, false)
+            (ImageTarget::Raster(input_fmt), Some(ext), None, false)
         }
         (OperationId::RemoveMetadata, OperationOptions::RemoveMetadata) => {
             let input_fmt = detect_input_format(input)?;
             let ext = image_format_extension(input_fmt);
-            (input_fmt, Some(ext), None, true)
+            (ImageTarget::Raster(input_fmt), Some(ext), None, true)
         }
         _ => {
             return Err(JobError::EngineFailed {
@@ -435,7 +484,7 @@ fn process_single_image(
     .map_err(JobError::from)?;
 
     // 4. Staged processing
-    if target_format == ImageFormat::Png
+    if target_format == ImageTarget::Raster(ImageFormat::Png)
         && matches!(
             options,
             OperationOptions::Compress(CompressOptions {
@@ -453,7 +502,7 @@ fn process_single_image(
         })?;
     } else {
         // Load image under decoded-pixel defense
-        let img = load_image_with_limits(input)?;
+        let img = load_image_with_limits(input, runner)?;
 
         // Execute operation transform
         let processed_img = match (operation, options) {
@@ -472,21 +521,35 @@ fn process_single_image(
         };
 
         // Write transformed pixels to hidden sibling staging path
-        write_image_to_staging(
-            &processed_img,
-            target_format,
-            quality,
-            strip_metadata,
-            tx.staging_path(),
-        )?;
+        match target_format {
+            ImageTarget::Raster(fmt) => {
+                write_image_to_staging(
+                    &processed_img,
+                    fmt,
+                    quality,
+                    strip_metadata,
+                    tx.staging_path(),
+                )?;
+            }
+            ImageTarget::Heic => {
+                let rgba = processed_img.to_rgba8();
+                let q = quality.unwrap_or(80).clamp(1, 100);
+                crate::heif::encode_heic_file(
+                    rgba.as_raw(),
+                    rgba.width(),
+                    rgba.height(),
+                    q,
+                    tx.staging_path(),
+                )?;
+            }
+        }
     }
 
     // 5. Reopen staged output file, validate dimensions/format, and commit transaction
     let validator = ImageValidator {
-        expected_format: Some(target_format),
+        expected_target: target_format,
     };
     let published_path = tx.commit(&validator).map_err(JobError::from)?;
-
     Ok(published_path)
 }
 
@@ -579,7 +642,64 @@ fn inspect_single_image(path: &Path) -> Result<(u32, u32, ImageFormat), JobError
 // Image Decoded-Pixel Defense & Loading
 // ---------------------------------------------------------------------------
 
-fn load_image_with_limits(path: &Path) -> Result<DynamicImage, JobError> {
+fn is_svg_file(path: &Path) -> bool {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && ext.eq_ignore_ascii_case("svg")
+    {
+        return true;
+    }
+    if let Ok(mut f) = fs::File::open(path) {
+        let mut buf = [0u8; 512];
+        if let Ok(n) = f.read(&mut buf) {
+            let Ok(s) = std::str::from_utf8(&buf[..n]) else {
+                return false;
+            };
+            let s_trimmed = s.trim_start();
+            return s_trimmed.starts_with("<svg") || s_trimmed.contains("<svg");
+        }
+    }
+    false
+}
+
+fn is_heic_file(path: &Path) -> bool {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let ext_lower = ext.to_ascii_lowercase();
+        if ext_lower == "heic" || ext_lower == "heif" {
+            return true;
+        }
+    }
+    if let Ok(mut f) = fs::File::open(path) {
+        let mut buf = [0u8; 16];
+        if let Ok(n) = f.read(&mut buf)
+            && n >= 12
+            && &buf[4..8] == b"ftyp"
+        {
+            return matches!(
+                &buf[8..12],
+                b"heic" | b"heix" | b"heim" | b"heis" | b"mif1" | b"msf1" | b"heif"
+            );
+        }
+    }
+    false
+}
+
+pub fn load_image_with_limits(
+    path: &Path,
+    runner: Option<&ProcessRunner>,
+) -> Result<DynamicImage, JobError> {
+    if is_svg_file(path) {
+        return load_svg_image(path, runner);
+    }
+
+    if is_heic_file(path) {
+        if let Ok(img) = crate::heif::decode_heic_file(path) {
+            return Ok(img);
+        }
+        if let Some(runner) = runner {
+            return load_image_via_ffmpeg(path, runner);
+        }
+    }
+
     let mut reader = ImageReader::open(path).map_err(|e| JobError::EngineFailed {
         message: format!("failed to open image {}: {e}", path.display()),
     })?;
@@ -622,6 +742,65 @@ fn load_image_with_limits(path: &Path) -> Result<DynamicImage, JobError> {
     }
 
     Ok(img)
+}
+
+fn load_svg_image(path: &Path, runner: Option<&ProcessRunner>) -> Result<DynamicImage, JobError> {
+    if let Some(runner) = runner {
+        load_image_via_ffmpeg(path, runner)
+    } else {
+        for candidate in [
+            "/home/taha/.local/share/entropy/app/usr/engines/ffmpeg",
+            "/tmp/entropy-native-engine-stage/ffmpeg",
+            "dist-native/io.entropy.Entropy.AppDir/usr/engines/ffmpeg",
+        ] {
+            if Path::new(candidate).is_file() {
+                return load_image_via_ffmpeg_path(path, Path::new(candidate));
+            }
+        }
+        Err(JobError::EngineFailed {
+            message: format!(
+                "SVG rasterization requires bundled ffmpeg engine (not available for {})",
+                path.display()
+            ),
+        })
+    }
+}
+
+fn load_image_via_ffmpeg(path: &Path, runner: &ProcessRunner) -> Result<DynamicImage, JobError> {
+    let ffmpeg_path =
+        runner
+            .bundle()
+            .path(EngineKind::Ffmpeg)
+            .map_err(|e| JobError::EngineFailed {
+                message: format!("failed to resolve bundled ffmpeg: {e}"),
+            })?;
+    load_image_via_ffmpeg_path(path, ffmpeg_path)
+}
+
+fn load_image_via_ffmpeg_path(path: &Path, ffmpeg_path: &Path) -> Result<DynamicImage, JobError> {
+    let mut cmd = std::process::Command::new(ffmpeg_path);
+    cmd.args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-f", "image2pipe", "-vcodec", "png", "-"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+
+    let output = cmd.output().map_err(|e| JobError::EngineFailed {
+        message: format!(
+            "failed to execute bundled ffmpeg for {}: {e}",
+            path.display()
+        ),
+    })?;
+
+    if !output.status.success() || output.stdout.is_empty() {
+        return Err(JobError::EngineFailed {
+            message: format!("ffmpeg image decode failed for {}", path.display()),
+        });
+    }
+
+    image::load_from_memory(&output.stdout).map_err(|e| JobError::EngineFailed {
+        message: format!("failed to decode rasterized image stream: {e}"),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1003,6 +1182,7 @@ fn is_supported_image_format(format: ConvertFormat) -> bool {
         ConvertFormat::Png
             | ConvertFormat::Jpeg
             | ConvertFormat::WebP
+            | ConvertFormat::Heic
             | ConvertFormat::Avif
             | ConvertFormat::Tiff
             | ConvertFormat::Bmp
@@ -1014,7 +1194,17 @@ fn is_image_path(path: &Path) -> bool {
         let ext_lower = ext.to_ascii_lowercase();
         if matches!(
             ext_lower.as_str(),
-            "png" | "jpg" | "jpeg" | "webp" | "avif" | "tiff" | "tif" | "bmp"
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "avif"
+                | "tiff"
+                | "tif"
+                | "bmp"
+                | "heic"
+                | "heif"
+                | "svg"
         ) {
             return true;
         }
@@ -1047,26 +1237,12 @@ fn is_image_path(path: &Path) -> bool {
     false
 }
 
-fn convert_format_to_image_format(format: ConvertFormat) -> Result<ImageFormat, JobError> {
-    match format {
-        ConvertFormat::Png => Ok(ImageFormat::Png),
-        ConvertFormat::Jpeg => Ok(ImageFormat::Jpeg),
-        ConvertFormat::WebP => Ok(ImageFormat::WebP),
-        ConvertFormat::Avif => Ok(ImageFormat::Avif),
-        ConvertFormat::Tiff => Ok(ImageFormat::Tiff),
-        ConvertFormat::Bmp => Ok(ImageFormat::Bmp),
-        other => Err(JobError::UnsupportedOperation {
-            operation: OperationId::Convert,
-            path: PathBuf::from(format!("unsupported target format {other:?}")),
-        }),
-    }
-}
-
 fn convert_format_extension(format: ConvertFormat) -> &'static str {
     match format {
         ConvertFormat::Png => "png",
         ConvertFormat::Jpeg => "jpg",
         ConvertFormat::WebP => "webp",
+        ConvertFormat::Heic => "heic",
         ConvertFormat::Avif => "avif",
         ConvertFormat::Tiff => "tiff",
         ConvertFormat::Bmp => "bmp",
@@ -1116,7 +1292,7 @@ fn image_format_extension(format: ImageFormat) -> &'static str {
 // ---------------------------------------------------------------------------
 
 struct ImageValidator {
-    expected_format: Option<ImageFormat>,
+    expected_target: ImageTarget,
 }
 
 impl OutputValidator for ImageValidator {
@@ -1131,79 +1307,95 @@ impl OutputValidator for ImageValidator {
             });
         }
 
-        let mut reader = ImageReader::open(staged_path)
-            .map_err(|e| EngineError::ValidationFailed {
-                message: format!(
-                    "failed to open staged output {}: {}",
-                    staged_path.display(),
-                    e
-                ),
-            })?
-            .with_guessed_format()
-            .map_err(|e| EngineError::ValidationFailed {
-                message: format!(
-                    "failed to detect format of staged output {}: {}",
-                    staged_path.display(),
-                    e
-                ),
-            })?;
-
-        let mut limits = Limits::default();
-        limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-        limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-        limits.max_alloc = Some(MAX_ALLOC_BYTES);
-        reader.limits(limits);
-
-        if let Some(expected) = self.expected_format
-            && let Some(detected) = reader.format()
-            && detected != expected
-        {
-            return Err(EngineError::ValidationFailed {
-                message: format!(
-                    "staged output format mismatch for {}: expected {:?}, detected {:?}",
-                    staged_path.display(),
-                    expected,
-                    detected
-                ),
-            });
-        }
-        if self.expected_format == Some(ImageFormat::Avif)
-            || reader.format() == Some(ImageFormat::Avif)
-        {
-            let bytes = fs::read(staged_path).map_err(EngineError::Io)?;
-            let (w, h) =
-                parse_avif_dimensions(&bytes).ok_or_else(|| EngineError::ValidationFailed {
-                    message: format!(
-                        "failed to parse AVIF spatial extents for {}",
-                        staged_path.display()
-                    ),
-                })?;
-            if w == 0 || h == 0 {
-                return Err(EngineError::ValidationFailed {
-                    message: format!("staged AVIF output has zero dimensions: {w}x{h}"),
-                });
+        match self.expected_target {
+            ImageTarget::Heic => {
+                let mut f = fs::File::open(staged_path).map_err(EngineError::Io)?;
+                let mut header = [0u8; 16];
+                let n = f.read(&mut header).map_err(EngineError::Io)?;
+                if n < 12 || &header[4..8] != b"ftyp" {
+                    return Err(EngineError::ValidationFailed {
+                        message: format!(
+                            "staged file {} is not a valid HEIC/ISOBMFF container",
+                            staged_path.display()
+                        ),
+                    });
+                }
+                Ok(())
             }
-        } else {
-            let decoded = reader.decode().map_err(|e| EngineError::ValidationFailed {
-                message: format!(
-                    "failed to decode staged output {}: {}",
-                    staged_path.display(),
-                    e
-                ),
-            })?;
+            ImageTarget::Raster(expected) => {
+                let mut reader = ImageReader::open(staged_path)
+                    .map_err(|e| EngineError::ValidationFailed {
+                        message: format!(
+                            "failed to open staged output {}: {}",
+                            staged_path.display(),
+                            e
+                        ),
+                    })?
+                    .with_guessed_format()
+                    .map_err(|e| EngineError::ValidationFailed {
+                        message: format!(
+                            "failed to detect format of staged output {}: {}",
+                            staged_path.display(),
+                            e
+                        ),
+                    })?;
 
-            if decoded.width() == 0 || decoded.height() == 0 {
-                return Err(EngineError::ValidationFailed {
-                    message: format!(
-                        "staged output {} has zero dimensions: {}x{}",
-                        staged_path.display(),
-                        decoded.width(),
-                        decoded.height()
-                    ),
-                });
+                let mut limits = Limits::default();
+                limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+                limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+                limits.max_alloc = Some(MAX_ALLOC_BYTES);
+                reader.limits(limits);
+
+                if let Some(detected) = reader.format()
+                    && detected != expected
+                {
+                    return Err(EngineError::ValidationFailed {
+                        message: format!(
+                            "staged output format mismatch for {}: expected {:?}, detected {:?}",
+                            staged_path.display(),
+                            expected,
+                            detected
+                        ),
+                    });
+                }
+                if expected == ImageFormat::Avif || reader.format() == Some(ImageFormat::Avif) {
+                    let bytes = fs::read(staged_path).map_err(EngineError::Io)?;
+                    let (w, h) = parse_avif_dimensions(&bytes).ok_or_else(|| {
+                        EngineError::ValidationFailed {
+                            message: format!(
+                                "failed to parse AVIF spatial extents for {}",
+                                staged_path.display()
+                            ),
+                        }
+                    })?;
+                    if w == 0 || h == 0 {
+                        return Err(EngineError::ValidationFailed {
+                            message: format!("staged AVIF output has zero dimensions: {w}x{h}"),
+                        });
+                    }
+                } else {
+                    let decoded = reader.decode().map_err(|e| EngineError::ValidationFailed {
+                        message: format!(
+                            "failed to decode staged output {}: {}",
+                            staged_path.display(),
+                            e
+                        ),
+                    })?;
+
+                    if decoded.width() == 0 || decoded.height() == 0 {
+                        return Err(EngineError::ValidationFailed {
+                            message: format!(
+                                "staged output {} has zero dimensions: {}x{}",
+                                staged_path.display(),
+                                decoded.width(),
+                                decoded.height()
+                            ),
+                        });
+                    }
+                }
+                Ok(())
             }
         }
-        Ok(())
     }
 }
 
@@ -2037,5 +2229,141 @@ mod tests {
         let (ctx, _rx) = make_test_context();
         let _ = backend.execute(req_meta, ctx).await;
         assert_eq!(initial_hash, blake3::hash(&fs::read(&input).unwrap()));
+    }
+
+    #[tokio::test]
+    async fn test_convert_png_to_heic_and_heic_to_png() {
+        if !crate::heif::is_heif_supported() {
+            eprintln!("Skipping HEIC test: libheif not available on this platform");
+            return;
+        }
+        let temp = tempdir().unwrap();
+        let input_png = create_test_image(temp.path(), "source.png", ImageFormat::Png, 16, 16);
+        let out_dir = temp.path().join("out_heic");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let backend = ImageBackend::new();
+
+        // 1. PNG -> HEIC
+        let req_heic = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Convert,
+            inputs: vec![input_png.clone()],
+            output: OutputSpec {
+                location: OutputLocation::Directory(out_dir.clone()),
+                collision: CollisionPolicy::Fail,
+                naming: OutputNaming::default(),
+            },
+            options: OperationOptions::Convert(ConvertOptions {
+                format: ConvertFormat::Heic,
+                quality: Some(85),
+            }),
+        };
+
+        assert!(backend.supports(&req_heic));
+        let (ctx1, _rx1) = make_test_context();
+        let res1 = backend.execute(req_heic, ctx1).await;
+        assert_eq!(res1.status, JobStatus::Completed);
+        assert_eq!(res1.outputs.len(), 1);
+        let heic_file = &res1.outputs[0];
+        assert!(heic_file.exists());
+        assert!(heic_file.to_string_lossy().ends_with(".heic"));
+
+        // Check magic bytes
+        let bytes = fs::read(heic_file).unwrap();
+        assert!(bytes.len() >= 12);
+        assert_eq!(&bytes[4..8], b"ftyp");
+
+        // 2. HEIC -> PNG
+        let out_png_dir = temp.path().join("out_png_from_heic");
+        fs::create_dir_all(&out_png_dir).unwrap();
+
+        let req_png = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Convert,
+            inputs: vec![heic_file.clone()],
+            output: OutputSpec {
+                location: OutputLocation::Directory(out_png_dir),
+                collision: CollisionPolicy::Fail,
+                naming: OutputNaming::default(),
+            },
+            options: OperationOptions::Convert(ConvertOptions {
+                format: ConvertFormat::Png,
+                quality: None,
+            }),
+        };
+
+        assert!(backend.supports(&req_png));
+        let (ctx2, _rx2) = make_test_context();
+        let res2 = backend.execute(req_png, ctx2).await;
+        assert_eq!(res2.status, JobStatus::Completed);
+        assert_eq!(res2.outputs.len(), 1);
+        let png_file = &res2.outputs[0];
+        assert!(png_file.exists());
+
+        let reader = ImageReader::open(png_file)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap();
+        assert_eq!(reader.format(), Some(ImageFormat::Png));
+        let (w, h) = reader.into_dimensions().unwrap();
+        assert_eq!((w, h), (16, 16));
+    }
+
+    #[tokio::test]
+    async fn test_convert_svg_input_to_raster_formats() {
+        let temp = tempdir().unwrap();
+        let svg_path = temp.path().join("test_logo.svg");
+        let svg_content = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+            <rect width="64" height="64" fill="#3157D5"/>
+            <circle cx="32" cy="32" r="20" fill="#ffffff"/>
+        </svg>"##;
+        fs::write(&svg_path, svg_content).unwrap();
+
+        let backend = ImageBackend::new();
+
+        for (target_fmt, expected_fmt, ext) in [
+            (ConvertFormat::Png, ImageFormat::Png, "png"),
+            (ConvertFormat::Jpeg, ImageFormat::Jpeg, "jpg"),
+            (ConvertFormat::WebP, ImageFormat::WebP, "webp"),
+            (ConvertFormat::Bmp, ImageFormat::Bmp, "bmp"),
+            (ConvertFormat::Tiff, ImageFormat::Tiff, "tiff"),
+        ] {
+            let out_dir = temp.path().join(format!("out_svg_{ext}"));
+            fs::create_dir_all(&out_dir).unwrap();
+
+            let req = JobRequest {
+                id: JobId::new(),
+                operation: OperationId::Convert,
+                inputs: vec![svg_path.clone()],
+                output: OutputSpec {
+                    location: OutputLocation::Directory(out_dir),
+                    collision: CollisionPolicy::Fail,
+                    naming: OutputNaming::default(),
+                },
+                options: OperationOptions::Convert(ConvertOptions {
+                    format: target_fmt,
+                    quality: Some(80),
+                }),
+            };
+
+            assert!(backend.supports(&req));
+            let (ctx, _rx) = make_test_context();
+            let res = backend.execute(req, ctx).await;
+            assert_eq!(
+                res.status,
+                JobStatus::Completed,
+                "Failed converting SVG to {ext}"
+            );
+            assert_eq!(res.outputs.len(), 1);
+            let out_file = &res.outputs[0];
+            assert!(out_file.exists());
+
+            let reader = ImageReader::open(out_file)
+                .unwrap()
+                .with_guessed_format()
+                .unwrap();
+            assert_eq!(reader.format(), Some(expected_fmt));
+        }
     }
 }

@@ -148,7 +148,7 @@ impl ProcessingService {
             let bundle = Arc::new(EngineBundle::open(&install_root)?);
             let runner = Arc::new(ProcessRunner::new(Arc::clone(&bundle)));
             let mut registry = BackendRegistry::new();
-            registry.register(ImageBackend::new());
+            registry.register(ImageBackend::new_with_runner(Arc::clone(&runner)));
             registry.register(MediaBackend::new(Arc::clone(&runner)));
             registry.register(PdfBackend::new(Arc::clone(&runner)));
             registry.register(ArchiveBackend::new());

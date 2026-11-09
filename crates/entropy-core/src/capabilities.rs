@@ -562,6 +562,13 @@ pub fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
                     description: "Convert to WebP image",
                 },
                 WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Jpeg),
+                    label: "JPG",
+                    icon: "image-x-generic-symbolic",
+                    loss: LossClass::Lossy,
+                    description: "Convert to standard JPEG",
+                },
+                WheelItem {
                     action: WheelAction::Convert(ConvertFormat::Png),
                     label: "PNG",
                     icon: "image-x-generic-symbolic",
@@ -569,18 +576,11 @@ pub fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
                     description: "Convert to lossless PNG",
                 },
                 WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Jpeg),
-                    label: "JPEG",
+                    action: WheelAction::Convert(ConvertFormat::Heic),
+                    label: "HEIC",
                     icon: "image-x-generic-symbolic",
                     loss: LossClass::Lossy,
-                    description: "Convert to standard JPEG",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Avif),
-                    label: "AVIF",
-                    icon: "image-x-generic-symbolic",
-                    loss: LossClass::Lossy,
-                    description: "Convert to modern AVIF",
+                    description: "Convert to high-efficiency HEIC",
                 },
                 WheelItem {
                     action: WheelAction::Convert(ConvertFormat::Tiff),
@@ -588,6 +588,13 @@ pub fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
                     icon: "image-x-generic-symbolic",
                     loss: LossClass::Lossless,
                     description: "Convert to uncompressed TIFF",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Avif),
+                    label: "AVIF",
+                    icon: "image-x-generic-symbolic",
+                    loss: LossClass::Lossy,
+                    description: "Convert to modern AVIF",
                 },
                 WheelItem {
                     action: WheelAction::Convert(ConvertFormat::Bmp),
@@ -601,7 +608,7 @@ pub fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
                     label: "PDF",
                     icon: "x-office-document-symbolic",
                     loss: LossClass::Lossless,
-                    description: "Assemble images into PDF",
+                    description: "Export image(s) to PDF document",
                 },
             ],
             FileKind::Video => vec![
@@ -1418,9 +1425,13 @@ mod tests {
         let img = make_file(FileKind::Image);
         let items = conversion_wheel_items(&[img]);
         assert!(!items.is_empty());
-        assert!(items.iter().any(|i| i.label == "WebP"));
+        assert!(items.iter().any(|i| i.label == "JPG"));
         assert!(items.iter().any(|i| i.label == "PNG"));
-        assert!(items.iter().any(|i| i.label == "JPEG"));
+        assert!(items.iter().any(|i| i.label == "WebP"));
+        assert!(items.iter().any(|i| i.label == "HEIC"));
+        assert!(items.iter().any(|i| i.label == "TIFF"));
+        assert!(items.iter().any(|i| i.label == "AVIF"));
+        assert!(items.iter().any(|i| i.label == "BMP"));
         assert!(items.iter().any(|i| i.label == "PDF"));
 
         let vid = make_file(FileKind::Video);
