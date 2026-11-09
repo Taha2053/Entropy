@@ -1222,25 +1222,6 @@ fn draw_wheel(inner: &WheelInner, cr: &gtk::cairo::Context, _width: f64, _height
 
     let _ = cr.save();
 
-    // ── Low-opacity triangle behind top category buttons ────────
-    let top_y = 10.0;
-    let tri_half_w = 110.0;
-    let apex_y = cy - outer - 6.0;
-    if apex_y > top_y + 16.0 {
-        cr.new_path();
-        cr.move_to(cx - tri_half_w, top_y);
-        cr.line_to(cx + tri_half_w, top_y);
-        cr.line_to(cx, apex_y);
-        cr.close_path();
-
-        let (r, g, b) = accent;
-        cr.set_source_rgba(r, g, b, 0.08);
-        let _ = cr.fill_preserve();
-        cr.set_source_rgba(r, g, b, 0.18);
-        cr.set_line_width(1.0);
-        let _ = cr.stroke();
-    }
-
     // ── Outer circular boundary ring ────────────────────────────
     cr.new_path();
     cr.arc(cx, cy, outer + 6.0, 0.0, TAU);
