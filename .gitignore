@@ -3,6 +3,7 @@
 /dist/
 /dist-rebuild/
 /dist-native/
+/dist-release/
 /benchmarks/results/
 *.tmp
 *.partial

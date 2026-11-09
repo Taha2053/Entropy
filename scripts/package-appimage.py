@@ -758,6 +758,7 @@ def create_appimage(
     tool_env = os.environ.copy()
     tool_env["SOURCE_DATE_EPOCH"] = str(source_date_epoch)
     tool_env["ARCH"] = platform.machine()
+    tool_env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
     proc = subprocess.run(
         [str(appimagetool), "--no-appstream", str(appdir), str(temporary_output)],
         env=tool_env,
