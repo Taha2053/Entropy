@@ -241,7 +241,6 @@ struct WheelInner {
     entry_buttons: RefCell<Vec<gtk::Button>>,
     hub: gtk::Box,
     hub_size: gtk::Label,
-    hub_action: gtk::Label,
     category_chip_box: gtk::Box,
     category_chips: Vec<CategoryChipWidgets>,
     selection_badge: gtk::Label,
@@ -316,29 +315,20 @@ impl RadialWheel {
             .css_classes(["wheel-hub-size"])
             .halign(gtk::Align::Center)
             .justify(gtk::Justification::Center)
-            .width_chars(10)
-            .max_width_chars(14)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .build();
-        let hub_action = gtk::Label::builder()
-            .css_classes(["wheel-hub-action"])
-            .halign(gtk::Align::Center)
-            .justify(gtk::Justification::Center)
-            .width_chars(10)
-            .max_width_chars(14)
+            .width_chars(8)
+            .max_width_chars(12)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .build();
         let hub = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
-            .spacing(1)
+            .spacing(0)
             .halign(gtk::Align::Center)
             .valign(gtk::Align::Center)
             .css_classes(["wheel-hub"])
             .build();
         hub.append(&hub_size);
-        hub.append(&hub_action);
         hub.set_can_target(false);
-        content.put(&hub, 90.0, 180.0);
+        content.put(&hub, 100.0, 190.0);
 
         let selection_badge = gtk::Label::builder()
             .css_classes(["wheel-selection-badge"])
@@ -397,7 +387,6 @@ impl RadialWheel {
             entry_buttons: RefCell::new(Vec::new()),
             hub,
             hub_size,
-            hub_action,
             selection_badge,
             category_chip_box,
             category_chips,
@@ -872,7 +861,7 @@ fn position_static_widgets(inner: &WheelInner) {
     let (cx, cy) = widget_center(inner);
     let (outer, _) = effective_radii(inner);
 
-    inner.content.move_(&inner.hub, cx - 50.0, cy - 20.0);
+    inner.content.move_(&inner.hub, cx - 40.0, cy - 10.0);
     inner
         .content
         .move_(&inner.category_chip_box, cx - 105.0, 12.0);
@@ -960,24 +949,6 @@ fn rebuild_entry_widgets(inner: &Rc<WheelInner>) {
 }
 
 fn update_hub(inner: &WheelInner) {
-    let category = match inner.category.get() {
-        WheelCategory::Conversion => "Convert",
-        WheelCategory::ProcessingTools => "Tools",
-        WheelCategory::FileActions => "Actions",
-    };
-    let action = inner
-        .selected
-        .get()
-        .and_then(|index| {
-            inner
-                .entries
-                .borrow()
-                .get(index)
-                .map(|entry| entry.label().to_owned())
-        })
-        .unwrap_or_else(|| category.to_owned());
-    inner.hub_action.set_label(&action);
-
     let active_chip = match inner.category.get() {
         WheelCategory::Conversion => 0,
         WheelCategory::ProcessingTools => 1,

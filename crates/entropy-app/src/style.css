@@ -135,21 +135,14 @@
 }
 
 .wheel-hub {
-    min-width: 100px;
+    min-width: 80px;
     text-align: center;
 }
 
 .wheel-hub-size {
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 700;
     color: @window_fg_color;
-    margin-bottom: 1px;
-}
-
-.wheel-hub-action {
-    font-size: 11px;
-    font-weight: 600;
-    color: alpha(@window_fg_color, 0.7);
 }
 
 .wheel-category-chips {
