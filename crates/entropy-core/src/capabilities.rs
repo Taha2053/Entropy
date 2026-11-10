@@ -729,18 +729,67 @@ pub fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
             ],
             FileKind::Pdf => vec![
                 WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Png),
-                    label: "Render PNG",
-                    icon: "image-x-generic-symbolic",
-                    loss: LossClass::Lossy,
-                    description: "Render PDF pages to PNG images",
+                    action: WheelAction::Convert(ConvertFormat::Docx),
+                    label: "DOCX",
+                    icon: "x-office-document-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert to Microsoft Word document",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Pages),
+                    label: "PAGES",
+                    icon: "x-office-document-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert to Apple Pages document",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Pptx),
+                    label: "PPTX",
+                    icon: "x-office-document-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert to PowerPoint presentation",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Xlsx),
+                    label: "XLSX",
+                    icon: "x-office-document-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert to Excel spreadsheet",
                 },
                 WheelItem {
                     action: WheelAction::Convert(ConvertFormat::Jpeg),
-                    label: "Render JPEG",
+                    label: "JPG",
                     icon: "image-x-generic-symbolic",
                     loss: LossClass::Lossy,
-                    description: "Render PDF pages to JPEG images",
+                    description: "Render all pages to JPEG (300 DPI)",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Png),
+                    label: "PNG",
+                    icon: "image-x-generic-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Render all pages to PNG (300 DPI)",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Epub),
+                    label: "EPUB",
+                    icon: "x-office-document-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert to EPUB eBook",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Txt),
+                    label: "TXT",
+                    icon: "x-office-document-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Extract plain text from all pages",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Md),
+                    label: "MD",
+                    icon: "x-office-document-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Extract Markdown text from all pages",
                 },
             ],
             _ => Vec::new(),
@@ -1487,9 +1536,16 @@ mod tests {
         assert!(aud_items.iter().any(|i| i.label == "WMA"));
         let pdf = make_file(FileKind::Pdf);
         let pdf_items = conversion_wheel_items(&[pdf]);
-        assert!(pdf_items.iter().any(|i| i.label == "Render PNG"));
-        assert!(pdf_items.iter().any(|i| i.label == "Render JPEG"));
-
+        assert_eq!(pdf_items.len(), 9);
+        assert!(pdf_items.iter().any(|i| i.label == "DOCX"));
+        assert!(pdf_items.iter().any(|i| i.label == "PAGES"));
+        assert!(pdf_items.iter().any(|i| i.label == "PPTX"));
+        assert!(pdf_items.iter().any(|i| i.label == "XLSX"));
+        assert!(pdf_items.iter().any(|i| i.label == "JPG"));
+        assert!(pdf_items.iter().any(|i| i.label == "PNG"));
+        assert!(pdf_items.iter().any(|i| i.label == "EPUB"));
+        assert!(pdf_items.iter().any(|i| i.label == "TXT"));
+        assert!(pdf_items.iter().any(|i| i.label == "MD"));
         // Empty selection produces valid default formats
         let empty_items = conversion_wheel_items(&[]);
         assert!(!empty_items.is_empty());

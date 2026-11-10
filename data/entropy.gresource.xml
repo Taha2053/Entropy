@@ -38,6 +38,8 @@
     <file alias="entropy-format-avif-symbolic.svg">icons/format/format-avif-symbolic.svg</file>
     <file alias="entropy-format-bmp-symbolic.svg">icons/format/format-bmp-symbolic.svg</file>
     <file alias="entropy-format-flac-symbolic.svg">icons/format/format-flac-symbolic.svg</file>
+    <file alias="entropy-format-docx-symbolic.svg">icons/format/format-docx-symbolic.svg</file>
+    <file alias="entropy-format-epub-symbolic.svg">icons/format/format-epub-symbolic.svg</file>
     <file alias="entropy-format-gif-symbolic.svg">icons/format/format-gif-symbolic.svg</file>
     <file alias="entropy-format-heic-symbolic.svg">icons/format/format-heic-symbolic.svg</file>
     <file alias="entropy-format-jpeg-symbolic.svg">icons/format/format-jpeg-symbolic.svg</file>
@@ -47,10 +49,15 @@
     <file alias="entropy-format-mp4-symbolic.svg">icons/format/format-mp4-symbolic.svg</file>
     <file alias="entropy-format-ogg-symbolic.svg">icons/format/format-ogg-symbolic.svg</file>
     <file alias="entropy-format-opus-symbolic.svg">icons/format/format-opus-symbolic.svg</file>
+    <file alias="entropy-format-md-symbolic.svg">icons/format/format-md-symbolic.svg</file>
+    <file alias="entropy-format-pages-symbolic.svg">icons/format/format-pages-symbolic.svg</file>
     <file alias="entropy-format-pdf-symbolic.svg">icons/format/format-pdf-symbolic.svg</file>
     <file alias="entropy-format-png-symbolic.svg">icons/format/format-png-symbolic.svg</file>
     <file alias="entropy-format-tiff-symbolic.svg">icons/format/format-tiff-symbolic.svg</file>
     <file alias="entropy-format-wav-symbolic.svg">icons/format/format-wav-symbolic.svg</file>
+    <file alias="entropy-format-pptx-symbolic.svg">icons/format/format-pptx-symbolic.svg</file>
+    <file alias="entropy-format-txt-symbolic.svg">icons/format/format-txt-symbolic.svg</file>
+    <file alias="entropy-format-xlsx-symbolic.svg">icons/format/format-xlsx-symbolic.svg</file>
     <file alias="entropy-format-webm-symbolic.svg">icons/format/format-webm-symbolic.svg</file>
     <file alias="entropy-format-webp-symbolic.svg">icons/format/format-webp-symbolic.svg</file>
     <file alias="entropy-format-m4a-symbolic.svg">icons/format/format-m4a-symbolic.svg</file>

@@ -127,6 +127,13 @@ pub enum ConvertFormat {
     Wma,
     Gif,
     Pdf,
+    Docx,
+    Pages,
+    Pptx,
+    Xlsx,
+    Epub,
+    Txt,
+    Md,
 }
 
 impl ConvertFormat {
@@ -170,6 +177,21 @@ impl ConvertFormat {
                 | Self::Tiff
                 | Self::Bmp
                 | Self::Gif
+        )
+    }
+
+    /// Return true if the format is an office or text document format.
+    pub fn is_document(&self) -> bool {
+        matches!(
+            self,
+            Self::Pdf
+                | Self::Docx
+                | Self::Pages
+                | Self::Pptx
+                | Self::Xlsx
+                | Self::Epub
+                | Self::Txt
+                | Self::Md
         )
     }
 

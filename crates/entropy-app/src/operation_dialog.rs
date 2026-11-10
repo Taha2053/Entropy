@@ -149,9 +149,20 @@ fn populate_formats(combo: &Choice, kind: FileKind) {
             combo.set_active_id("mp3");
         }
         FileKind::Pdf => {
-            add_format(combo, "png", "PNG pages");
-            add_format(combo, "jpeg", "JPEG pages");
-            combo.set_active_id("png");
+            for (id, label) in [
+                ("docx", "Microsoft Word (DOCX)"),
+                ("pages", "Apple Pages (PAGES)"),
+                ("pptx", "PowerPoint (PPTX)"),
+                ("xlsx", "Excel (XLSX)"),
+                ("jpeg", "JPG (300 DPI)"),
+                ("png", "PNG (300 DPI)"),
+                ("epub", "EPUB eBook"),
+                ("txt", "Plain Text (TXT)"),
+                ("md", "Markdown (MD)"),
+            ] {
+                add_format(combo, id, label);
+            }
+            combo.set_active_id("docx");
         }
         _ => {}
     }
@@ -182,6 +193,13 @@ fn selected_format(combo: &Choice) -> Result<ConvertFormat, String> {
         Some("wma") => Ok(ConvertFormat::Wma),
         Some("gif") => Ok(ConvertFormat::Gif),
         Some("pdf") => Ok(ConvertFormat::Pdf),
+        Some("docx") => Ok(ConvertFormat::Docx),
+        Some("pages") => Ok(ConvertFormat::Pages),
+        Some("pptx") => Ok(ConvertFormat::Pptx),
+        Some("xlsx") => Ok(ConvertFormat::Xlsx),
+        Some("epub") => Ok(ConvertFormat::Epub),
+        Some("txt") => Ok(ConvertFormat::Txt),
+        Some("md") => Ok(ConvertFormat::Md),
         _ => Err("Choose an output format".into()),
     }
 }

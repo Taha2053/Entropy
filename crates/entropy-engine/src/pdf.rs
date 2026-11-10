@@ -283,6 +283,13 @@ fn format_to_extension(fmt: ConvertFormat) -> &'static str {
         ConvertFormat::Wma => "wma",
         ConvertFormat::Gif => "gif",
         ConvertFormat::Pdf => "pdf",
+        ConvertFormat::Docx => "docx",
+        ConvertFormat::Pages => "pages",
+        ConvertFormat::Pptx => "pptx",
+        ConvertFormat::Xlsx => "xlsx",
+        ConvertFormat::Epub => "epub",
+        ConvertFormat::Txt => "txt",
+        ConvertFormat::Md => "md",
     }
 }
 
@@ -878,7 +885,7 @@ impl Backend for PdfBackend {
                                 .inputs
                                 .iter()
                                 .all(|p| is_image_path(p) || is_pdf_path(p))
-                    } else if opts.format.is_image() {
+                    } else if opts.format.is_image() || opts.format.is_document() {
                         !request.inputs.is_empty() && request.inputs.iter().all(|p| is_pdf_path(p))
                     } else {
                         false
@@ -1850,21 +1857,27 @@ impl PdfBackend {
                     }
                 };
 
-                let mut tx = match create_output_transaction(&dest, input, request.output.collision)
+                let parent_dir = dest.parent().unwrap_or(Path::new("."));
+                let stage_dir = match tempfile::Builder::new()
+                    .prefix(".entropy-render-")
+                    .tempdir_in(parent_dir)
                 {
-                    Ok(tx) => tx,
+                    Ok(d) => d,
                     Err(e) => {
-                        errors.push(e);
+                        errors.push(JobError::EngineFailed {
+                            message: format!("failed creating staging directory: {e}"),
+                        });
                         continue;
                     }
                 };
 
-                let out_arg = format!("-sOutputFile={}", tx.staging_path().display());
+                let pattern = stage_dir.path().join(format!("page-%03d.{target_ext}"));
+                let out_arg = format!("-sOutputFile={}", pattern.display());
                 let spec = ProcessSpec::new(
                     EngineKind::Ghostscript,
                     vec![
                         OsString::from(format!("-sDEVICE={gs_device}")),
-                        OsString::from("-r150"),
+                        OsString::from("-r300"), // High-resolution 300 DPI print quality
                         OsString::from("-dNOPAUSE"),
                         OsString::from("-dQUIET"),
                         OsString::from("-dBATCH"),
@@ -1889,6 +1902,194 @@ impl PdfBackend {
                         errors.push(e.into());
                         continue;
                     }
+                }
+
+                // Find all rendered page images in stage_dir
+                let mut rendered_pages: Vec<PathBuf> = match fs::read_dir(stage_dir.path()) {
+                    Ok(entries) => entries
+                        .filter_map(|e| e.ok().map(|e| e.path()))
+                        .filter(|p| p.is_file())
+                        .collect(),
+                    Err(e) => {
+                        errors.push(JobError::EngineFailed {
+                            message: format!("failed to read rendered page outputs: {e}"),
+                        });
+                        continue;
+                    }
+                };
+                rendered_pages.sort();
+
+                if rendered_pages.is_empty() {
+                    errors.push(JobError::EngineFailed {
+                        message: format!(
+                            "ghostscript produced no output images for {}",
+                            input.display()
+                        ),
+                    });
+                    continue;
+                }
+
+                if rendered_pages.len() == 1 {
+                    let mut tx =
+                        match create_output_transaction(&dest, input, request.output.collision) {
+                            Ok(tx) => tx,
+                            Err(e) => {
+                                errors.push(e);
+                                continue;
+                            }
+                        };
+                    if fs::rename(&rendered_pages[0], tx.staging_path()).is_err() {
+                        let _ = fs::copy(&rendered_pages[0], tx.staging_path());
+                    }
+                    match tx.commit(&crate::output::NonEmptyValidator) {
+                        Ok(published) => outputs.push(published),
+                        Err(e) => errors.push(e.into()),
+                    }
+                } else {
+                    let base_stem = dest
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("document");
+
+                    for (p_idx, page_file) in rendered_pages.iter().enumerate() {
+                        let page_dest = parent_dir.join(format!(
+                            "{}_page_{}.{}",
+                            base_stem,
+                            p_idx + 1,
+                            target_ext
+                        ));
+                        let mut tx = match create_output_transaction(
+                            &page_dest,
+                            input,
+                            request.output.collision,
+                        ) {
+                            Ok(tx) => tx,
+                            Err(e) => {
+                                errors.push(e);
+                                continue;
+                            }
+                        };
+                        if fs::rename(page_file, tx.staging_path()).is_err() {
+                            let _ = fs::copy(page_file, tx.staging_path());
+                        }
+                        match tx.commit(&crate::output::NonEmptyValidator) {
+                            Ok(published) => outputs.push(published),
+                            Err(e) => errors.push(e.into()),
+                        }
+                    }
+                }
+
+                context.send_progress(JobProgress {
+                    completed_items: (idx + 1) as u64,
+                    total_items: request.inputs.len() as u64,
+                    fraction: ((idx + 1) as f64) / (request.inputs.len() as f64),
+                    current_item: None,
+                });
+            }
+        } else if options.format.is_document() {
+            let target_ext = format_to_extension(options.format);
+            for (idx, input) in request.inputs.iter().enumerate() {
+                if context.is_cancelled() {
+                    errors.push(JobError::Cancelled);
+                    return;
+                }
+
+                let dest = match resolve_output_path(input, &request.output, Some(target_ext), None)
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        errors.push(e);
+                        continue;
+                    }
+                };
+
+                let mut tx = match create_output_transaction(&dest, input, request.output.collision)
+                {
+                    Ok(tx) => tx,
+                    Err(e) => {
+                        errors.push(e);
+                        continue;
+                    }
+                };
+
+                let doc = match validate_and_load_pdf(input) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        errors.push(e);
+                        continue;
+                    }
+                };
+
+                let pages = doc.get_pages();
+                let mut page_texts = Vec::with_capacity(pages.len());
+                let mut sorted_keys: Vec<_> = pages.keys().copied().collect();
+                sorted_keys.sort();
+                for page_num in sorted_keys {
+                    let text = doc.extract_text(&[page_num]).unwrap_or_default();
+                    page_texts.push(text);
+                }
+
+                let stem = input
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("document");
+
+                let bytes = match options.format {
+                    ConvertFormat::Txt => crate::document_export::export_pdf_to_txt(&page_texts),
+                    ConvertFormat::Md => crate::document_export::export_pdf_to_md(&page_texts),
+                    ConvertFormat::Docx => {
+                        match crate::document_export::export_pdf_to_docx(&page_texts) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                errors.push(e);
+                                continue;
+                            }
+                        }
+                    }
+                    ConvertFormat::Pptx => {
+                        match crate::document_export::export_pdf_to_pptx(&page_texts) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                errors.push(e);
+                                continue;
+                            }
+                        }
+                    }
+                    ConvertFormat::Xlsx => {
+                        match crate::document_export::export_pdf_to_xlsx(&page_texts) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                errors.push(e);
+                                continue;
+                            }
+                        }
+                    }
+                    ConvertFormat::Epub => {
+                        match crate::document_export::export_pdf_to_epub(stem, &page_texts) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                errors.push(e);
+                                continue;
+                            }
+                        }
+                    }
+                    ConvertFormat::Pages => {
+                        match crate::document_export::export_pdf_to_pages(stem, &page_texts) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                errors.push(e);
+                                continue;
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+
+                if let Err(e) = fs::write(tx.staging_path(), bytes) {
+                    errors.push(JobError::EngineFailed {
+                        message: format!("failed writing output file: {e}"),
+                    });
+                    continue;
                 }
 
                 match tx.commit(&crate::output::NonEmptyValidator) {
@@ -2705,5 +2906,82 @@ mod tests {
         assert_eq!(res.status, JobStatus::Completed);
         assert!(res.outputs.is_empty());
         assert_eq!(res.size_delta, None);
+    }
+
+    #[tokio::test]
+    async fn test_convert_pdf_to_document_formats() {
+        let temp = tempdir().unwrap();
+        let pdf_path = temp.path().join("report.pdf");
+        fs::write(
+            &pdf_path,
+            create_test_pdf(&[
+                "Page 1 Introduction",
+                "Page 2 Financial Data",
+                "Page 3 Conclusion",
+            ]),
+        )
+        .unwrap();
+
+        let backend = PdfBackend::default();
+
+        for (fmt, ext) in [
+            (ConvertFormat::Txt, "txt"),
+            (ConvertFormat::Md, "md"),
+            (ConvertFormat::Docx, "docx"),
+            (ConvertFormat::Pptx, "pptx"),
+            (ConvertFormat::Xlsx, "xlsx"),
+            (ConvertFormat::Epub, "epub"),
+            (ConvertFormat::Pages, "pages"),
+        ] {
+            let (ctx, _rx) = make_context();
+            let out_dir = temp.path().join(format!("out_{ext}"));
+            fs::create_dir_all(&out_dir).unwrap();
+
+            let req = JobRequest {
+                id: JobId::new(),
+                operation: OperationId::Convert,
+                inputs: vec![pdf_path.clone()],
+                output: OutputSpec {
+                    location: OutputLocation::Directory(out_dir),
+                    collision: CollisionPolicy::Fail,
+                    naming: OutputNaming::default(),
+                },
+                options: OperationOptions::Convert(ConvertOptions {
+                    format: fmt,
+                    quality: None,
+                }),
+            };
+
+            assert!(backend.supports(&req));
+            let res = backend.execute(req, ctx).await;
+            assert_eq!(
+                res.status,
+                JobStatus::Completed,
+                "Failed converting to {ext}"
+            );
+            assert_eq!(res.outputs.len(), 1);
+            let out_file = &res.outputs[0];
+            assert!(out_file.exists());
+            assert!(out_file.to_string_lossy().ends_with(&format!(".{ext}")));
+
+            let content = fs::read(out_file).unwrap();
+            assert!(!content.is_empty(), "Output file for {ext} is empty");
+
+            if fmt == ConvertFormat::Txt {
+                let text = String::from_utf8(content).unwrap();
+                assert!(text.contains("Page 1 Introduction"));
+                assert!(text.contains("Page 2 Financial Data"));
+            } else if fmt == ConvertFormat::Md {
+                let md = String::from_utf8(content).unwrap();
+                assert!(md.contains("# Page 1"));
+                assert!(md.contains("Page 1 Introduction"));
+                assert!(md.contains("# Page 2"));
+            } else {
+                // Verify valid ZIP container for docx, pptx, xlsx, epub, pages
+                let reader = std::io::Cursor::new(content);
+                let zip = zip::read::ZipArchive::new(reader).unwrap();
+                assert!(!zip.is_empty());
+            }
+        }
     }
 }

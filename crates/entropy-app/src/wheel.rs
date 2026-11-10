@@ -808,6 +808,13 @@ fn format_icon_name(format: ConvertFormat) -> &'static str {
         ConvertFormat::Aac => "entropy-format-m4a-symbolic",
         ConvertFormat::Aiff => "entropy-format-aiff-symbolic",
         ConvertFormat::Wma => "entropy-format-wma-symbolic",
+        ConvertFormat::Docx => "entropy-format-docx-symbolic",
+        ConvertFormat::Pages => "entropy-format-pages-symbolic",
+        ConvertFormat::Pptx => "entropy-format-pptx-symbolic",
+        ConvertFormat::Xlsx => "entropy-format-xlsx-symbolic",
+        ConvertFormat::Epub => "entropy-format-epub-symbolic",
+        ConvertFormat::Txt => "entropy-format-txt-symbolic",
+        ConvertFormat::Md => "entropy-format-md-symbolic",
     }
 }
 

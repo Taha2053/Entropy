@@ -164,6 +164,13 @@ pub fn format_extension(fmt: ConvertFormat) -> &'static str {
         ConvertFormat::Wma => "wma",
         ConvertFormat::Gif => "gif",
         ConvertFormat::Pdf => "pdf",
+        ConvertFormat::Docx => "docx",
+        ConvertFormat::Pages => "pages",
+        ConvertFormat::Pptx => "pptx",
+        ConvertFormat::Xlsx => "xlsx",
+        ConvertFormat::Epub => "epub",
+        ConvertFormat::Txt => "txt",
+        ConvertFormat::Md => "md",
     }
 }
 
@@ -192,6 +199,13 @@ pub fn format_from_extension(ext: &str) -> Option<ConvertFormat> {
         "avif" => Some(ConvertFormat::Avif),
         "bmp" => Some(ConvertFormat::Bmp),
         "pdf" => Some(ConvertFormat::Pdf),
+        "docx" => Some(ConvertFormat::Docx),
+        "pages" => Some(ConvertFormat::Pages),
+        "pptx" => Some(ConvertFormat::Pptx),
+        "xlsx" => Some(ConvertFormat::Xlsx),
+        "epub" => Some(ConvertFormat::Epub),
+        "txt" => Some(ConvertFormat::Txt),
+        "md" => Some(ConvertFormat::Md),
         _ => None,
     }
 }
@@ -541,7 +555,14 @@ fn muxer_name(format: ConvertFormat) -> Option<&'static str> {
         | ConvertFormat::Avif
         | ConvertFormat::Tiff
         | ConvertFormat::Bmp => Some("image2"),
-        ConvertFormat::Pdf => None,
+        ConvertFormat::Pdf
+        | ConvertFormat::Docx
+        | ConvertFormat::Pages
+        | ConvertFormat::Pptx
+        | ConvertFormat::Xlsx
+        | ConvertFormat::Epub
+        | ConvertFormat::Txt
+        | ConvertFormat::Md => None,
     }
 }
 
