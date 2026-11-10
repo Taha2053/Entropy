@@ -290,6 +290,7 @@ fn format_to_extension(fmt: ConvertFormat) -> &'static str {
         ConvertFormat::Epub => "epub",
         ConvertFormat::Txt => "txt",
         ConvertFormat::Md => "md",
+        ConvertFormat::Html => "html",
     }
 }
 

@@ -16,6 +16,7 @@
 
 pub mod archive;
 pub mod bundle;
+pub mod document_backend;
 pub mod document_export;
 pub mod file_utils;
 pub mod heif;

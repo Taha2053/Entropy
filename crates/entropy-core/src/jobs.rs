@@ -134,6 +134,7 @@ pub enum ConvertFormat {
     Epub,
     Txt,
     Md,
+    Html,
 }
 
 impl ConvertFormat {
@@ -192,6 +193,7 @@ impl ConvertFormat {
                 | Self::Epub
                 | Self::Txt
                 | Self::Md
+                | Self::Html
         )
     }
 

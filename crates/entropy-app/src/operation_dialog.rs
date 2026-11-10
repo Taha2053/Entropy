@@ -164,6 +164,20 @@ fn populate_formats(combo: &Choice, kind: FileKind) {
             }
             combo.set_active_id("docx");
         }
+        FileKind::Document => {
+            for (id, label) in [
+                ("docx", "Microsoft Word (DOCX)"),
+                ("pages", "Apple Pages (PAGES)"),
+                ("md", "Markdown (MD)"),
+                ("txt", "Plain Text (TXT)"),
+                ("epub", "EPUB eBook"),
+                ("html", "HTML Document"),
+                ("pdf", "PDF Document"),
+            ] {
+                add_format(combo, id, label);
+            }
+            combo.set_active_id("docx");
+        }
         _ => {}
     }
 }
@@ -200,6 +214,7 @@ fn selected_format(combo: &Choice) -> Result<ConvertFormat, String> {
         Some("epub") => Ok(ConvertFormat::Epub),
         Some("txt") => Ok(ConvertFormat::Txt),
         Some("md") => Ok(ConvertFormat::Md),
+        Some("html") | Some("htm") => Ok(ConvertFormat::Html),
         _ => Err("Choose an output format".into()),
     }
 }

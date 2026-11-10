@@ -396,6 +396,28 @@ fn pdf_capabilities() -> Vec<Capability> {
         },
     ]
 }
+fn document_capabilities() -> Vec<Capability> {
+    vec![
+        Capability {
+            operation: OperationId::Convert,
+            label: "Convert",
+            icon: "document-save-as-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::Inspect,
+            label: "Inspect",
+            icon: "dialog-information-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::Rename,
+            label: "Rename",
+            icon: "document-edit-symbolic",
+            loss: LossClass::Lossless,
+        },
+    ]
+}
 
 fn archive_capabilities() -> Vec<Capability> {
     vec![
@@ -454,6 +476,7 @@ pub fn capabilities_for_file(file: &DetectedFile) -> Vec<Capability> {
         FileKind::Video => video_capabilities(),
         FileKind::Audio => audio_capabilities(),
         FileKind::Pdf => pdf_capabilities(),
+        FileKind::Document => document_capabilities(),
         FileKind::Archive => archive_capabilities(),
         FileKind::Directory => directory_capabilities(),
         FileKind::Unknown => Vec::new(),
@@ -792,6 +815,57 @@ pub fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
                     description: "Extract Markdown text from all pages",
                 },
             ],
+            FileKind::Document => vec![
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Docx),
+                    label: "DOCX",
+                    icon: "x-office-document-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert to Microsoft Word document",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Pages),
+                    label: "PAGES",
+                    icon: "x-office-document-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert to Apple Pages document",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Md),
+                    label: "Markdown",
+                    icon: "x-office-document-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert to Markdown document",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Txt),
+                    label: "TXT",
+                    icon: "x-office-document-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert to plain text document",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Epub),
+                    label: "EPUB",
+                    icon: "x-office-document-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert to EPUB eBook",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Html),
+                    label: "HTML",
+                    icon: "x-office-document-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Export to HTML document",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Pdf),
+                    label: "PDF",
+                    icon: "x-office-document-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Export document to PDF",
+                },
+            ],
             _ => Vec::new(),
         }
     } else if kinds
@@ -1066,6 +1140,13 @@ pub fn processing_tools_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
                 }
                 items
             }
+            FileKind::Document => vec![WheelItem {
+                action: WheelAction::Tool(OperationId::Inspect),
+                label: "Inspect",
+                icon: "dialog-information-symbolic",
+                loss: LossClass::Lossless,
+                description: "Inspect document metadata and structure",
+            }],
             FileKind::Archive => vec![
                 WheelItem {
                     action: WheelAction::Tool(OperationId::ExtractArchive),
@@ -1211,6 +1292,7 @@ mod tests {
                 FileKind::Video => "clip.mp4",
                 FileKind::Audio => "track.mp3",
                 FileKind::Pdf => "doc.pdf",
+                FileKind::Document => "doc.docx",
                 FileKind::Archive => "bundle.zip",
                 FileKind::Directory => "folder",
                 FileKind::Unknown => "blob.xyz",
@@ -1546,6 +1628,16 @@ mod tests {
         assert!(pdf_items.iter().any(|i| i.label == "EPUB"));
         assert!(pdf_items.iter().any(|i| i.label == "TXT"));
         assert!(pdf_items.iter().any(|i| i.label == "MD"));
+        let doc = make_file(FileKind::Document);
+        let doc_items = conversion_wheel_items(&[doc]);
+        assert_eq!(doc_items.len(), 7);
+        assert!(doc_items.iter().any(|i| i.label == "DOCX"));
+        assert!(doc_items.iter().any(|i| i.label == "PAGES"));
+        assert!(doc_items.iter().any(|i| i.label == "Markdown"));
+        assert!(doc_items.iter().any(|i| i.label == "TXT"));
+        assert!(doc_items.iter().any(|i| i.label == "EPUB"));
+        assert!(doc_items.iter().any(|i| i.label == "HTML"));
+        assert!(doc_items.iter().any(|i| i.label == "PDF"));
         // Empty selection produces valid default formats
         let empty_items = conversion_wheel_items(&[]);
         assert!(!empty_items.is_empty());

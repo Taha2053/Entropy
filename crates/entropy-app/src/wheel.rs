@@ -815,6 +815,7 @@ fn format_icon_name(format: ConvertFormat) -> &'static str {
         ConvertFormat::Epub => "entropy-format-epub-symbolic",
         ConvertFormat::Txt => "entropy-format-txt-symbolic",
         ConvertFormat::Md => "entropy-format-md-symbolic",
+        ConvertFormat::Html => "entropy-format-html-symbolic",
     }
 }
 

@@ -20,6 +20,7 @@ pub enum FileKind {
     Video,
     Audio,
     Pdf,
+    Document,
     Archive,
     Directory,
     Unknown,
@@ -117,6 +118,16 @@ fn detect_with_metadata(
     metadata: &fs::Metadata,
 ) -> Result<DetectedFile, DetectionError> {
     if metadata.is_dir() {
+        if let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && ext.eq_ignore_ascii_case("rtfd")
+        {
+            return Ok(DetectedFile {
+                path: path.to_path_buf(),
+                kind: FileKind::Document,
+                mime: "application/x-rtfd".to_owned(),
+                size: 0,
+            });
+        }
         return Ok(DetectedFile {
             path: path.to_path_buf(),
             kind: FileKind::Directory,
@@ -191,6 +202,15 @@ fn detect_with_metadata(
         });
     }
 
+    if is_rtf(&header) {
+        return Ok(DetectedFile {
+            path: path.to_path_buf(),
+            kind: FileKind::Document,
+            mime: "text/rtf".to_owned(),
+            size,
+        });
+    }
+
     if let Some(inferred) = infer::get(&header) {
         let mime_str = inferred.mime_type();
         let kind = mime_to_kind(mime_str);
@@ -202,7 +222,78 @@ fn detect_with_metadata(
         });
     }
 
-    // 2. Extension fallback via `mime_guess`.
+    // 2. Extension fallback
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        match ext.to_ascii_lowercase().as_str() {
+            "textclipping" | "clipping" => {
+                return Ok(DetectedFile {
+                    path: path.to_path_buf(),
+                    kind: FileKind::Document,
+                    mime: "application/x-textclipping".to_owned(),
+                    size,
+                });
+            }
+            "md" | "markdown" => {
+                return Ok(DetectedFile {
+                    path: path.to_path_buf(),
+                    kind: FileKind::Document,
+                    mime: "text/markdown".to_owned(),
+                    size,
+                });
+            }
+            "pages" => {
+                return Ok(DetectedFile {
+                    path: path.to_path_buf(),
+                    kind: FileKind::Document,
+                    mime: "application/vnd.apple.pages".to_owned(),
+                    size,
+                });
+            }
+            "docx" => {
+                return Ok(DetectedFile {
+                    path: path.to_path_buf(),
+                    kind: FileKind::Document,
+                    mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                        .to_owned(),
+                    size,
+                });
+            }
+            "epub" => {
+                return Ok(DetectedFile {
+                    path: path.to_path_buf(),
+                    kind: FileKind::Document,
+                    mime: "application/epub+zip".to_owned(),
+                    size,
+                });
+            }
+            "txt" => {
+                return Ok(DetectedFile {
+                    path: path.to_path_buf(),
+                    kind: FileKind::Document,
+                    mime: "text/plain".to_owned(),
+                    size,
+                });
+            }
+            "html" | "htm" => {
+                return Ok(DetectedFile {
+                    path: path.to_path_buf(),
+                    kind: FileKind::Document,
+                    mime: "text/html".to_owned(),
+                    size,
+                });
+            }
+            "rtf" => {
+                return Ok(DetectedFile {
+                    path: path.to_path_buf(),
+                    kind: FileKind::Document,
+                    mime: "text/rtf".to_owned(),
+                    size,
+                });
+            }
+            _ => {}
+        }
+    }
+
     if let Some(guessed) = mime_guess::from_path(path).first() {
         let mime_str = guessed.as_ref();
         let kind = mime_to_kind(mime_str);
@@ -287,6 +378,11 @@ fn is_avi(buf: &[u8]) -> bool {
     buf.len() >= 12 && buf.starts_with(b"RIFF") && &buf[8..12] == b"AVI "
 }
 
+/// Returns `true` if `buf` starts with Rich Text Format magic bytes `{\rtf`.
+fn is_rtf(buf: &[u8]) -> bool {
+    buf.starts_with(b"{\\rtf")
+}
+
 /// Map a MIME type string to a [`FileKind`].
 fn mime_to_kind(mime: &str) -> FileKind {
     // Primary type is the part before the slash.
@@ -295,10 +391,17 @@ fn mime_to_kind(mime: &str) -> FileKind {
         "image" => FileKind::Image,
         "video" => FileKind::Video,
         "audio" => FileKind::Audio,
+        "text" => FileKind::Document,
         _ => {
             // Specific subtypes that don't follow the primary-type convention.
             match mime {
                 "application/pdf" => FileKind::Pdf,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                | "application/msword"
+                | "application/epub+zip"
+                | "application/rtf"
+                | "application/x-rtf"
+                | "application/vnd.apple.pages" => FileKind::Document,
                 // The bundled archive backend supports ZIP, TAR, and gzip/TAR.GZ.
                 // Other archive MIME types stay unknown so the wheel never
                 // advertises an extraction operation that cannot execute.

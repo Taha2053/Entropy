@@ -35,6 +35,7 @@ fn kind_label(kind: FileKind) -> &'static str {
         FileKind::Video => "Video",
         FileKind::Audio => "Audio",
         FileKind::Pdf => "PDF",
+        FileKind::Document => "Document",
         FileKind::Archive => "Archive",
         FileKind::Directory => "Folder",
         FileKind::Unknown => "Unknown",

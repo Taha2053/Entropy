@@ -47,6 +47,45 @@ pub fn export_pdf_to_md(pages: &[String]) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// Convert extracted PDF page texts into a clean standalone HTML document.
+pub fn export_pdf_to_html(title: &str, pages: &[String]) -> Vec<u8> {
+    let mut html = format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{}</title>
+  <style>
+    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; line-height: 1.6; max-width: 800px; margin: 40px auto; padding: 0 20px; color: #222; }}
+    .page {{ margin-bottom: 40px; padding-bottom: 20px; border-bottom: 1px solid #eee; }}
+    h2 {{ color: #3157D5; margin-top: 0; }}
+    p {{ margin: 0.5em 0; white-space: pre-wrap; }}
+  </style>
+</head>
+<body>
+"#,
+        xml_escape(title)
+    );
+
+    for (idx, page_text) in pages.iter().enumerate() {
+        let page_num = idx + 1;
+        html.push_str(&format!(
+            "  <div class=\"page\">\n    <h2>Page {}</h2>\n",
+            page_num
+        ));
+        for line in page_text.lines() {
+            let escaped = xml_escape(line.trim());
+            if !escaped.is_empty() {
+                html.push_str(&format!("    <p>{}</p>\n", escaped));
+            }
+        }
+        html.push_str("  </div>\n");
+    }
+
+    html.push_str("</body>\n</html>\n");
+    html.into_bytes()
+}
+
 /// Convert extracted PDF page texts into a standard Microsoft Word DOCX document.
 pub fn export_pdf_to_docx(pages: &[String]) -> Result<Vec<u8>, JobError> {
     let cursor = Cursor::new(Vec::new());
@@ -536,4 +575,316 @@ pub fn export_pdf_to_pages(title: &str, pages: &[String]) -> Result<Vec<u8>, Job
         message: format!("failed finishing pages package: {e}"),
     })?;
     Ok(res.into_inner())
+}
+
+/// Extract text content from raw RTF bytes.
+pub fn extract_text_from_rtf(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    let len = bytes.len();
+    let mut skip_depth = 0usize;
+    let mut group_stack = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        match b {
+            b'{' => {
+                i += 1;
+                group_stack.push(skip_depth > 0);
+            }
+            b'}' => {
+                i += 1;
+                if let Some(was_skipping) = group_stack.pop()
+                    && !was_skipping
+                    && skip_depth > 0
+                {
+                    skip_depth -= 1;
+                }
+            }
+            b'\\' => {
+                i += 1;
+                if i >= len {
+                    break;
+                }
+                let next = bytes[i];
+                match next {
+                    b'\\' | b'{' | b'}' => {
+                        if skip_depth == 0 {
+                            out.push(next as char);
+                        }
+                        i += 1;
+                    }
+                    b'\'' => {
+                        i += 1;
+                        if i + 2 <= len {
+                            if let Ok(hex_str) = std::str::from_utf8(&bytes[i..i + 2])
+                                && let Ok(val) = u8::from_str_radix(hex_str, 16)
+                                && skip_depth == 0
+                            {
+                                out.push(val as char);
+                            }
+                            i += 2;
+                        }
+                    }
+                    b'*' => {
+                        skip_depth += 1;
+                        i += 1;
+                    }
+                    _ => {
+                        let start = i;
+                        while i < len && bytes[i].is_ascii_alphabetic() {
+                            i += 1;
+                        }
+                        let word = &bytes[start..i];
+                        if i < len && (bytes[i] == b'-' || bytes[i].is_ascii_digit()) {
+                            i += 1;
+                            while i < len && bytes[i].is_ascii_digit() {
+                                i += 1;
+                            }
+                        }
+                        if i < len && bytes[i] == b' ' {
+                            i += 1;
+                        }
+
+                        if word == b"fonttbl"
+                            || word == b"colortbl"
+                            || word == b"stylesheet"
+                            || word == b"info"
+                            || word == b"pict"
+                        {
+                            skip_depth += 1;
+                        } else if word == b"par"
+                            || word == b"line"
+                            || word == b"row"
+                            || word == b"sect"
+                        {
+                            if skip_depth == 0 {
+                                out.push('\n');
+                            }
+                        } else if word == b"tab" && skip_depth == 0 {
+                            out.push('\t');
+                        }
+                    }
+                }
+            }
+            b'\r' | b'\n' => {
+                i += 1;
+            }
+            _ => {
+                if skip_depth == 0 {
+                    out.push(b as char);
+                }
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Extract text content from an RTFD directory.
+pub fn extract_text_from_rtfd(dir_path: &std::path::Path) -> Result<String, JobError> {
+    let rtf_file = dir_path.join("TXT.rtf");
+    if rtf_file.is_file() {
+        let bytes = std::fs::read(&rtf_file).map_err(|e| JobError::EngineFailed {
+            message: format!("failed reading {}: {e}", rtf_file.display()),
+        })?;
+        Ok(extract_text_from_rtf(&bytes))
+    } else {
+        for entry in std::fs::read_dir(dir_path).map_err(|e| JobError::EngineFailed {
+            message: format!("failed reading directory {}: {e}", dir_path.display()),
+        })? {
+            let entry = entry.map_err(|e| JobError::EngineFailed {
+                message: format!("failed reading entry in {}: {e}", dir_path.display()),
+            })?;
+            if entry
+                .path()
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("rtf"))
+            {
+                let bytes = std::fs::read(entry.path()).map_err(|e| JobError::EngineFailed {
+                    message: format!("failed reading {}: {e}", entry.path().display()),
+                })?;
+                return Ok(extract_text_from_rtf(&bytes));
+            }
+        }
+        Err(JobError::EngineFailed {
+            message: format!("no TXT.rtf found in RTFD bundle {}", dir_path.display()),
+        })
+    }
+}
+
+/// Extract text content from a .textclipping or .clipping file.
+pub fn extract_text_from_textclipping(path: &std::path::Path) -> Result<String, JobError> {
+    let bytes = std::fs::read(path).map_err(|e| JobError::EngineFailed {
+        message: format!("failed reading clipping {}: {e}", path.display()),
+    })?;
+
+    if bytes.starts_with(b"{\\rtf") {
+        return Ok(extract_text_from_rtf(&bytes));
+    }
+
+    if let Ok(s) = std::str::from_utf8(&bytes) {
+        if s.contains("<plist") && s.contains("<string>") {
+            let mut result = String::new();
+            let mut rest = s;
+            while let Some(start) = rest.find("<string>") {
+                let after_open = &rest[start + 8..];
+                if let Some(end) = after_open.find("</string>") {
+                    let text = &after_open[..end];
+                    if !result.is_empty() {
+                        result.push('\n');
+                    }
+                    result.push_str(text);
+                    rest = &after_open[end + 9..];
+                } else {
+                    break;
+                }
+            }
+            if !result.is_empty() {
+                return Ok(result);
+            }
+        }
+        return Ok(s.to_string());
+    }
+
+    let mut printable = String::new();
+    for &b in &bytes {
+        if b.is_ascii_graphic() || b == b' ' || b == b'\n' || b == b'\t' {
+            printable.push(b as char);
+        }
+    }
+    if !printable.is_empty() {
+        Ok(printable)
+    } else {
+        Err(JobError::EngineFailed {
+            message: format!("no extractable text found in clipping {}", path.display()),
+        })
+    }
+}
+
+/// Extract page texts from a Microsoft Word .docx file.
+pub fn extract_text_from_docx(bytes: &[u8]) -> Result<Vec<String>, JobError> {
+    let cursor = Cursor::new(bytes);
+    let mut zip = zip::read::ZipArchive::new(cursor).map_err(|e| JobError::EngineFailed {
+        message: format!("invalid docx zip container: {e}"),
+    })?;
+
+    let mut doc_file = zip
+        .by_name("word/document.xml")
+        .map_err(|e| JobError::EngineFailed {
+            message: format!("missing word/document.xml in docx: {e}"),
+        })?;
+
+    let mut xml = String::new();
+    use std::io::Read;
+    doc_file
+        .read_to_string(&mut xml)
+        .map_err(|e| JobError::EngineFailed {
+            message: format!("failed reading word/document.xml: {e}"),
+        })?;
+
+    let mut pages = Vec::new();
+    let mut current_page = String::new();
+
+    let mut rest = xml.as_str();
+    while !rest.is_empty() {
+        if let Some(open) = rest.find("<w:") {
+            let tag_content = &rest[open..];
+            if let Some(close) = tag_content.find('>') {
+                let tag = &tag_content[..close + 1];
+                if tag.starts_with("<w:t>") || tag.starts_with("<w:t ") {
+                    let after_tag = &tag_content[close + 1..];
+                    if let Some(end_tag) = after_tag.find("</w:t>") {
+                        let text = &after_tag[..end_tag];
+                        current_page.push_str(text);
+                        rest = &after_tag[end_tag + 6..];
+                        continue;
+                    }
+                } else if tag.contains("w:type=\"page\"") {
+                    pages.push(current_page.clone());
+                    current_page.clear();
+                } else if tag == "</w:p>" {
+                    current_page.push('\n');
+                }
+                rest = &tag_content[close + 1..];
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    if !current_page.trim().is_empty() || pages.is_empty() {
+        pages.push(current_page);
+    }
+    Ok(pages)
+}
+
+/// Extract document page texts from an input document file.
+pub fn extract_text_from_document_file(path: &std::path::Path) -> Result<Vec<String>, JobError> {
+    if path.is_dir() {
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("rtfd"))
+        {
+            let text = extract_text_from_rtfd(path)?;
+            return Ok(vec![text]);
+        }
+        return Err(JobError::InvalidRequest {
+            message: format!("unsupported directory document: {}", path.display()),
+        });
+    }
+
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let ext_lower = ext.to_ascii_lowercase();
+        match ext_lower.as_str() {
+            "rtf" => {
+                let bytes = std::fs::read(path).map_err(|e| JobError::EngineFailed {
+                    message: format!("failed reading {}: {e}", path.display()),
+                })?;
+                return Ok(vec![extract_text_from_rtf(&bytes)]);
+            }
+            "textclipping" | "clipping" => {
+                let text = extract_text_from_textclipping(path)?;
+                return Ok(vec![text]);
+            }
+            "docx" => {
+                let bytes = std::fs::read(path).map_err(|e| JobError::EngineFailed {
+                    message: format!("failed reading {}: {e}", path.display()),
+                })?;
+                return extract_text_from_docx(&bytes);
+            }
+            "pages" => {
+                if let Ok(bytes) = std::fs::read(path) {
+                    let cursor = Cursor::new(&bytes);
+                    if let Ok(mut zip) = zip::read::ZipArchive::new(cursor) {
+                        use std::io::Read;
+                        if let Ok(mut f) = zip.by_name("Document.txt") {
+                            let mut s = String::new();
+                            if f.read_to_string(&mut s).is_ok() {
+                                return Ok(vec![s]);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let bytes = std::fs::read(path).map_err(|e| JobError::EngineFailed {
+        message: format!("failed reading {}: {e}", path.display()),
+    })?;
+    if bytes.starts_with(b"{\\rtf") {
+        return Ok(vec![extract_text_from_rtf(&bytes)]);
+    }
+
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let pages: Vec<String> = text
+        .split('\x0c')
+        .flat_map(|part| part.split("\n---\n"))
+        .map(|s| s.to_string())
+        .collect();
+
+    Ok(pages)
 }
