@@ -21,6 +21,14 @@ pub enum FileKind {
     Audio,
     Pdf,
     Document,
+    #[serde(
+        alias = "Presentation",
+        alias = "slide",
+        alias = "presentation",
+        alias = "Slides",
+        alias = "slides"
+    )]
+    Slide,
     Archive,
     Directory,
     Unknown,
@@ -210,6 +218,34 @@ fn detect_with_metadata(
             size,
         });
     }
+    if is_pptx(&header, path) {
+        return Ok(DetectedFile {
+            path: path.to_path_buf(),
+            kind: FileKind::Slide,
+            mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                .to_owned(),
+            size,
+        });
+    }
+
+    if is_ppt(&header, path) {
+        return Ok(DetectedFile {
+            path: path.to_path_buf(),
+            kind: FileKind::Slide,
+            mime: "application/vnd.ms-powerpoint".to_owned(),
+            size,
+        });
+    }
+
+    if is_docx(&header, path) {
+        return Ok(DetectedFile {
+            path: path.to_path_buf(),
+            kind: FileKind::Document,
+            mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                .to_owned(),
+            size,
+        });
+    }
 
     if let Some(inferred) = infer::get(&header) {
         let mime_str = inferred.mime_type();
@@ -287,6 +323,24 @@ fn detect_with_metadata(
                     path: path.to_path_buf(),
                     kind: FileKind::Document,
                     mime: "text/rtf".to_owned(),
+                    size,
+                });
+            }
+            "pptx" | "ppsx" | "potx" => {
+                return Ok(DetectedFile {
+                    path: path.to_path_buf(),
+                    kind: FileKind::Slide,
+                    mime:
+                        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                            .to_owned(),
+                    size,
+                });
+            }
+            "ppt" | "pps" | "pot" => {
+                return Ok(DetectedFile {
+                    path: path.to_path_buf(),
+                    kind: FileKind::Slide,
+                    mime: "application/vnd.ms-powerpoint".to_owned(),
                     size,
                 });
             }
@@ -383,6 +437,52 @@ fn is_rtf(buf: &[u8]) -> bool {
     buf.starts_with(b"{\\rtf")
 }
 
+/// Returns `true` if `buf` starts with PKZip and indicates a PPTX presentation.
+fn is_pptx(buf: &[u8], path: &Path) -> bool {
+    if !buf.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
+        return false;
+    }
+    if buf.windows(4).any(|w| w == b"ppt/") {
+        return true;
+    }
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case("pptx")
+            || e.eq_ignore_ascii_case("ppsx")
+            || e.eq_ignore_ascii_case("potx")
+    })
+}
+
+/// Returns `true` if `buf` starts with OLE2 Compound Document and indicates a PPT presentation.
+fn is_ppt(buf: &[u8], path: &Path) -> bool {
+    if !buf.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
+        return false;
+    }
+    let has_ppt_marker = buf
+        .windows(10)
+        .any(|w| w == [b'P', 0, b'o', 0, b'w', 0, b'e', 0, b'r', 0]);
+    if has_ppt_marker {
+        return true;
+    }
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case("ppt")
+            || e.eq_ignore_ascii_case("pps")
+            || e.eq_ignore_ascii_case("pot")
+    })
+}
+
+/// Returns `true` if `buf` starts with PKZip and indicates a DOCX document.
+fn is_docx(buf: &[u8], path: &Path) -> bool {
+    if !buf.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
+        return false;
+    }
+    if buf.windows(5).any(|w| w == b"word/") {
+        return true;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("docx"))
+}
+
 /// Map a MIME type string to a [`FileKind`].
 fn mime_to_kind(mime: &str) -> FileKind {
     // Primary type is the part before the slash.
@@ -402,6 +502,11 @@ fn mime_to_kind(mime: &str) -> FileKind {
                 | "application/rtf"
                 | "application/x-rtf"
                 | "application/vnd.apple.pages" => FileKind::Document,
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                | "application/vnd.openxmlformats-officedocument.presentationml.slideshow"
+                | "application/vnd.ms-powerpoint"
+                | "application/powerpoint"
+                | "application/x-mspowerpoint" => FileKind::Slide,
                 // The bundled archive backend supports ZIP, TAR, and gzip/TAR.GZ.
                 // Other archive MIME types stay unknown so the wheel never
                 // advertises an extraction operation that cannot execute.

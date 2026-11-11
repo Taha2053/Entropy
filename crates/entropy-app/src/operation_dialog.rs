@@ -178,6 +178,12 @@ fn populate_formats(combo: &Choice, kind: FileKind) {
             }
             combo.set_active_id("docx");
         }
+        FileKind::Slide => {
+            for (id, label) in [("pdf", "PDF Document"), ("jpeg", "JPG"), ("png", "PNG")] {
+                add_format(combo, id, label);
+            }
+            combo.set_active_id("pdf");
+        }
         _ => {}
     }
 }

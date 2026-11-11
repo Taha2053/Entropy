@@ -28,6 +28,8 @@ pub mod pdf_organizer;
 pub mod process;
 pub mod registry;
 pub mod scheduler;
+pub mod slide_backend;
+pub mod slide_font;
 pub mod workflow;
 
 use std::path::PathBuf;

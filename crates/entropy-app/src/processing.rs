@@ -152,6 +152,9 @@ impl ProcessingService {
             registry.register(MediaBackend::new(Arc::clone(&runner)));
             registry.register(PdfBackend::new(Arc::clone(&runner)));
             registry.register(entropy_engine::document_backend::DocumentBackend::new());
+            registry.register(
+                entropy_engine::slide_backend::SlideBackend::new_with_runner(Arc::clone(&runner)),
+            );
             registry.register(ArchiveBackend::new());
             registry.register(FileUtilitiesBackend::new());
             let scheduler = Arc::new(BoundedScheduler::new(concurrency, max_history));

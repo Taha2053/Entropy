@@ -419,6 +419,29 @@ fn document_capabilities() -> Vec<Capability> {
     ]
 }
 
+fn slide_capabilities() -> Vec<Capability> {
+    vec![
+        Capability {
+            operation: OperationId::Convert,
+            label: "Convert",
+            icon: "document-save-as-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::Inspect,
+            label: "Inspect",
+            icon: "dialog-information-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::Rename,
+            label: "Rename",
+            icon: "document-edit-symbolic",
+            loss: LossClass::Lossless,
+        },
+    ]
+}
+
 fn archive_capabilities() -> Vec<Capability> {
     vec![
         Capability {
@@ -477,6 +500,7 @@ pub fn capabilities_for_file(file: &DetectedFile) -> Vec<Capability> {
         FileKind::Audio => audio_capabilities(),
         FileKind::Pdf => pdf_capabilities(),
         FileKind::Document => document_capabilities(),
+        FileKind::Slide => slide_capabilities(),
         FileKind::Archive => archive_capabilities(),
         FileKind::Directory => directory_capabilities(),
         FileKind::Unknown => Vec::new(),
@@ -866,6 +890,29 @@ pub fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
                     description: "Export document to PDF",
                 },
             ],
+            FileKind::Slide => vec![
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Pdf),
+                    label: "PDF",
+                    icon: "x-office-document-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Export presentation to PDF document",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Jpeg),
+                    label: "JPG",
+                    icon: "image-x-generic-symbolic",
+                    loss: LossClass::Lossy,
+                    description: "Render slides to high-quality JPG images",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Png),
+                    label: "PNG",
+                    icon: "image-x-generic-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Render slides to lossless PNG images",
+                },
+            ],
             _ => Vec::new(),
         }
     } else if kinds
@@ -1147,6 +1194,13 @@ pub fn processing_tools_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
                 loss: LossClass::Lossless,
                 description: "Inspect document metadata and structure",
             }],
+            FileKind::Slide => vec![WheelItem {
+                action: WheelAction::Tool(OperationId::Inspect),
+                label: "Inspect",
+                icon: "dialog-information-symbolic",
+                loss: LossClass::Lossless,
+                description: "Inspect presentation slides and metadata",
+            }],
             FileKind::Archive => vec![
                 WheelItem {
                     action: WheelAction::Tool(OperationId::ExtractArchive),
@@ -1293,6 +1347,7 @@ mod tests {
                 FileKind::Audio => "track.mp3",
                 FileKind::Pdf => "doc.pdf",
                 FileKind::Document => "doc.docx",
+                FileKind::Slide => "presentation.pptx",
                 FileKind::Archive => "bundle.zip",
                 FileKind::Directory => "folder",
                 FileKind::Unknown => "blob.xyz",
