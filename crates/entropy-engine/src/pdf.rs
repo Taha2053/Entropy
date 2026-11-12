@@ -291,6 +291,9 @@ fn format_to_extension(fmt: ConvertFormat) -> &'static str {
         ConvertFormat::Txt => "txt",
         ConvertFormat::Md => "md",
         ConvertFormat::Html => "html",
+        ConvertFormat::Ods => "ods",
+        ConvertFormat::Csv => "csv",
+        ConvertFormat::Tsv => "tsv",
     }
 }
 

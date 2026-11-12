@@ -131,6 +131,9 @@ pub enum ConvertFormat {
     Pages,
     Pptx,
     Xlsx,
+    Ods,
+    Csv,
+    Tsv,
     Epub,
     Txt,
     Md,
@@ -190,6 +193,9 @@ impl ConvertFormat {
                 | Self::Pages
                 | Self::Pptx
                 | Self::Xlsx
+                | Self::Ods
+                | Self::Csv
+                | Self::Tsv
                 | Self::Epub
                 | Self::Txt
                 | Self::Md
@@ -201,8 +207,12 @@ impl ConvertFormat {
     pub fn is_pdf(&self) -> bool {
         matches!(self, Self::Pdf)
     }
-}
 
+    /// Return true if the format is a spreadsheet format.
+    pub fn is_spreadsheet(&self) -> bool {
+        matches!(self, Self::Xlsx | Self::Ods | Self::Csv | Self::Tsv)
+    }
+}
 /// Preset quality/speed/size trade-off for media encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MediaPreset {

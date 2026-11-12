@@ -65,6 +65,9 @@
     <file alias="entropy-format-wma-symbolic.svg">icons/format/format-wma-symbolic.svg</file>
     <file alias="entropy-mute-symbolic.svg">icons/format/mute-symbolic.svg</file>
     <file alias="entropy-format-wmv-symbolic.svg">icons/format/format-wmv-symbolic.svg</file>
+    <file alias="entropy-format-ods-symbolic.svg">icons/format/format-ods-symbolic.svg</file>
+    <file alias="entropy-format-csv-symbolic.svg">icons/format/format-csv-symbolic.svg</file>
+    <file alias="entropy-format-tsv-symbolic.svg">icons/format/format-tsv-symbolic.svg</file>
   </gresource>
   <gresource prefix="/io/entropy/Entropy/icons/scalable/apps">
     <file alias="io.entropy.Entropy.svg">icons/io.entropy.Entropy.svg</file>

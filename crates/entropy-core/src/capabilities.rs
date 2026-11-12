@@ -442,6 +442,29 @@ fn slide_capabilities() -> Vec<Capability> {
     ]
 }
 
+fn spreadsheet_capabilities() -> Vec<Capability> {
+    vec![
+        Capability {
+            operation: OperationId::Convert,
+            label: "Convert",
+            icon: "document-save-as-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::Inspect,
+            label: "Inspect",
+            icon: "dialog-information-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::Rename,
+            label: "Rename",
+            icon: "document-edit-symbolic",
+            loss: LossClass::Lossless,
+        },
+    ]
+}
+
 fn archive_capabilities() -> Vec<Capability> {
     vec![
         Capability {
@@ -501,6 +524,7 @@ pub fn capabilities_for_file(file: &DetectedFile) -> Vec<Capability> {
         FileKind::Pdf => pdf_capabilities(),
         FileKind::Document => document_capabilities(),
         FileKind::Slide => slide_capabilities(),
+        FileKind::Spreadsheet => spreadsheet_capabilities(),
         FileKind::Archive => archive_capabilities(),
         FileKind::Directory => directory_capabilities(),
         FileKind::Unknown => Vec::new(),
@@ -913,6 +937,43 @@ pub fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
                     description: "Render slides to lossless PNG images",
                 },
             ],
+            FileKind::Spreadsheet => vec![
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Xlsx),
+                    label: "XLSX",
+                    icon: "x-office-spreadsheet-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert to Microsoft Excel spreadsheet",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Ods),
+                    label: "ODS",
+                    icon: "x-office-spreadsheet-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert to OpenDocument spreadsheet",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Csv),
+                    label: "CSV",
+                    icon: "x-office-spreadsheet-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Export to Comma-Separated Values",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Tsv),
+                    label: "TSV",
+                    icon: "x-office-spreadsheet-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Export to Tab-Separated Values",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Pdf),
+                    label: "PDF",
+                    icon: "x-office-document-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Export spreadsheet to PDF document",
+                },
+            ],
             _ => Vec::new(),
         }
     } else if kinds
@@ -1201,6 +1262,13 @@ pub fn processing_tools_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
                 loss: LossClass::Lossless,
                 description: "Inspect presentation slides and metadata",
             }],
+            FileKind::Spreadsheet => vec![WheelItem {
+                action: WheelAction::Tool(OperationId::Inspect),
+                label: "Inspect",
+                icon: "dialog-information-symbolic",
+                loss: LossClass::Lossless,
+                description: "Inspect spreadsheet structure and sheets",
+            }],
             FileKind::Archive => vec![
                 WheelItem {
                     action: WheelAction::Tool(OperationId::ExtractArchive),
@@ -1348,6 +1416,7 @@ mod tests {
                 FileKind::Pdf => "doc.pdf",
                 FileKind::Document => "doc.docx",
                 FileKind::Slide => "presentation.pptx",
+                FileKind::Spreadsheet => "sheet.xlsx",
                 FileKind::Archive => "bundle.zip",
                 FileKind::Directory => "folder",
                 FileKind::Unknown => "blob.xyz",

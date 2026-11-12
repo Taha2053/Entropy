@@ -184,6 +184,18 @@ fn populate_formats(combo: &Choice, kind: FileKind) {
             }
             combo.set_active_id("pdf");
         }
+        FileKind::Spreadsheet => {
+            for (id, label) in [
+                ("xlsx", "Microsoft Excel (XLSX)"),
+                ("ods", "OpenDocument Spreadsheet (ODS)"),
+                ("csv", "Comma-Separated Values (CSV)"),
+                ("tsv", "Tab-Separated Values (TSV)"),
+                ("pdf", "PDF Document"),
+            ] {
+                add_format(combo, id, label);
+            }
+            combo.set_active_id("xlsx");
+        }
         _ => {}
     }
 }
@@ -221,6 +233,9 @@ fn selected_format(combo: &Choice) -> Result<ConvertFormat, String> {
         Some("txt") => Ok(ConvertFormat::Txt),
         Some("md") => Ok(ConvertFormat::Md),
         Some("html") | Some("htm") => Ok(ConvertFormat::Html),
+        Some("ods") => Ok(ConvertFormat::Ods),
+        Some("csv") => Ok(ConvertFormat::Csv),
+        Some("tsv") => Ok(ConvertFormat::Tsv),
         _ => Err("Choose an output format".into()),
     }
 }

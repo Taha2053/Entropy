@@ -29,6 +29,8 @@ pub enum FileKind {
         alias = "slides"
     )]
     Slide,
+    #[serde(alias = "spreadsheet", alias = "Spreadsheets", alias = "spreadsheets")]
+    Spreadsheet,
     Archive,
     Directory,
     Unknown,
@@ -246,6 +248,32 @@ fn detect_with_metadata(
             size,
         });
     }
+    if is_xlsx(&header, path) {
+        return Ok(DetectedFile {
+            path: path.to_path_buf(),
+            kind: FileKind::Spreadsheet,
+            mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".to_owned(),
+            size,
+        });
+    }
+
+    if is_ods(&header, path) {
+        return Ok(DetectedFile {
+            path: path.to_path_buf(),
+            kind: FileKind::Spreadsheet,
+            mime: "application/vnd.oasis.opendocument.spreadsheet".to_owned(),
+            size,
+        });
+    }
+
+    if is_xls(&header, path) {
+        return Ok(DetectedFile {
+            path: path.to_path_buf(),
+            kind: FileKind::Spreadsheet,
+            mime: "application/vnd.ms-excel".to_owned(),
+            size,
+        });
+    }
 
     if let Some(inferred) = infer::get(&header) {
         let mime_str = inferred.mime_type();
@@ -341,6 +369,47 @@ fn detect_with_metadata(
                     path: path.to_path_buf(),
                     kind: FileKind::Slide,
                     mime: "application/vnd.ms-powerpoint".to_owned(),
+                    size,
+                });
+            }
+            "xlsx" | "xlsm" | "xltx" => {
+                return Ok(DetectedFile {
+                    path: path.to_path_buf(),
+                    kind: FileKind::Spreadsheet,
+                    mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                        .to_owned(),
+                    size,
+                });
+            }
+            "ods" | "ots" => {
+                return Ok(DetectedFile {
+                    path: path.to_path_buf(),
+                    kind: FileKind::Spreadsheet,
+                    mime: "application/vnd.oasis.opendocument.spreadsheet".to_owned(),
+                    size,
+                });
+            }
+            "csv" => {
+                return Ok(DetectedFile {
+                    path: path.to_path_buf(),
+                    kind: FileKind::Spreadsheet,
+                    mime: "text/csv".to_owned(),
+                    size,
+                });
+            }
+            "tsv" | "tab" => {
+                return Ok(DetectedFile {
+                    path: path.to_path_buf(),
+                    kind: FileKind::Spreadsheet,
+                    mime: "text/tab-separated-values".to_owned(),
+                    size,
+                });
+            }
+            "xls" | "xlt" => {
+                return Ok(DetectedFile {
+                    path: path.to_path_buf(),
+                    kind: FileKind::Spreadsheet,
+                    mime: "application/vnd.ms-excel".to_owned(),
                     size,
                 });
             }
@@ -483,6 +552,50 @@ fn is_docx(buf: &[u8], path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("docx"))
 }
 
+/// Returns `true` if `buf` starts with PKZip and indicates an XLSX spreadsheet.
+fn is_xlsx(buf: &[u8], path: &Path) -> bool {
+    if !buf.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
+        return false;
+    }
+    if buf.windows(3).any(|w| w == b"xl/") {
+        return true;
+    }
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case("xlsx")
+            || e.eq_ignore_ascii_case("xlsm")
+            || e.eq_ignore_ascii_case("xltx")
+    })
+}
+
+/// Returns `true` if `buf` starts with PKZip and indicates an ODS spreadsheet.
+fn is_ods(buf: &[u8], path: &Path) -> bool {
+    if !buf.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
+        return false;
+    }
+    if buf.windows(25).any(|w| w == b"opendocument.spreadsheet") {
+        return true;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ods") || e.eq_ignore_ascii_case("ots"))
+}
+
+/// Returns `true` if `buf` starts with OLE2 Compound Document and indicates an XLS spreadsheet.
+fn is_xls(buf: &[u8], path: &Path) -> bool {
+    if !buf.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
+        return false;
+    }
+    let has_book_marker = buf.windows(8).any(|w| {
+        w == [b'W', 0, b'o', 0, b'r', 0, b'k', 0] || w == [b'B', 0, b'o', 0, b'o', 0, b'k', 0]
+    });
+    if has_book_marker {
+        return true;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("xls") || e.eq_ignore_ascii_case("xlt"))
+}
+
 /// Map a MIME type string to a [`FileKind`].
 fn mime_to_kind(mime: &str) -> FileKind {
     // Primary type is the part before the slash.
@@ -507,6 +620,16 @@ fn mime_to_kind(mime: &str) -> FileKind {
                 | "application/vnd.ms-powerpoint"
                 | "application/powerpoint"
                 | "application/x-mspowerpoint" => FileKind::Slide,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                | "application/vnd.openxmlformats-officedocument.spreadsheetml.template"
+                | "application/vnd.ms-excel.sheet.macroEnabled.12"
+                | "application/vnd.oasis.opendocument.spreadsheet"
+                | "application/x-vnd.oasis.opendocument.spreadsheet"
+                | "application/vnd.ms-excel"
+                | "application/msexcel"
+                | "application/x-msexcel"
+                | "text/csv"
+                | "text/tab-separated-values" => FileKind::Spreadsheet,
                 // The bundled archive backend supports ZIP, TAR, and gzip/TAR.GZ.
                 // Other archive MIME types stay unknown so the wheel never
                 // advertises an extraction operation that cannot execute.

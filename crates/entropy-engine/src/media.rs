@@ -172,6 +172,9 @@ pub fn format_extension(fmt: ConvertFormat) -> &'static str {
         ConvertFormat::Txt => "txt",
         ConvertFormat::Md => "md",
         ConvertFormat::Html => "html",
+        ConvertFormat::Ods => "ods",
+        ConvertFormat::Csv => "csv",
+        ConvertFormat::Tsv => "tsv",
     }
 }
 
@@ -207,6 +210,9 @@ pub fn format_from_extension(ext: &str) -> Option<ConvertFormat> {
         "epub" => Some(ConvertFormat::Epub),
         "txt" => Some(ConvertFormat::Txt),
         "md" => Some(ConvertFormat::Md),
+        "ods" | "ots" => Some(ConvertFormat::Ods),
+        "csv" => Some(ConvertFormat::Csv),
+        "tsv" | "tab" => Some(ConvertFormat::Tsv),
         _ => None,
     }
 }
@@ -564,6 +570,9 @@ fn muxer_name(format: ConvertFormat) -> Option<&'static str> {
         | ConvertFormat::Epub
         | ConvertFormat::Txt
         | ConvertFormat::Md
+        | ConvertFormat::Ods
+        | ConvertFormat::Csv
+        | ConvertFormat::Tsv
         | ConvertFormat::Html => None,
     }
 }
