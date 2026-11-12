@@ -465,6 +465,29 @@ fn spreadsheet_capabilities() -> Vec<Capability> {
     ]
 }
 
+fn subtitle_capabilities() -> Vec<Capability> {
+    vec![
+        Capability {
+            operation: OperationId::Convert,
+            label: "Convert",
+            icon: "document-save-as-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::Inspect,
+            label: "Inspect",
+            icon: "dialog-information-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
+            operation: OperationId::Rename,
+            label: "Rename",
+            icon: "document-edit-symbolic",
+            loss: LossClass::Lossless,
+        },
+    ]
+}
+
 fn archive_capabilities() -> Vec<Capability> {
     vec![
         Capability {
@@ -525,6 +548,7 @@ pub fn capabilities_for_file(file: &DetectedFile) -> Vec<Capability> {
         FileKind::Document => document_capabilities(),
         FileKind::Slide => slide_capabilities(),
         FileKind::Spreadsheet => spreadsheet_capabilities(),
+        FileKind::Subtitle => subtitle_capabilities(),
         FileKind::Archive => archive_capabilities(),
         FileKind::Directory => directory_capabilities(),
         FileKind::Unknown => Vec::new(),
@@ -974,6 +998,29 @@ pub fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
                     description: "Export spreadsheet to PDF document",
                 },
             ],
+            FileKind::Subtitle => vec![
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Srt),
+                    label: "SRT",
+                    icon: "x-office-document-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert to SubRip subtitle format",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Vtt),
+                    label: "VTT",
+                    icon: "x-office-document-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert to WebVTT subtitle format",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Txt),
+                    label: "TXT",
+                    icon: "x-office-document-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Export subtitle transcript to plain text",
+                },
+            ],
             _ => Vec::new(),
         }
     } else if kinds
@@ -1269,6 +1316,13 @@ pub fn processing_tools_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
                 loss: LossClass::Lossless,
                 description: "Inspect spreadsheet structure and sheets",
             }],
+            FileKind::Subtitle => vec![WheelItem {
+                action: WheelAction::Tool(OperationId::Inspect),
+                label: "Inspect",
+                icon: "dialog-information-symbolic",
+                loss: LossClass::Lossless,
+                description: "Inspect subtitle cues and timing",
+            }],
             FileKind::Archive => vec![
                 WheelItem {
                     action: WheelAction::Tool(OperationId::ExtractArchive),
@@ -1417,6 +1471,7 @@ mod tests {
                 FileKind::Document => "doc.docx",
                 FileKind::Slide => "presentation.pptx",
                 FileKind::Spreadsheet => "sheet.xlsx",
+                FileKind::Subtitle => "caption.srt",
                 FileKind::Archive => "bundle.zip",
                 FileKind::Directory => "folder",
                 FileKind::Unknown => "blob.xyz",

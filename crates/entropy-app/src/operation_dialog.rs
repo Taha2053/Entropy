@@ -196,6 +196,16 @@ fn populate_formats(combo: &Choice, kind: FileKind) {
             }
             combo.set_active_id("xlsx");
         }
+        FileKind::Subtitle => {
+            for (id, label) in [
+                ("srt", "SubRip Subtitle (SRT)"),
+                ("vtt", "WebVTT Subtitle (VTT)"),
+                ("txt", "Plain Text Transcript (TXT)"),
+            ] {
+                add_format(combo, id, label);
+            }
+            combo.set_active_id("srt");
+        }
         _ => {}
     }
 }
@@ -236,6 +246,8 @@ fn selected_format(combo: &Choice) -> Result<ConvertFormat, String> {
         Some("ods") => Ok(ConvertFormat::Ods),
         Some("csv") => Ok(ConvertFormat::Csv),
         Some("tsv") => Ok(ConvertFormat::Tsv),
+        Some("srt") => Ok(ConvertFormat::Srt),
+        Some("vtt") => Ok(ConvertFormat::Vtt),
         _ => Err("Choose an output format".into()),
     }
 }

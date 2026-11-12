@@ -175,6 +175,8 @@ pub fn format_extension(fmt: ConvertFormat) -> &'static str {
         ConvertFormat::Ods => "ods",
         ConvertFormat::Csv => "csv",
         ConvertFormat::Tsv => "tsv",
+        ConvertFormat::Srt => "srt",
+        ConvertFormat::Vtt => "vtt",
     }
 }
 
@@ -213,6 +215,8 @@ pub fn format_from_extension(ext: &str) -> Option<ConvertFormat> {
         "ods" | "ots" => Some(ConvertFormat::Ods),
         "csv" => Some(ConvertFormat::Csv),
         "tsv" | "tab" => Some(ConvertFormat::Tsv),
+        "srt" => Some(ConvertFormat::Srt),
+        "vtt" => Some(ConvertFormat::Vtt),
         _ => None,
     }
 }
@@ -573,7 +577,9 @@ fn muxer_name(format: ConvertFormat) -> Option<&'static str> {
         | ConvertFormat::Ods
         | ConvertFormat::Csv
         | ConvertFormat::Tsv
-        | ConvertFormat::Html => None,
+        | ConvertFormat::Html
+        | ConvertFormat::Srt
+        | ConvertFormat::Vtt => None,
     }
 }
 

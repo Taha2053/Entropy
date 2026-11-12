@@ -294,6 +294,8 @@ fn format_to_extension(fmt: ConvertFormat) -> &'static str {
         ConvertFormat::Ods => "ods",
         ConvertFormat::Csv => "csv",
         ConvertFormat::Tsv => "tsv",
+        ConvertFormat::Srt => "srt",
+        ConvertFormat::Vtt => "vtt",
     }
 }
 

@@ -31,6 +31,8 @@ pub enum FileKind {
     Slide,
     #[serde(alias = "spreadsheet", alias = "Spreadsheets", alias = "spreadsheets")]
     Spreadsheet,
+    #[serde(alias = "subtitle", alias = "Subtitles", alias = "subtitles")]
+    Subtitle,
     Archive,
     Directory,
     Unknown,
@@ -274,6 +276,23 @@ fn detect_with_metadata(
             size,
         });
     }
+    if is_vtt(&header, path) {
+        return Ok(DetectedFile {
+            path: path.to_path_buf(),
+            kind: FileKind::Subtitle,
+            mime: "text/vtt".to_owned(),
+            size,
+        });
+    }
+
+    if is_srt(&header, path) {
+        return Ok(DetectedFile {
+            path: path.to_path_buf(),
+            kind: FileKind::Subtitle,
+            mime: "application/x-subrip".to_owned(),
+            size,
+        });
+    }
 
     if let Some(inferred) = infer::get(&header) {
         let mime_str = inferred.mime_type();
@@ -410,6 +429,22 @@ fn detect_with_metadata(
                     path: path.to_path_buf(),
                     kind: FileKind::Spreadsheet,
                     mime: "application/vnd.ms-excel".to_owned(),
+                    size,
+                });
+            }
+            "vtt" => {
+                return Ok(DetectedFile {
+                    path: path.to_path_buf(),
+                    kind: FileKind::Subtitle,
+                    mime: "text/vtt".to_owned(),
+                    size,
+                });
+            }
+            "srt" => {
+                return Ok(DetectedFile {
+                    path: path.to_path_buf(),
+                    kind: FileKind::Subtitle,
+                    mime: "application/x-subrip".to_owned(),
                     size,
                 });
             }
@@ -596,6 +631,31 @@ fn is_xls(buf: &[u8], path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("xls") || e.eq_ignore_ascii_case("xlt"))
 }
 
+/// Returns `true` if `buf` starts with WebVTT signature or path is a .vtt file.
+fn is_vtt(buf: &[u8], path: &Path) -> bool {
+    if buf.starts_with(b"WEBVTT") || buf.starts_with(b"\xEF\xBB\xBFWEBVTT") {
+        return true;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("vtt"))
+}
+
+/// Returns `true` if `buf` contains SubRip cues (`-->`) or path is an .srt file.
+fn is_srt(buf: &[u8], path: &Path) -> bool {
+    let has_arrow = buf.windows(3).any(|w| w == b"-->");
+    if has_arrow
+        && (buf.starts_with(b"1\n")
+            || buf.starts_with(b"1\r\n")
+            || buf.starts_with(b"\xEF\xBB\xBF1"))
+    {
+        return true;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("srt"))
+}
+
 /// Map a MIME type string to a [`FileKind`].
 fn mime_to_kind(mime: &str) -> FileKind {
     // Primary type is the part before the slash.
@@ -630,6 +690,11 @@ fn mime_to_kind(mime: &str) -> FileKind {
                 | "application/x-msexcel"
                 | "text/csv"
                 | "text/tab-separated-values" => FileKind::Spreadsheet,
+                "text/vtt"
+                | "application/x-subrip"
+                | "text/x-subrip"
+                | "application/x-srt"
+                | "text/srt" => FileKind::Subtitle,
                 // The bundled archive backend supports ZIP, TAR, and gzip/TAR.GZ.
                 // Other archive MIME types stay unknown so the wheel never
                 // advertises an extraction operation that cannot execute.

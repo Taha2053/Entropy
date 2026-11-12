@@ -31,6 +31,7 @@ pub mod scheduler;
 pub mod slide_backend;
 pub mod slide_font;
 pub mod spreadsheet_backend;
+pub mod subtitle_backend;
 pub mod workflow;
 
 use std::path::PathBuf;

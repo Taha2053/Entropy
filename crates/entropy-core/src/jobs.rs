@@ -138,6 +138,8 @@ pub enum ConvertFormat {
     Txt,
     Md,
     Html,
+    Srt,
+    Vtt,
 }
 
 impl ConvertFormat {
@@ -211,6 +213,11 @@ impl ConvertFormat {
     /// Return true if the format is a spreadsheet format.
     pub fn is_spreadsheet(&self) -> bool {
         matches!(self, Self::Xlsx | Self::Ods | Self::Csv | Self::Tsv)
+    }
+
+    /// Return true if the format is a subtitle format.
+    pub fn is_subtitle(&self) -> bool {
+        matches!(self, Self::Srt | Self::Vtt)
     }
 }
 /// Preset quality/speed/size trade-off for media encoding.

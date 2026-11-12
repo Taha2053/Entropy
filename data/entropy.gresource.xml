@@ -68,6 +68,8 @@
     <file alias="entropy-format-ods-symbolic.svg">icons/format/format-ods-symbolic.svg</file>
     <file alias="entropy-format-csv-symbolic.svg">icons/format/format-csv-symbolic.svg</file>
     <file alias="entropy-format-tsv-symbolic.svg">icons/format/format-tsv-symbolic.svg</file>
+    <file alias="entropy-format-srt-symbolic.svg">icons/format/format-srt-symbolic.svg</file>
+    <file alias="entropy-format-vtt-symbolic.svg">icons/format/format-vtt-symbolic.svg</file>
   </gresource>
   <gresource prefix="/io/entropy/Entropy/icons/scalable/apps">
     <file alias="io.entropy.Entropy.svg">icons/io.entropy.Entropy.svg</file>

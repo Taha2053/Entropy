@@ -819,6 +819,8 @@ fn format_icon_name(format: ConvertFormat) -> &'static str {
         ConvertFormat::Ods => "entropy-format-ods-symbolic",
         ConvertFormat::Csv => "entropy-format-csv-symbolic",
         ConvertFormat::Tsv => "entropy-format-tsv-symbolic",
+        ConvertFormat::Srt => "entropy-format-srt-symbolic",
+        ConvertFormat::Vtt => "entropy-format-vtt-symbolic",
     }
 }
 
