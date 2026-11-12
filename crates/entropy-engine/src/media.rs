@@ -177,6 +177,9 @@ pub fn format_extension(fmt: ConvertFormat) -> &'static str {
         ConvertFormat::Tsv => "tsv",
         ConvertFormat::Srt => "srt",
         ConvertFormat::Vtt => "vtt",
+        ConvertFormat::Zip => "zip",
+        ConvertFormat::Tar => "tar",
+        ConvertFormat::TarGz => "tar.gz",
     }
 }
 
@@ -217,6 +220,9 @@ pub fn format_from_extension(ext: &str) -> Option<ConvertFormat> {
         "tsv" | "tab" => Some(ConvertFormat::Tsv),
         "srt" => Some(ConvertFormat::Srt),
         "vtt" => Some(ConvertFormat::Vtt),
+        "zip" => Some(ConvertFormat::Zip),
+        "tar" => Some(ConvertFormat::Tar),
+        "tar.gz" | "tgz" => Some(ConvertFormat::TarGz),
         _ => None,
     }
 }
@@ -579,7 +585,10 @@ fn muxer_name(format: ConvertFormat) -> Option<&'static str> {
         | ConvertFormat::Tsv
         | ConvertFormat::Html
         | ConvertFormat::Srt
-        | ConvertFormat::Vtt => None,
+        | ConvertFormat::Vtt
+        | ConvertFormat::Zip
+        | ConvertFormat::Tar
+        | ConvertFormat::TarGz => None,
     }
 }
 

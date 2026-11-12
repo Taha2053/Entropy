@@ -491,6 +491,12 @@ fn subtitle_capabilities() -> Vec<Capability> {
 fn archive_capabilities() -> Vec<Capability> {
     vec![
         Capability {
+            operation: OperationId::Convert,
+            label: "Convert",
+            icon: "document-save-as-symbolic",
+            loss: LossClass::Lossless,
+        },
+        Capability {
             operation: OperationId::ExtractArchive,
             label: "Extract",
             icon: "package-x-generic-symbolic",
@@ -1019,6 +1025,29 @@ pub fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
                     icon: "x-office-document-symbolic",
                     loss: LossClass::Lossless,
                     description: "Export subtitle transcript to plain text",
+                },
+            ],
+            FileKind::Archive => vec![
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Zip),
+                    label: "ZIP",
+                    icon: "package-x-generic-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert archive to ZIP",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::Tar),
+                    label: "TAR",
+                    icon: "package-x-generic-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert archive to TAR",
+                },
+                WheelItem {
+                    action: WheelAction::Convert(ConvertFormat::TarGz),
+                    label: "GZIP",
+                    icon: "package-x-generic-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Convert archive to GZIP (TAR.GZ)",
                 },
             ],
             _ => Vec::new(),

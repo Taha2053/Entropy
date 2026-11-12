@@ -821,6 +821,9 @@ fn format_icon_name(format: ConvertFormat) -> &'static str {
         ConvertFormat::Tsv => "entropy-format-tsv-symbolic",
         ConvertFormat::Srt => "entropy-format-srt-symbolic",
         ConvertFormat::Vtt => "entropy-format-vtt-symbolic",
+        ConvertFormat::Zip => "entropy-format-zip-symbolic",
+        ConvertFormat::Tar => "entropy-format-tar-symbolic",
+        ConvertFormat::TarGz => "entropy-format-targz-symbolic",
     }
 }
 

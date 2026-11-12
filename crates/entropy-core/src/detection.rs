@@ -293,6 +293,14 @@ fn detect_with_metadata(
             size,
         });
     }
+    if is_rar(&header, path) {
+        return Ok(DetectedFile {
+            path: path.to_path_buf(),
+            kind: FileKind::Archive,
+            mime: "application/vnd.rar".to_owned(),
+            size,
+        });
+    }
 
     if let Some(inferred) = infer::get(&header) {
         let mime_str = inferred.mime_type();
@@ -445,6 +453,14 @@ fn detect_with_metadata(
                     path: path.to_path_buf(),
                     kind: FileKind::Subtitle,
                     mime: "application/x-subrip".to_owned(),
+                    size,
+                });
+            }
+            "rar" => {
+                return Ok(DetectedFile {
+                    path: path.to_path_buf(),
+                    kind: FileKind::Archive,
+                    mime: "application/vnd.rar".to_owned(),
                     size,
                 });
             }
@@ -656,6 +672,16 @@ fn is_srt(buf: &[u8], path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("srt"))
 }
 
+/// Returns `true` if `buf` starts with RAR magic bytes (v4 or v5) or path is a .rar file.
+fn is_rar(buf: &[u8], path: &Path) -> bool {
+    if buf.starts_with(b"Rar!\x1A\x07") {
+        return true;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("rar"))
+}
+
 /// Map a MIME type string to a [`FileKind`].
 fn mime_to_kind(mime: &str) -> FileKind {
     // Primary type is the part before the slash.
@@ -702,7 +728,10 @@ fn mime_to_kind(mime: &str) -> FileKind {
                 | "application/x-zip-compressed"
                 | "application/gzip"
                 | "application/x-gzip"
-                | "application/x-tar" => FileKind::Archive,
+                | "application/x-tar"
+                | "application/vnd.rar"
+                | "application/x-rar-compressed"
+                | "application/x-rar" => FileKind::Archive,
                 _ => FileKind::Unknown,
             }
         }
@@ -750,19 +779,22 @@ mod tests {
             "application/x-bzip2",
             "application/x-xz",
             "application/x-7z-compressed",
-            "application/x-rar-compressed",
-            "application/vnd.rar",
             "application/x-compress",
             "application/zstd",
             "application/x-zstd",
         ] {
             assert_eq!(mime_to_kind(mime), FileKind::Unknown, "{mime}");
         }
-        for mime in ["application/zip", "application/x-tar", "application/gzip"] {
+        for mime in [
+            "application/zip",
+            "application/x-tar",
+            "application/gzip",
+            "application/vnd.rar",
+            "application/x-rar-compressed",
+        ] {
             assert_eq!(mime_to_kind(mime), FileKind::Archive, "{mime}");
         }
     }
-
     // --- PNG -----------------------------------------------------------------
 
     #[test]

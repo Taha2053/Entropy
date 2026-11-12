@@ -140,6 +140,10 @@ pub enum ConvertFormat {
     Html,
     Srt,
     Vtt,
+    Zip,
+    Tar,
+    #[serde(alias = "Gzip", alias = "gzip", alias = "tar.gz")]
+    TarGz,
 }
 
 impl ConvertFormat {
@@ -218,6 +222,11 @@ impl ConvertFormat {
     /// Return true if the format is a subtitle format.
     pub fn is_subtitle(&self) -> bool {
         matches!(self, Self::Srt | Self::Vtt)
+    }
+
+    /// Return true if the format is an archive format.
+    pub fn is_archive(&self) -> bool {
+        matches!(self, Self::Zip | Self::Tar | Self::TarGz)
     }
 }
 /// Preset quality/speed/size trade-off for media encoding.
@@ -413,6 +422,28 @@ pub enum ArchiveFormat {
     Zip,
     TarGz,
     Tar,
+}
+
+impl TryFrom<ConvertFormat> for ArchiveFormat {
+    type Error = ();
+    fn try_from(fmt: ConvertFormat) -> Result<Self, Self::Error> {
+        match fmt {
+            ConvertFormat::Zip => Ok(Self::Zip),
+            ConvertFormat::Tar => Ok(Self::Tar),
+            ConvertFormat::TarGz => Ok(Self::TarGz),
+            _ => Err(()),
+        }
+    }
+}
+
+impl From<ArchiveFormat> for ConvertFormat {
+    fn from(fmt: ArchiveFormat) -> Self {
+        match fmt {
+            ArchiveFormat::Zip => Self::Zip,
+            ArchiveFormat::Tar => Self::Tar,
+            ArchiveFormat::TarGz => Self::TarGz,
+        }
+    }
 }
 
 /// Options for archive creation.

@@ -206,6 +206,16 @@ fn populate_formats(combo: &Choice, kind: FileKind) {
             }
             combo.set_active_id("srt");
         }
+        FileKind::Archive => {
+            for (id, label) in [
+                ("zip", "ZIP Archive (.zip)"),
+                ("tar", "TAR Archive (.tar)"),
+                ("targz", "GZIP Tarball (.tar.gz)"),
+            ] {
+                add_format(combo, id, label);
+            }
+            combo.set_active_id("zip");
+        }
         _ => {}
     }
 }
@@ -248,6 +258,9 @@ fn selected_format(combo: &Choice) -> Result<ConvertFormat, String> {
         Some("tsv") => Ok(ConvertFormat::Tsv),
         Some("srt") => Ok(ConvertFormat::Srt),
         Some("vtt") => Ok(ConvertFormat::Vtt),
+        Some("zip") => Ok(ConvertFormat::Zip),
+        Some("tar") => Ok(ConvertFormat::Tar),
+        Some("targz") | Some("gz") => Ok(ConvertFormat::TarGz),
         _ => Err("Choose an output format".into()),
     }
 }

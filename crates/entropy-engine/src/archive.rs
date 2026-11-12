@@ -30,7 +30,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,8 +50,8 @@ use zip::write::{SimpleFileOptions, ZipWriter};
 use entropy_core::capabilities::OperationId;
 use entropy_core::detection::{FileKind, detect_file};
 use entropy_core::jobs::{
-    ArchiveFormat, JobError, JobProgress, JobRequest, JobResult, JobStatus, OperationOptions,
-    OutputLocation,
+    ArchiveFormat, ConvertFormat, JobError, JobProgress, JobRequest, JobResult, JobStatus,
+    OperationOptions, OutputLocation, OutputSpec,
 };
 
 use crate::EngineError;
@@ -454,7 +454,7 @@ pub fn is_archive_candidate(path: &Path) -> bool {
 
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         let ext_lower = ext.to_ascii_lowercase();
-        if matches!(ext_lower.as_str(), "zip" | "tar" | "gz") {
+        if matches!(ext_lower.as_str(), "zip" | "tar" | "gz" | "rar") {
             return true;
         }
     }
@@ -757,6 +757,10 @@ impl ArchiveBackend {
                 entries,
             });
         }
+        // 4. Detect RAR
+        if n >= 7 && is_rar_header(&header_buf[..n]) {
+            return self.inspect_rar_cancellable(path, total_compressed_bytes, cancellation);
+        }
 
         Err(ArchiveError::UnsupportedFormat(format!(
             "File '{}' does not match supported archive formats (ZIP, TAR, GZIP)",
@@ -773,6 +777,7 @@ impl ArchiveBackend {
         match request.operation {
             OperationId::CreateArchive => self.execute_create(&request, context),
             OperationId::ExtractArchive => self.execute_extract(&request, context),
+            OperationId::Convert => self.execute_convert(&request, context),
             OperationId::Inspect => self.execute_inspect(&request, context),
             other => Err(ArchiveError::Security(format!(
                 "Archive backend does not support operation: {other:?}"
@@ -895,14 +900,37 @@ impl ArchiveBackend {
             .compression_level
             .map(|lvl| lvl.min(9) as u32)
             .unwrap_or(DEFAULT_COMPRESSION_LEVEL);
+        self.write_archive_items(&items, &staging_path, options.format, level, context)?;
 
-        match options.format {
+        // 6. Reopen validation before publication
+        let validator = ArchiveOutputValidator {
+            format: options.format,
+        };
+        let published_path = tx.commit(&validator)?;
+
+        let output_size = fs::metadata(&published_path)?.len();
+        let size_delta = Some(output_size as i64 - total_input_bytes as i64);
+
+        Ok((vec![published_path], size_delta))
+    }
+
+    fn write_archive_items(
+        &self,
+        items: &[(PathBuf, PathBuf, bool)],
+        staging_path: &Path,
+        format: ArchiveFormat,
+        level: u32,
+        context: &JobContext,
+    ) -> Result<(), ArchiveError> {
+        let total_items = items.len() as u64;
+        context.send_progress(JobProgress::zero(total_items));
+
+        match format {
             ArchiveFormat::Zip => {
-                let file = File::create(&staging_path)?;
+                let file = File::create(staging_path)?;
                 let buf_writer = BufWriter::new(file);
                 let mut zip = ZipWriter::new(buf_writer);
 
-                // Deterministic MS-DOS DateTime (2023-11-14 22:13:20)
                 let dt = DateTime::from_date_and_time(2023, 11, 14, 22, 13, 20)
                     .unwrap_or(DateTime::DEFAULT);
 
@@ -941,7 +969,7 @@ impl ArchiveBackend {
                 zip.finish()?;
             }
             ArchiveFormat::Tar => {
-                let file = File::create(&staging_path)?;
+                let file = File::create(staging_path)?;
                 let buf_writer = BufWriter::new(file);
                 let mut tar = Builder::new(buf_writer);
 
@@ -990,7 +1018,7 @@ impl ArchiveBackend {
                 tar.finish()?;
             }
             ArchiveFormat::TarGz => {
-                let file = File::create(&staging_path)?;
+                let file = File::create(staging_path)?;
                 let buf_writer = BufWriter::new(file);
                 let gz = flate2::GzBuilder::new()
                     .mtime(FIXED_ARCHIVE_TIMESTAMP_UNIX as u32)
@@ -1043,17 +1071,7 @@ impl ArchiveBackend {
                 gz_inner.finish()?;
             }
         }
-
-        // 6. Reopen validation before publication
-        let validator = ArchiveOutputValidator {
-            format: options.format,
-        };
-        let published_path = tx.commit(&validator)?;
-
-        let output_size = fs::metadata(&published_path)?.len();
-        let size_delta = Some(output_size as i64 - total_input_bytes as i64);
-
-        Ok((vec![published_path], size_delta))
+        Ok(())
     }
 
     /// Handles `ExtractArchive` operation with strict confinement.
@@ -1473,6 +1491,15 @@ impl ArchiveBackend {
                     out_file.write_all(&buffer[..n])?;
                 }
             }
+        } else if n >= 7 && is_rar_header(&header_buf[..n]) {
+            self.extract_rar(
+                input_path,
+                &staging_path,
+                &mut seen_paths,
+                &mut files_extracted,
+                &mut total_uncompressed,
+                context,
+            )?;
         } else {
             // Raw TAR extraction
             let tar_file = File::open(input_path).map_err(ArchiveError::Io)?;
@@ -1600,6 +1627,667 @@ impl ArchiveBackend {
         Ok((vec![dest_dir], size_delta))
     }
 
+    /// Handles `Convert` operation for archives (ZIP, TAR, GZIP, and RAR inputs).
+    fn execute_convert(
+        &self,
+        req: &JobRequest,
+        context: &JobContext,
+    ) -> Result<(Vec<PathBuf>, Option<i64>), ArchiveError> {
+        let options = match &req.options {
+            OperationOptions::Convert(opt) => opt,
+            _ => {
+                return Err(ArchiveError::Validation(
+                    "Invalid options variant for Convert".to_string(),
+                ));
+            }
+        };
+
+        let target_format = match options.format {
+            ConvertFormat::Zip => ArchiveFormat::Zip,
+            ConvertFormat::Tar => ArchiveFormat::Tar,
+            ConvertFormat::TarGz => ArchiveFormat::TarGz,
+            other => {
+                return Err(ArchiveError::Validation(format!(
+                    "Unsupported archive conversion target format: {other:?}"
+                )));
+            }
+        };
+
+        if req.inputs.is_empty() {
+            return Err(ArchiveError::Validation(
+                "Convert requires at least one input archive file".to_string(),
+            ));
+        }
+
+        let target_ext = match target_format {
+            ArchiveFormat::Zip => "zip",
+            ArchiveFormat::Tar => "tar",
+            ArchiveFormat::TarGz => "tar.gz",
+        };
+
+        let mut published_outputs = Vec::new();
+        let mut total_size_delta = 0i64;
+
+        for input in &req.inputs {
+            if context.is_cancelled() {
+                return Err(ArchiveError::Cancelled);
+            }
+
+            let input_size = fs::metadata(input)?.len();
+
+            let abs_dest = resolve_archive_convert_destination(input, &req.output, target_ext)?;
+            if let Some(parent) = abs_dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+
+            let mut tx =
+                OutputTransaction::new_with_source(&abs_dest, input, req.output.collision)?;
+            let staging_path = tx.staging_path().to_path_buf();
+
+            let parent_dest = abs_dest.parent().unwrap_or_else(|| Path::new("."));
+            let temp_parent = tempfile::Builder::new()
+                .prefix(".entropy-convert-")
+                .tempdir_in(parent_dest)?;
+            let extracted_dir = temp_parent.path().join("extracted");
+
+            let extract_req = JobRequest {
+                id: entropy_core::jobs::JobId::new(),
+                operation: OperationId::ExtractArchive,
+                inputs: vec![input.clone()],
+                output: req.output.clone(),
+                options: OperationOptions::ExtractArchive(
+                    entropy_core::jobs::ExtractArchiveOptions {
+                        destination: extracted_dir.clone(),
+                    },
+                ),
+            };
+            self.execute_extract(&extract_req, context)?;
+
+            let mut items = Vec::new();
+            for entry in WalkDir::new(&extracted_dir).follow_links(false) {
+                let entry = entry.map_err(io::Error::other)?;
+                let rel = match entry.path().strip_prefix(&extracted_dir) {
+                    Ok(r) if r.as_os_str().is_empty() => continue,
+                    Ok(r) => r.to_path_buf(),
+                    Err(_) => continue,
+                };
+                let meta = entry
+                    .metadata()
+                    .map_err(|e| ArchiveError::Io(io::Error::other(e)))?;
+                items.push((entry.path().to_path_buf(), rel, meta.is_dir()));
+            }
+
+            items.sort_by(|a, b| a.1.cmp(&b.1));
+
+            self.write_archive_items(
+                &items,
+                &staging_path,
+                target_format,
+                DEFAULT_COMPRESSION_LEVEL,
+                context,
+            )?;
+
+            let validator = ArchiveOutputValidator {
+                format: target_format,
+            };
+            let published_path = tx.commit(&validator)?;
+
+            let output_size = fs::metadata(&published_path)?.len();
+            total_size_delta += output_size as i64 - input_size as i64;
+            published_outputs.push(published_path);
+        }
+
+        Ok((published_outputs, Some(total_size_delta)))
+    }
+
+    fn extract_rar(
+        &self,
+        input_path: &Path,
+        staging_path: &Path,
+        seen_paths: &mut HashSet<PathBuf>,
+        files_extracted: &mut u64,
+        total_uncompressed: &mut u64,
+        context: &JobContext,
+    ) -> Result<(), ArchiveError> {
+        let mut file = File::open(input_path).map_err(ArchiveError::Io)?;
+        let file_len = file.metadata()?.len();
+
+        let mut sig8 = [0u8; 8];
+        let bytes_read = file.read(&mut sig8).map_err(ArchiveError::Io)?;
+        if bytes_read < 7 || !sig8[..7].starts_with(b"Rar!\x1a\x07") {
+            return Err(ArchiveError::Security(
+                "invalid RAR header signature".to_string(),
+            ));
+        }
+        let is_rar5 = bytes_read >= 8 && sig8[6] == 0x01;
+        file.seek(SeekFrom::Start(if is_rar5 { 8 } else { 7 }))
+            .map_err(ArchiveError::Io)?;
+
+        if is_rar5 {
+            return self.extract_rar5(
+                &mut file,
+                staging_path,
+                seen_paths,
+                files_extracted,
+                total_uncompressed,
+                context,
+            );
+        }
+
+        let mut cur_pos = 7u64;
+        while cur_pos + 7 <= file_len {
+            if context.is_cancelled() {
+                return Err(ArchiveError::Cancelled);
+            }
+
+            let mut header_base = [0u8; 7];
+            if file.read_exact(&mut header_base).is_err() {
+                break;
+            }
+
+            let block_type = header_base[2];
+            let flags = u16::from_le_bytes([header_base[3], header_base[4]]);
+            let head_size = u16::from_le_bytes([header_base[5], header_base[6]]) as u64;
+
+            if head_size < 7 {
+                break;
+            }
+
+            let mut add_size = 0u64;
+            let mut head_read = 7u64;
+
+            if block_type != 0x74 && (flags & 0x8000) != 0 && head_size >= 11 {
+                let mut add_buf = [0u8; 4];
+                file.read_exact(&mut add_buf).map_err(ArchiveError::Io)?;
+                add_size = u32::from_le_bytes(add_buf) as u64;
+                head_read += 4;
+            }
+
+            if block_type == 0x7B {
+                break;
+            }
+
+            if block_type == 0x74 && head_size >= 32 {
+                let mut fh = [0u8; 25];
+                file.read_exact(&mut fh).map_err(ArchiveError::Io)?;
+                head_read += 25;
+
+                let mut pack_size = u32::from_le_bytes([fh[0], fh[1], fh[2], fh[3]]) as u64;
+                let mut unp_size = u32::from_le_bytes([fh[4], fh[5], fh[6], fh[7]]) as u64;
+                let method = fh[18];
+                let name_size = u16::from_le_bytes([fh[19], fh[20]]) as usize;
+                let file_attr = u32::from_le_bytes([fh[21], fh[22], fh[23], fh[24]]);
+
+                if (flags & 0x0100) != 0 && head_size >= head_read + 8 {
+                    let mut high = [0u8; 8];
+                    file.read_exact(&mut high).map_err(ArchiveError::Io)?;
+                    head_read += 8;
+                    let high_pack = u32::from_le_bytes([high[0], high[1], high[2], high[3]]) as u64;
+                    let high_unp = u32::from_le_bytes([high[4], high[5], high[6], high[7]]) as u64;
+                    pack_size |= high_pack << 32;
+                    unp_size |= high_unp << 32;
+                }
+
+                if add_size > 0 && pack_size == 0 {
+                    pack_size = add_size;
+                }
+
+                let name_len = name_size.min(1024);
+                let mut name_buf = vec![0u8; name_len];
+                file.read_exact(&mut name_buf).map_err(ArchiveError::Io)?;
+                head_read += name_len as u64;
+
+                let filename = String::from_utf8_lossy(&name_buf).replace('\\', "/");
+
+                if head_size > head_read {
+                    let skip = head_size - head_read;
+                    io::copy(&mut (&mut file).take(skip), &mut io::sink())?;
+                }
+
+                let is_dir = (file_attr & 0x10) != 0
+                    || (flags & 0x00E0) == 0x00E0
+                    || filename.ends_with('/');
+                let safe_rel = validate_entry_path(&filename)?;
+
+                if !seen_paths.insert(safe_rel.clone()) {
+                    return Err(ArchiveError::DuplicateEntry(safe_rel));
+                }
+
+                let target = staging_path.join(&safe_rel);
+                if !target.starts_with(staging_path) {
+                    return Err(ArchiveError::PathTraversal(safe_rel));
+                }
+                verify_no_parent_symlinks(staging_path, &safe_rel)?;
+
+                if is_dir {
+                    fs::create_dir_all(&target)?;
+                } else {
+                    *files_extracted += 1;
+                    if *files_extracted > self.limits.max_files {
+                        return Err(ArchiveError::QuotaExceeded(format!(
+                            "Exceeded max_files limit of {}",
+                            self.limits.max_files
+                        )));
+                    }
+
+                    if unp_size > self.limits.max_entry_bytes {
+                        return Err(ArchiveError::QuotaExceeded(format!(
+                            "Entry exceeds max_entry_bytes ({unp_size} > {})",
+                            self.limits.max_entry_bytes
+                        )));
+                    }
+
+                    *total_uncompressed = total_uncompressed.saturating_add(unp_size);
+                    if *total_uncompressed > self.limits.max_total_bytes {
+                        return Err(ArchiveError::QuotaExceeded(format!(
+                            "Total extracted exceeds max_total_bytes ({total_uncompressed} > {})",
+                            self.limits.max_total_bytes
+                        )));
+                    }
+
+                    if let Some(p) = target.parent() {
+                        fs::create_dir_all(p)?;
+                    }
+
+                    let mut out_file = match OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&target)
+                    {
+                        Ok(f) => f,
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                            return Err(ArchiveError::Overwrite(safe_rel));
+                        }
+                        Err(e) => return Err(ArchiveError::Io(e)),
+                    };
+
+                    if method == 0x30 {
+                        let mut take_reader = (&mut file).take(pack_size);
+                        io::copy(&mut take_reader, &mut out_file)?;
+                    } else {
+                        io::copy(&mut (&mut file).take(pack_size), &mut io::sink())?;
+                        return Err(ArchiveError::Security(format!(
+                            "RAR entry {} uses compressed method {:#x}; only stored entries supported",
+                            safe_rel.display(),
+                            method
+                        )));
+                    }
+                }
+
+                cur_pos += head_size + pack_size;
+            } else {
+                let skip_head = head_size.saturating_sub(head_read);
+                if skip_head > 0 {
+                    io::copy(&mut (&mut file).take(skip_head), &mut io::sink())?;
+                }
+                if add_size > 0 {
+                    io::copy(&mut (&mut file).take(add_size), &mut io::sink())?;
+                }
+                cur_pos += head_size + add_size;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn extract_rar5(
+        &self,
+        file: &mut File,
+        staging_path: &Path,
+        seen_paths: &mut HashSet<PathBuf>,
+        files_extracted: &mut u64,
+        total_uncompressed: &mut u64,
+        context: &JobContext,
+    ) -> Result<(), ArchiveError> {
+        let mut crc_buf = [0u8; 4];
+        while let Ok(()) = file.read_exact(&mut crc_buf) {
+            if context.is_cancelled() {
+                return Err(ArchiveError::Cancelled);
+            }
+
+            let head_size = match read_rar_vint(file) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            if head_size == 0 {
+                break;
+            }
+
+            let mut head_bytes = vec![0u8; head_size as usize];
+            file.read_exact(&mut head_bytes).map_err(ArchiveError::Io)?;
+
+            let mut cur = Cursor::new(&head_bytes);
+            let head_type = match read_rar_vint(&mut cur) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            let flags = match read_rar_vint(&mut cur) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+
+            let mut data_size = 0u64;
+            if (flags & 0x0001) != 0 {
+                let _extra_size = read_rar_vint(&mut cur).map_err(ArchiveError::Io)?;
+                let ds = read_rar_vint(&mut cur).map_err(ArchiveError::Io)?;
+                data_size = ds;
+            }
+
+            if head_type == 5 {
+                break;
+            }
+
+            if head_type == 2 {
+                let file_flags = read_rar_vint(&mut cur).map_err(ArchiveError::Io)?;
+                let unp_size = read_rar_vint(&mut cur).map_err(ArchiveError::Io)?;
+                let _attributes = read_rar_vint(&mut cur).map_err(ArchiveError::Io)?;
+
+                if (file_flags & 0x0002) != 0 {
+                    let mut mtime_buf = [0u8; 4];
+                    let _ = cur.read_exact(&mut mtime_buf);
+                }
+                if (file_flags & 0x0004) != 0 {
+                    let mut crc_data = [0u8; 4];
+                    let _ = cur.read_exact(&mut crc_data);
+                }
+
+                let comp_info = read_rar_vint(&mut cur).map_err(ArchiveError::Io)?;
+                let method = (comp_info & 0x07) as u8;
+
+                let _host_os = read_rar_vint(&mut cur).map_err(ArchiveError::Io)?;
+                let name_len = read_rar_vint(&mut cur).map_err(ArchiveError::Io)?;
+
+                let mut name_buf = vec![0u8; name_len as usize];
+                cur.read_exact(&mut name_buf).map_err(ArchiveError::Io)?;
+                let filename = String::from_utf8_lossy(&name_buf).replace('\\', "/");
+
+                let is_dir = (file_flags & 0x0001) != 0 || filename.ends_with('/');
+                let safe_rel = validate_entry_path(&filename)?;
+
+                if !seen_paths.insert(safe_rel.clone()) {
+                    return Err(ArchiveError::DuplicateEntry(safe_rel));
+                }
+
+                let target = staging_path.join(&safe_rel);
+                if !target.starts_with(staging_path) {
+                    return Err(ArchiveError::PathTraversal(safe_rel));
+                }
+                verify_no_parent_symlinks(staging_path, &safe_rel)?;
+
+                if is_dir {
+                    fs::create_dir_all(&target)?;
+                } else {
+                    *files_extracted += 1;
+                    if *files_extracted > self.limits.max_files {
+                        return Err(ArchiveError::QuotaExceeded(format!(
+                            "Exceeded max_files limit of {}",
+                            self.limits.max_files
+                        )));
+                    }
+
+                    if unp_size > self.limits.max_entry_bytes {
+                        return Err(ArchiveError::QuotaExceeded(format!(
+                            "Entry exceeds max_entry_bytes ({unp_size} > {})",
+                            self.limits.max_entry_bytes
+                        )));
+                    }
+
+                    *total_uncompressed = total_uncompressed.saturating_add(unp_size);
+                    if *total_uncompressed > self.limits.max_total_bytes {
+                        return Err(ArchiveError::QuotaExceeded(format!(
+                            "Total extracted exceeds max_total_bytes ({total_uncompressed} > {})",
+                            self.limits.max_total_bytes
+                        )));
+                    }
+
+                    if let Some(p) = target.parent() {
+                        fs::create_dir_all(p)?;
+                    }
+
+                    let mut out_file = match OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&target)
+                    {
+                        Ok(f) => f,
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                            return Err(ArchiveError::Overwrite(safe_rel));
+                        }
+                        Err(e) => return Err(ArchiveError::Io(e)),
+                    };
+
+                    if method == 0 {
+                        let mut take_reader = file.take(data_size);
+                        io::copy(&mut take_reader, &mut out_file)?;
+                    } else {
+                        io::copy(&mut file.take(data_size), &mut io::sink())?;
+                        return Err(ArchiveError::Security(format!(
+                            "RAR5 entry {} uses compressed method {method}; only stored entries supported",
+                            safe_rel.display()
+                        )));
+                    }
+                }
+            } else if data_size > 0 {
+                io::copy(&mut file.take(data_size), &mut io::sink())?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn inspect_rar_cancellable(
+        &self,
+        path: &Path,
+        total_compressed_bytes: u64,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<ArchiveInspection, ArchiveError> {
+        let mut file = File::open(path).map_err(ArchiveError::Io)?;
+        let file_len = file.metadata()?.len();
+
+        let mut sig8 = [0u8; 8];
+        let bytes_read = file.read(&mut sig8).map_err(ArchiveError::Io)?;
+        if bytes_read < 7 || !sig8[..7].starts_with(b"Rar!\x1a\x07") {
+            return Err(ArchiveError::Security("invalid RAR signature".to_string()));
+        }
+        let is_rar5 = bytes_read >= 8 && sig8[6] == 0x01;
+        file.seek(SeekFrom::Start(if is_rar5 { 8 } else { 7 }))
+            .map_err(ArchiveError::Io)?;
+        let mut entries = Vec::new();
+        let mut total_uncompressed_bytes = 0u64;
+
+        if is_rar5 {
+            let mut crc_buf = [0u8; 4];
+            while let Ok(()) = file.read_exact(&mut crc_buf) {
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(ArchiveError::Cancelled);
+                }
+                let head_size = match read_rar_vint(&mut file) {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                if head_size == 0 {
+                    break;
+                }
+                let mut head_bytes = vec![0u8; head_size as usize];
+                file.read_exact(&mut head_bytes).map_err(ArchiveError::Io)?;
+
+                let mut cur = Cursor::new(&head_bytes);
+                let head_type = match read_rar_vint(&mut cur) {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let flags = match read_rar_vint(&mut cur) {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+
+                let mut data_size = 0u64;
+                if (flags & 0x0001) != 0 {
+                    let _extra_size = read_rar_vint(&mut cur).map_err(ArchiveError::Io)?;
+                    let ds = read_rar_vint(&mut cur).map_err(ArchiveError::Io)?;
+                    data_size = ds;
+                }
+
+                if head_type == 5 {
+                    break;
+                }
+                if head_type == 2 {
+                    let file_flags = read_rar_vint(&mut cur).map_err(ArchiveError::Io)?;
+                    let unp_size = read_rar_vint(&mut cur).map_err(ArchiveError::Io)?;
+                    let _attributes = read_rar_vint(&mut cur).map_err(ArchiveError::Io)?;
+                    if (file_flags & 0x0002) != 0 {
+                        let mut mtime_buf = [0u8; 4];
+                        let _ = cur.read_exact(&mut mtime_buf);
+                    }
+                    if (file_flags & 0x0004) != 0 {
+                        let mut crc_data = [0u8; 4];
+                        let _ = cur.read_exact(&mut crc_data);
+                    }
+                    let _comp_info = read_rar_vint(&mut cur).map_err(ArchiveError::Io)?;
+                    let _host_os = read_rar_vint(&mut cur).map_err(ArchiveError::Io)?;
+                    let name_len = read_rar_vint(&mut cur).map_err(ArchiveError::Io)?;
+
+                    let mut name_buf = vec![0u8; name_len as usize];
+                    cur.read_exact(&mut name_buf).map_err(ArchiveError::Io)?;
+                    let name = String::from_utf8_lossy(&name_buf).replace('\\', "/");
+
+                    total_uncompressed_bytes = total_uncompressed_bytes.saturating_add(unp_size);
+                    enforce_inspection_limits(
+                        &self.limits,
+                        entries.len() as u64 + 1,
+                        unp_size,
+                        total_uncompressed_bytes,
+                        total_compressed_bytes,
+                        true,
+                    )?;
+
+                    entries.push(ArchiveEntryInfo {
+                        name,
+                        uncompressed_size: unp_size,
+                        compressed_size: Some(data_size),
+                        is_dir: (file_flags & 0x0001) != 0,
+                        mode: None,
+                    });
+                }
+
+                if data_size > 0 {
+                    io::copy(&mut (&mut file).take(data_size), &mut io::sink())?;
+                }
+            }
+        } else {
+            let mut cur_pos = 7u64;
+            while cur_pos + 7 <= file_len {
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(ArchiveError::Cancelled);
+                }
+                let mut header_base = [0u8; 7];
+                if file.read_exact(&mut header_base).is_err() {
+                    break;
+                }
+
+                let block_type = header_base[2];
+                let flags = u16::from_le_bytes([header_base[3], header_base[4]]);
+                let head_size = u16::from_le_bytes([header_base[5], header_base[6]]) as u64;
+
+                if head_size < 7 {
+                    break;
+                }
+
+                let mut add_size = 0u64;
+                let mut head_read = 7u64;
+
+                if block_type != 0x74 && (flags & 0x8000) != 0 && head_size >= 11 {
+                    let mut add_buf = [0u8; 4];
+                    file.read_exact(&mut add_buf).map_err(ArchiveError::Io)?;
+                    add_size = u32::from_le_bytes(add_buf) as u64;
+                    head_read += 4;
+                }
+
+                if block_type == 0x7B {
+                    break;
+                }
+
+                if block_type == 0x74 && head_size >= 32 {
+                    let mut fh = [0u8; 25];
+                    file.read_exact(&mut fh).map_err(ArchiveError::Io)?;
+                    head_read += 25;
+
+                    let mut pack_size = u32::from_le_bytes([fh[0], fh[1], fh[2], fh[3]]) as u64;
+                    let mut unp_size = u32::from_le_bytes([fh[4], fh[5], fh[6], fh[7]]) as u64;
+                    let name_size = u16::from_le_bytes([fh[19], fh[20]]) as usize;
+                    let file_attr = u32::from_le_bytes([fh[21], fh[22], fh[23], fh[24]]);
+
+                    if (flags & 0x0100) != 0 && head_size >= head_read + 8 {
+                        let mut high = [0u8; 8];
+                        file.read_exact(&mut high).map_err(ArchiveError::Io)?;
+                        head_read += 8;
+                        let high_pack =
+                            u32::from_le_bytes([high[0], high[1], high[2], high[3]]) as u64;
+                        let high_unp =
+                            u32::from_le_bytes([high[4], high[5], high[6], high[7]]) as u64;
+                        pack_size |= high_pack << 32;
+                        unp_size |= high_unp << 32;
+                    }
+
+                    if add_size > 0 && pack_size == 0 {
+                        pack_size = add_size;
+                    }
+
+                    let name_len = name_size.min(1024);
+                    let mut name_buf = vec![0u8; name_len];
+                    file.read_exact(&mut name_buf).map_err(ArchiveError::Io)?;
+                    head_read += name_len as u64;
+                    let name = String::from_utf8_lossy(&name_buf).replace('\\', "/");
+
+                    if head_size > head_read {
+                        let skip = head_size - head_read;
+                        io::copy(&mut (&mut file).take(skip), &mut io::sink())?;
+                    }
+
+                    total_uncompressed_bytes = total_uncompressed_bytes.saturating_add(unp_size);
+                    enforce_inspection_limits(
+                        &self.limits,
+                        entries.len() as u64 + 1,
+                        unp_size,
+                        total_uncompressed_bytes,
+                        total_compressed_bytes,
+                        true,
+                    )?;
+
+                    entries.push(ArchiveEntryInfo {
+                        name,
+                        uncompressed_size: unp_size,
+                        compressed_size: Some(pack_size),
+                        is_dir: (file_attr & 0x10) != 0 || (flags & 0x00E0) == 0x00E0,
+                        mode: None,
+                    });
+
+                    if pack_size > 0 {
+                        io::copy(&mut (&mut file).take(pack_size), &mut io::sink())?;
+                    }
+                    cur_pos += head_size + pack_size;
+                } else {
+                    let skip_head = head_size.saturating_sub(head_read);
+                    if skip_head > 0 {
+                        io::copy(&mut (&mut file).take(skip_head), &mut io::sink())?;
+                    }
+                    if add_size > 0 {
+                        io::copy(&mut (&mut file).take(add_size), &mut io::sink())?;
+                    }
+                    cur_pos += head_size + add_size;
+                }
+            }
+        }
+
+        Ok(ArchiveInspection {
+            format: ArchiveFormat::Zip,
+            entry_count: entries.len() as u64,
+            total_uncompressed_bytes,
+            total_compressed_bytes,
+            entries,
+        })
+    }
+
     /// Handles `Inspect` operation.
     fn execute_inspect(
         &self,
@@ -1640,6 +2328,15 @@ impl Backend for ArchiveBackend {
                 matches!(request.options, OperationOptions::ExtractArchive(_))
                     && request.inputs.len() == 1
                     && is_archive_candidate(&request.inputs[0])
+            }
+            OperationId::Convert => {
+                if let OperationOptions::Convert(opts) = &request.options {
+                    opts.format.is_archive()
+                        && !request.inputs.is_empty()
+                        && request.inputs.iter().all(|p| is_archive_candidate(p))
+                } else {
+                    false
+                }
             }
             OperationId::Inspect => {
                 matches!(request.options, OperationOptions::Inspect)
@@ -1748,6 +2445,73 @@ fn resolve_create_archive_destination(
         }
     };
 
+    let abs_dest = if dest.is_absolute() {
+        dest
+    } else {
+        std::env::current_dir()?.join(dest)
+    };
+
+    Ok(abs_dest)
+}
+
+fn is_rar_header(buf: &[u8]) -> bool {
+    buf.starts_with(b"Rar!\x1a\x07")
+}
+
+fn read_rar_vint<R: Read>(r: &mut R) -> io::Result<u64> {
+    let mut val = 0u64;
+    let mut shift = 0;
+    loop {
+        let mut b = [0u8; 1];
+        r.read_exact(&mut b)?;
+        let byte = b[0];
+        val |= ((byte & 0x7F) as u64) << shift;
+        if (byte & 0x80) == 0 {
+            break;
+        }
+        shift += 7;
+        if shift > 63 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "vint overflow"));
+        }
+    }
+    Ok(val)
+}
+
+fn resolve_archive_convert_destination(
+    input: &Path,
+    output: &OutputSpec,
+    target_ext: &str,
+) -> Result<PathBuf, ArchiveError> {
+    let parent = match &output.location {
+        OutputLocation::SameDirectory => input
+            .parent()
+            .ok_or_else(|| {
+                ArchiveError::Validation(format!("Input has no parent: {}", input.display()))
+            })?
+            .to_path_buf(),
+        OutputLocation::Directory(dir) => dir.clone(),
+    };
+
+    let filename = input
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or("archive");
+    let filename_lower = filename.to_ascii_lowercase();
+    let stem = if filename_lower.ends_with(".tar.gz") {
+        filename[..filename.len() - 7].to_string()
+    } else if filename_lower.ends_with(".tgz") {
+        filename[..filename.len() - 4].to_string()
+    } else if let Some(idx) = filename.rfind('.') {
+        filename[..idx].to_string()
+    } else {
+        filename.to_string()
+    };
+
+    let file_name = format!(
+        "{}{}{}.{}",
+        output.naming.prefix, stem, output.naming.suffix, target_ext
+    );
+    let dest = parent.join(file_name);
     let abs_dest = if dest.is_absolute() {
         dest
     } else {
@@ -2693,5 +3457,306 @@ mod tests {
         let res = backend.execute(req, ctx).await;
         assert_eq!(res.status, JobStatus::Failed);
         assert!(!dest.exists());
+    }
+
+    fn make_test_rar4(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"Rar!\x1a\x07\x00");
+        buf.extend_from_slice(&[0x00, 0x00, 0x73, 0x00, 0x00, 0x07, 0x00]);
+
+        for (name, data) in entries {
+            let name_bytes = name.as_bytes();
+            let name_len = name_bytes.len() as u16;
+            let pack_size = data.len() as u32;
+            let unp_size = data.len() as u32;
+            let head_size = 32 + name_len;
+
+            buf.extend_from_slice(&[0x00, 0x00]);
+            buf.push(0x74); // FILE_HEAD
+            buf.extend_from_slice(&[0x00, 0x80]); // data follows
+            buf.extend_from_slice(&head_size.to_le_bytes());
+            buf.extend_from_slice(&pack_size.to_le_bytes());
+            buf.extend_from_slice(&unp_size.to_le_bytes());
+            buf.push(0); // MS-DOS
+            buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // CRC
+            buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // time
+            buf.push(20); // unp_ver
+            buf.push(0x30); // method: Stored
+            buf.extend_from_slice(&name_len.to_le_bytes());
+            buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // file_attr
+            buf.extend_from_slice(name_bytes);
+            buf.extend_from_slice(data);
+        }
+
+        buf.extend_from_slice(&[0x00, 0x00, 0x7B, 0x00, 0x00, 0x07, 0x00]); // ENDARC
+        buf
+    }
+
+    fn make_test_rar5(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"Rar!\x1a\x07\x01\x00");
+
+        let main_head = vec![1, 0];
+        buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        buf.push(main_head.len() as u8);
+        buf.extend_from_slice(&main_head);
+
+        for (name, data) in entries {
+            let name_bytes = name.as_bytes();
+            let mut file_head = Vec::new();
+            file_head.push(2); // type 2: File
+            file_head.push(1); // data follows
+            file_head.push(0); // extra_area_size
+            write_vint(&mut file_head, data.len() as u64); // data_size
+            file_head.push(0); // file_flags
+            write_vint(&mut file_head, data.len() as u64); // unp_size
+            file_head.push(0); // attributes
+            file_head.push(0); // comp_info: method 0 (Store)
+            file_head.push(0); // host_os
+            write_vint(&mut file_head, name_bytes.len() as u64);
+            file_head.extend_from_slice(name_bytes);
+
+            buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // CRC32
+            write_vint(&mut buf, file_head.len() as u64);
+            buf.extend_from_slice(&file_head);
+            buf.extend_from_slice(data);
+        }
+
+        let end_head = vec![5, 0];
+        buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        buf.push(end_head.len() as u8);
+        buf.extend_from_slice(&end_head);
+
+        buf
+    }
+
+    fn write_vint(buf: &mut Vec<u8>, mut val: u64) {
+        loop {
+            let mut byte = (val & 0x7F) as u8;
+            val >>= 7;
+            if val != 0 {
+                byte |= 0x80;
+            }
+            buf.push(byte);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_convert_zip_to_tar_and_targz() {
+        let temp = tempdir().unwrap();
+        let src_dir = temp.path().join("source");
+        fs::create_dir(&src_dir).unwrap();
+        fs::write(src_dir.join("hello.txt"), b"Hello World").unwrap();
+        fs::write(src_dir.join("config.toml"), b"key = 'val'").unwrap();
+
+        let zip_out = temp.path().join("zip_out");
+        fs::create_dir(&zip_out).unwrap();
+        let backend = ArchiveBackend::new();
+        let (ctx, _) = test_context();
+
+        let create_req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::CreateArchive,
+            inputs: vec![src_dir],
+            output: sample_spec(&zip_out),
+            options: OperationOptions::CreateArchive(CreateArchiveOptions {
+                format: ArchiveFormat::Zip,
+                compression_level: Some(6),
+            }),
+        };
+        let res = backend.execute(create_req, ctx).await;
+        assert_eq!(res.status, JobStatus::Completed);
+        let zip_path = res.outputs[0].clone();
+        let zip_hash_before = blake3::hash(&fs::read(&zip_path).unwrap());
+
+        // Convert ZIP to TAR and TAR.GZ
+        for (fmt, ext) in [
+            (ConvertFormat::Tar, "tar"),
+            (ConvertFormat::TarGz, "tar.gz"),
+        ] {
+            let (ctx, _) = test_context();
+            let out_dir = temp.path().join(format!("conv_{ext}"));
+            fs::create_dir_all(&out_dir).unwrap();
+
+            let req = JobRequest {
+                id: JobId::new(),
+                operation: OperationId::Convert,
+                inputs: vec![zip_path.clone()],
+                output: sample_spec(&out_dir),
+                options: OperationOptions::Convert(entropy_core::jobs::ConvertOptions {
+                    format: fmt,
+                    quality: None,
+                }),
+            };
+
+            assert!(backend.supports(&req));
+            let res = backend.execute(req, ctx).await;
+            assert_eq!(res.status, JobStatus::Completed);
+            assert_eq!(res.outputs.len(), 1);
+            let out_file = &res.outputs[0];
+            assert!(out_file.exists());
+            assert!(out_file.to_string_lossy().ends_with(&format!(".{ext}")));
+
+            // Source hash preserved
+            assert_eq!(blake3::hash(&fs::read(&zip_path).unwrap()), zip_hash_before);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_extract_and_convert_rar_input_only() {
+        let temp = tempdir().unwrap();
+        let rar4_data = make_test_rar4(&[
+            ("doc.txt", b"Document in RAR4"),
+            ("sub/data.bin", b"Binary payload"),
+        ]);
+        let rar_path = temp.path().join("archive.rar");
+        fs::write(&rar_path, &rar4_data).unwrap();
+        let rar_hash_before = blake3::hash(&rar4_data);
+
+        let backend = ArchiveBackend::new();
+
+        // 1. Extract directly
+        let extract_dest = temp.path().join("rar_extracted");
+        let (ctx, _) = test_context();
+        let extract_req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::ExtractArchive,
+            inputs: vec![rar_path.clone()],
+            output: sample_spec(&extract_dest),
+            options: OperationOptions::ExtractArchive(ExtractArchiveOptions {
+                destination: extract_dest.clone(),
+            }),
+        };
+        let res = backend.execute(extract_req, ctx).await;
+        assert_eq!(res.status, JobStatus::Completed, "errors: {:?}", res.errors);
+        assert_eq!(
+            fs::read(extract_dest.join("doc.txt")).unwrap(),
+            b"Document in RAR4"
+        );
+        assert_eq!(
+            fs::read(extract_dest.join("sub/data.bin")).unwrap(),
+            b"Binary payload"
+        );
+
+        // 2. Convert RAR to ZIP, TAR, GZIP
+        for (fmt, ext) in [
+            (ConvertFormat::Zip, "zip"),
+            (ConvertFormat::Tar, "tar"),
+            (ConvertFormat::TarGz, "tar.gz"),
+        ] {
+            let (ctx, _) = test_context();
+            let out_dir = temp.path().join(format!("rar_out_{ext}"));
+            fs::create_dir_all(&out_dir).unwrap();
+
+            let req = JobRequest {
+                id: JobId::new(),
+                operation: OperationId::Convert,
+                inputs: vec![rar_path.clone()],
+                output: sample_spec(&out_dir),
+                options: OperationOptions::Convert(entropy_core::jobs::ConvertOptions {
+                    format: fmt,
+                    quality: None,
+                }),
+            };
+
+            assert!(backend.supports(&req));
+            let res = backend.execute(req, ctx).await;
+            assert_eq!(res.status, JobStatus::Completed);
+            assert_eq!(res.outputs.len(), 1);
+            let out_file = &res.outputs[0];
+            assert!(out_file.exists());
+            assert!(out_file.to_string_lossy().ends_with(&format!(".{ext}")));
+
+            assert_eq!(blake3::hash(&fs::read(&rar_path).unwrap()), rar_hash_before);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_extract_and_convert_rar5_input_only() {
+        let temp = tempdir().unwrap();
+        let rar5_data = make_test_rar5(&[
+            ("notes.txt", b"Notes in RAR5"),
+            ("payload.bin", b"Data in RAR5"),
+        ]);
+        let rar_path = temp.path().join("archive5.rar");
+        fs::write(&rar_path, &rar5_data).unwrap();
+        let rar_hash_before = blake3::hash(&rar5_data);
+
+        let backend = ArchiveBackend::new();
+
+        // 1. Extract directly
+        let extract_dest = temp.path().join("rar5_extracted");
+        let (ctx, _) = test_context();
+        let extract_req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::ExtractArchive,
+            inputs: vec![rar_path.clone()],
+            output: sample_spec(&extract_dest),
+            options: OperationOptions::ExtractArchive(ExtractArchiveOptions {
+                destination: extract_dest.clone(),
+            }),
+        };
+        let res = backend.execute(extract_req, ctx).await;
+        assert_eq!(res.status, JobStatus::Completed);
+        assert_eq!(
+            fs::read(extract_dest.join("notes.txt")).unwrap(),
+            b"Notes in RAR5"
+        );
+        assert_eq!(
+            fs::read(extract_dest.join("payload.bin")).unwrap(),
+            b"Data in RAR5"
+        );
+
+        // 2. Convert RAR5 to ZIP
+        let (ctx, _) = test_context();
+        let out_dir = temp.path().join("rar5_out_zip");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Convert,
+            inputs: vec![rar_path.clone()],
+            output: sample_spec(&out_dir),
+            options: OperationOptions::Convert(entropy_core::jobs::ConvertOptions {
+                format: ConvertFormat::Zip,
+                quality: None,
+            }),
+        };
+
+        let res = backend.execute(req, ctx).await;
+        assert_eq!(res.status, JobStatus::Completed);
+        assert_eq!(res.outputs.len(), 1);
+        let out_file = &res.outputs[0];
+        assert!(out_file.exists());
+        assert!(out_file.to_string_lossy().ends_with(".zip"));
+
+        assert_eq!(blake3::hash(&fs::read(&rar_path).unwrap()), rar_hash_before);
+    }
+
+    #[tokio::test]
+    async fn test_rar_traversal_attack_rejected() {
+        let temp = tempdir().unwrap();
+        let evil_rar = make_test_rar4(&[("../evil.txt", b"escaped content")]);
+        let rar_path = temp.path().join("evil.rar");
+        fs::write(&rar_path, evil_rar).unwrap();
+
+        let backend = ArchiveBackend::new();
+        let extract_dest = temp.path().join("evil_extracted");
+        let (ctx, _) = test_context();
+        let extract_req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::ExtractArchive,
+            inputs: vec![rar_path],
+            output: sample_spec(&extract_dest),
+            options: OperationOptions::ExtractArchive(ExtractArchiveOptions {
+                destination: extract_dest.clone(),
+            }),
+        };
+        let res = backend.execute(extract_req, ctx).await;
+        assert_eq!(res.status, JobStatus::Failed);
+        assert!(!extract_dest.exists());
     }
 }

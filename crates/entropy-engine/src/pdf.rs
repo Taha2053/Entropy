@@ -296,6 +296,9 @@ fn format_to_extension(fmt: ConvertFormat) -> &'static str {
         ConvertFormat::Tsv => "tsv",
         ConvertFormat::Srt => "srt",
         ConvertFormat::Vtt => "vtt",
+        ConvertFormat::Zip => "zip",
+        ConvertFormat::Tar => "tar",
+        ConvertFormat::TarGz => "tar.gz",
     }
 }
 
