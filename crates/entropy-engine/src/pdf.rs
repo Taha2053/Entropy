@@ -1451,19 +1451,16 @@ impl PdfBackend {
                     }
                 };
 
-                let custom_stem = if options.ranges.len() == 1 {
-                    format!("{stem}_part_1")
-                } else {
-                    format!("{stem}_part_{}", range_idx + 1)
-                };
-
-                let dest = match resolve_output_path(
-                    input,
-                    &request.output,
-                    Some("pdf"),
-                    Some(&custom_stem),
-                ) {
-                    Ok(p) => p,
+                // `<original>_split_part_<n>.pdf`
+                let dest = match resolve_output_path(input, &request.output, Some("pdf"), None) {
+                    Ok(p) => {
+                        let base = p
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(stem)
+                            .to_owned();
+                        p.with_file_name(format!("{base}_part_{}.pdf", range_idx + 1))
+                    }
                     Err(e) => {
                         errors.push(e);
                         continue;
@@ -1498,7 +1495,7 @@ impl PdfBackend {
                     fraction: ((input_idx as f64)
                         + ((range_idx + 1) as f64 / options.ranges.len() as f64))
                         / (request.inputs.len() as f64),
-                    current_item: Some(format!("{custom_stem}.pdf")),
+                    current_item: dest.file_name().map(|n| n.to_string_lossy().into_owned()),
                 });
             }
         }

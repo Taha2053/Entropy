@@ -147,6 +147,51 @@ pub enum ConvertFormat {
 }
 
 impl ConvertFormat {
+    /// Lowercase name used in output filenames (`png`, `jpg`, `tar_gz`).
+    pub fn slug(&self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::WebP => "webp",
+            Self::Heic => "heic",
+            Self::Avif => "avif",
+            Self::Tiff => "tiff",
+            Self::Bmp => "bmp",
+            Self::Mp4 => "mp4",
+            Self::Mov => "mov",
+            Self::Mkv => "mkv",
+            Self::Webm => "webm",
+            Self::Avi => "avi",
+            Self::Wmv => "wmv",
+            Self::Mp3 => "mp3",
+            Self::Flac => "flac",
+            Self::Ogg => "ogg",
+            Self::Wav => "wav",
+            Self::Opus => "opus",
+            Self::Aac => "aac",
+            Self::Aiff => "aiff",
+            Self::Wma => "wma",
+            Self::Gif => "gif",
+            Self::Pdf => "pdf",
+            Self::Docx => "docx",
+            Self::Pages => "pages",
+            Self::Pptx => "pptx",
+            Self::Xlsx => "xlsx",
+            Self::Ods => "ods",
+            Self::Csv => "csv",
+            Self::Tsv => "tsv",
+            Self::Epub => "epub",
+            Self::Txt => "txt",
+            Self::Md => "md",
+            Self::Html => "html",
+            Self::Srt => "srt",
+            Self::Vtt => "vtt",
+            Self::Zip => "zip",
+            Self::Tar => "tar",
+            Self::TarGz => "tar_gz",
+        }
+    }
+
     /// Return true if the format is an audio format.
     pub fn is_audio(&self) -> bool {
         matches!(
@@ -528,6 +573,34 @@ impl OperationOptions {
             Self::Rename(_) => OperationId::Rename,
             Self::FindDuplicates => OperationId::FindDuplicates,
         }
+    }
+
+    /// Canonical output-name suffix `_<action>` appended to the source stem,
+    /// so every output reads `<original>_<action>.<ext>`
+    /// (e.g. `photo_converted_png.png`, `photo_compressed.jpg`).
+    pub fn output_suffix(&self) -> String {
+        let action = match self {
+            Self::Convert(o) => return format!("_converted_{}", o.format.slug()),
+            Self::MediaConvert(o) => return format!("_converted_{}", o.format.slug()),
+            Self::ExtractFrames(o) => return format!("_frames_{}", o.format.slug()),
+            Self::Compress(_) | Self::MediaCompress(_) => "compressed",
+            Self::ChangeBitrate(_) => "bitrate_changed",
+            Self::Resize(_) => "resized",
+            Self::Crop(_) => "cropped",
+            Self::Rotate(_) => "rotated",
+            Self::RemoveMetadata => "metadata_removed",
+            Self::Trim(_) => "trimmed",
+            Self::ExtractAudio => "audio_extracted",
+            Self::RemoveAudio => "audio_removed",
+            Self::Merge => "merged",
+            Self::Split(_) => "split",
+            Self::OrganizePdf => "organized",
+            Self::ExtractPages(_) => "pages_extracted",
+            Self::CreateArchive(_) => "archived",
+            Self::ExtractArchive(_) => "extracted",
+            Self::Inspect | Self::Rename(_) | Self::FindDuplicates => return String::new(),
+        };
+        format!("_{action}")
     }
 }
 
@@ -2282,5 +2355,34 @@ mod tests {
             }),
         );
         assert!(validate_request(&img_compress_lossy).is_empty());
+    }
+
+    #[test]
+    fn outputs_are_named_original_underscore_action() {
+        let convert = OperationOptions::Convert(ConvertOptions {
+            format: ConvertFormat::Jpeg,
+            quality: Some(85),
+        });
+        assert_eq!(convert.output_suffix(), "_converted_jpg");
+        let media = OperationOptions::MediaConvert(MediaConvertOptions {
+            format: ConvertFormat::TarGz,
+            preset: MediaPreset::Balanced,
+            custom: None,
+        });
+        assert_eq!(media.output_suffix(), "_converted_tar_gz");
+        assert_eq!(
+            OperationOptions::Compress(CompressOptions {
+                mode: CompressionMode::Lossless,
+            })
+            .output_suffix(),
+            "_compressed"
+        );
+        assert_eq!(
+            OperationOptions::RemoveMetadata.output_suffix(),
+            "_metadata_removed"
+        );
+        assert_eq!(OperationOptions::Merge.output_suffix(), "_merged");
+        // Non-producing operations add nothing.
+        assert_eq!(OperationOptions::Inspect.output_suffix(), "");
     }
 }

@@ -70,7 +70,6 @@ struct Controls {
     choice: Choice,
     text: gtk::Entry,
     lossy: gtk::CheckButton,
-    suffix: gtk::Entry,
     collision: Choice,
     error: gtk::Label,
 }
@@ -684,10 +683,6 @@ pub fn present_operation_dialog(
         ),
     }
 
-    let suffix = gtk::Entry::builder()
-        .text(&output_defaults.naming.suffix)
-        .build();
-    append_row(&body, "Filename suffix", &suffix);
     let collision = Choice::new();
     collision.append("rename", "Auto-rename safely");
     collision.append("skip", "Skip existing");
@@ -718,7 +713,6 @@ pub fn present_operation_dialog(
         choice,
         text,
         lossy,
-        suffix,
         collision,
         error,
     };
@@ -749,8 +743,8 @@ pub fn present_operation_dialog(
                     _ => CollisionPolicy::AutoRename,
                 },
                 naming: OutputNaming {
-                    prefix: output_defaults.naming.prefix.clone(),
-                    suffix: controls.suffix.text().to_string(),
+                    prefix: String::new(),
+                    suffix: options.output_suffix(),
                     use_new_extension: true,
                 },
             },

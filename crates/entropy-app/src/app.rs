@@ -951,8 +951,13 @@ fn dispatch_operation(
         }
         let dialog_parent = window.clone();
         let cancel_parent = window.clone();
-        let use_new_ext = op == OperationId::Convert;
-        let output_defaults = settings_output_spec(&settings.borrow(), use_new_ext);
+        // The dialog derives the `<original>_<action>` suffix from the options
+        // the user builds; only location and collision come from here.
+        let output_defaults = settings_output_spec(
+            &settings.borrow(),
+            &OperationOptions::Inspect,
+            op == OperationId::Convert,
+        );
         crate::operation_dialog::present_operation_dialog(
             window,
             op,
@@ -1244,10 +1249,13 @@ pub(crate) fn detect_files_helper(paths: &[PathBuf]) -> Vec<entropy_core::detect
     crate::selection::detect_selection(paths).unwrap_or_default()
 }
 
-/// Suffix appended to manipulated outputs when the naming template adds none.
-const OUTPUT_CHANGE_SUFFIX: &str = "_change";
-
-fn settings_output_spec(settings: &Settings, use_new_ext: bool) -> OutputSpec {
+/// Output location and collision policy from settings; the filename always
+/// follows `<original>_<action>` via [`OperationOptions::output_suffix`].
+fn settings_output_spec(
+    settings: &Settings,
+    options: &OperationOptions,
+    use_new_ext: bool,
+) -> OutputSpec {
     let location = if settings.output_directory.trim().is_empty() {
         OutputLocation::SameDirectory
     } else {
@@ -1260,23 +1268,12 @@ fn settings_output_spec(settings: &Settings, use_new_ext: bool) -> OutputSpec {
         }
         entropy_core::config::CollisionPolicy::Skip => entropy_core::jobs::CollisionPolicy::Skip,
     };
-    let (prefix, suffix) = settings
-        .naming_template
-        .split_once("{name}")
-        .unwrap_or(("", ""));
-    // A bare "{name}" template would reproduce the source name (and, for
-    // same-format operations, the source path itself), so always mark outputs.
-    let suffix = if prefix.is_empty() && suffix.is_empty() {
-        OUTPUT_CHANGE_SUFFIX
-    } else {
-        suffix
-    };
     OutputSpec {
         location,
         collision,
         naming: OutputNaming {
-            prefix: prefix.to_owned(),
-            suffix: suffix.to_owned(),
+            prefix: String::new(),
+            suffix: options.output_suffix(),
             use_new_extension: use_new_ext,
         },
     }
@@ -1391,7 +1388,7 @@ pub(crate) fn execute_wheel_action(
                     },
                 })
             };
-            let out_spec = settings_output_spec(&settings.borrow(), true);
+            let out_spec = settings_output_spec(&settings.borrow(), &options, true);
             let request = JobRequest {
                 id: JobId::new(),
                 operation: OperationId::Convert,
@@ -1426,7 +1423,7 @@ pub(crate) fn execute_wheel_action(
                     mode: CompressionMode::Lossless,
                 })
             };
-            let out_spec = settings_output_spec(&settings.borrow(), false);
+            let out_spec = settings_output_spec(&settings.borrow(), &options, false);
             let request = JobRequest {
                 id: JobId::new(),
                 operation: OperationId::Compress,
@@ -1452,22 +1449,24 @@ pub(crate) fn execute_wheel_action(
             true
         }
         WheelAction::Tool(OperationId::Rotate) => {
-            let out_spec = settings_output_spec(&settings.borrow(), false);
+            let options = OperationOptions::Rotate(RotateOptions {
+                angle: RotateAngle::Cw90,
+            });
+            let out_spec = settings_output_spec(&settings.borrow(), &options, false);
             let request = JobRequest {
                 id: JobId::new(),
                 operation: OperationId::Rotate,
                 inputs: paths.to_vec(),
                 output: out_spec,
-                options: OperationOptions::Rotate(RotateOptions {
-                    angle: RotateAngle::Cw90,
-                }),
+                options,
             };
             let ok = submit_direct_request(request, status, processing, poll_active, notifications);
             status.set_info(format!("Rotating {} file(s)", paths.len()));
             ok
         }
         WheelAction::Tool(OperationId::RemoveMetadata) => {
-            let out_spec = settings_output_spec(&settings.borrow(), false);
+            let out_spec =
+                settings_output_spec(&settings.borrow(), &OperationOptions::RemoveMetadata, false);
             let request = JobRequest {
                 id: JobId::new(),
                 operation: OperationId::RemoveMetadata,
@@ -1480,8 +1479,8 @@ pub(crate) fn execute_wheel_action(
             ok
         }
         WheelAction::Tool(OperationId::ExtractAudio) => {
-            let mut out_spec = settings_output_spec(&settings.borrow(), true);
-            out_spec.naming.suffix.push_str("_audio");
+            let out_spec =
+                settings_output_spec(&settings.borrow(), &OperationOptions::ExtractAudio, true);
             let request = JobRequest {
                 id: JobId::new(),
                 operation: OperationId::ExtractAudio,
@@ -1494,8 +1493,8 @@ pub(crate) fn execute_wheel_action(
             ok
         }
         WheelAction::Tool(OperationId::RemoveAudio) => {
-            let mut out_spec = settings_output_spec(&settings.borrow(), false);
-            out_spec.naming.suffix.push_str("_muted");
+            let out_spec =
+                settings_output_spec(&settings.borrow(), &OperationOptions::RemoveAudio, false);
             let request = JobRequest {
                 id: JobId::new(),
                 operation: OperationId::RemoveAudio,
@@ -1508,49 +1507,52 @@ pub(crate) fn execute_wheel_action(
             ok
         }
         WheelAction::Tool(OperationId::ExtractArchive) => {
-            let out_spec = settings_output_spec(&settings.borrow(), false);
             let dest_dir = paths
                 .first()
                 .and_then(|p| p.parent())
                 .map(std::path::Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("."));
+            let options = OperationOptions::ExtractArchive(ExtractArchiveOptions {
+                destination: dest_dir,
+            });
+            let out_spec = settings_output_spec(&settings.borrow(), &options, false);
             let request = JobRequest {
                 id: JobId::new(),
                 operation: OperationId::ExtractArchive,
                 inputs: paths.to_vec(),
                 output: out_spec,
-                options: OperationOptions::ExtractArchive(ExtractArchiveOptions {
-                    destination: dest_dir,
-                }),
+                options,
             };
             let ok = submit_direct_request(request, status, processing, poll_active, notifications);
             status.set_info(format!("Extracting {} archive(s)", paths.len()));
             ok
         }
         WheelAction::Tool(OperationId::CreateArchive) => {
-            let out_spec = settings_output_spec(&settings.borrow(), false);
+            let options = OperationOptions::CreateArchive(CreateArchiveOptions {
+                format: ArchiveFormat::Zip,
+                compression_level: Some(6),
+            });
+            let out_spec = settings_output_spec(&settings.borrow(), &options, false);
             let request = JobRequest {
                 id: JobId::new(),
                 operation: OperationId::CreateArchive,
                 inputs: paths.to_vec(),
                 output: out_spec,
-                options: OperationOptions::CreateArchive(CreateArchiveOptions {
-                    format: ArchiveFormat::Zip,
-                    compression_level: Some(6),
-                }),
+                options,
             };
             let ok = submit_direct_request(request, status, processing, poll_active, notifications);
             status.set_info(format!("Creating archive for {} item(s)", paths.len()));
             ok
         }
         WheelAction::Tool(OperationId::Merge) => {
-            let out_spec = settings_output_spec(&settings.borrow(), false);
+            let options = OperationOptions::Merge;
+            let out_spec = settings_output_spec(&settings.borrow(), &options, false);
             let request = JobRequest {
                 id: JobId::new(),
                 operation: OperationId::Merge,
                 inputs: paths.to_vec(),
                 output: out_spec,
-                options: OperationOptions::Merge,
+                options,
             };
             let ok = submit_direct_request(request, status, processing, poll_active, notifications);
             status.set_info(format!("Merging {} file(s)", paths.len()));
@@ -1893,10 +1895,10 @@ fn unique_destination(
     let stem = source.file_stem().unwrap_or(file_name);
     let mut name = stem.to_os_string();
     if duplicate {
-        if index == 0 {
-            name.push(" (copy)");
-        } else {
-            name.push(format!(" (copy {index})"));
+        // `<original>_duplicated`, then `<original>_duplicated (2)` …
+        name.push("_duplicated");
+        if index > 0 {
+            name.push(format!(" ({})", index + 1));
         }
     } else {
         let suffix = if destination.join(file_name) == source {
@@ -2278,35 +2280,38 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn test_settings_output_spec_conversion() {
+    fn test_settings_output_spec_names_outputs_by_action() {
         let s = Settings {
             output_directory: String::new(),
             collision_policy: entropy_core::config::CollisionPolicy::Rename,
             ..Default::default()
         };
-
-        let spec = settings_output_spec(&s, true);
+        let convert = OperationOptions::Convert(ConvertOptions {
+            format: ConvertFormat::Png,
+            quality: None,
+        });
+        let spec = settings_output_spec(&s, &convert, true);
         assert_eq!(spec.location, OutputLocation::SameDirectory);
         assert_eq!(
             spec.collision,
             entropy_core::jobs::CollisionPolicy::AutoRename
         );
+        assert_eq!(spec.naming.prefix, "");
+        assert_eq!(spec.naming.suffix, "_converted_png");
         assert!(spec.naming.use_new_extension);
 
         let s2 = Settings {
             output_directory: "/tmp/entropy-out".to_string(),
-            naming_template: "processed-{name}-final".to_string(),
             collision_policy: entropy_core::config::CollisionPolicy::Skip,
             ..Default::default()
         };
-        let spec2 = settings_output_spec(&s2, false);
+        let spec2 = settings_output_spec(&s2, &OperationOptions::RemoveMetadata, false);
         assert_eq!(
             spec2.location,
             OutputLocation::Directory(PathBuf::from("/tmp/entropy-out"))
         );
         assert_eq!(spec2.collision, entropy_core::jobs::CollisionPolicy::Skip);
-        assert_eq!(spec2.naming.prefix, "processed-");
-        assert_eq!(spec2.naming.suffix, "-final");
+        assert_eq!(spec2.naming.suffix, "_metadata_removed");
         assert!(!spec2.naming.use_new_extension);
     }
     #[test]
@@ -2341,7 +2346,7 @@ mod tests {
         )
         .unwrap();
 
-        let dup = dir.path().join("document (copy).txt");
+        let dup = dir.path().join("document_duplicated.txt");
         assert!(
             dup.is_file(),
             "duplicate file must be created beside original"

@@ -2085,7 +2085,10 @@ impl Backend for MediaBackend {
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("frame");
-                let pattern = stage_dir.join(format!("{}_frame_%04d.{}", stem, frame_ext));
+                let pattern = stage_dir.join(format!(
+                    "{}{}{}_%04d.{}",
+                    request.output.naming.prefix, stem, request.output.naming.suffix, frame_ext
+                ));
 
                 let arg_ctx = FfmpegArgContext {
                     input_path,

@@ -160,7 +160,6 @@ pub struct SettingsState {
 
     // Output
     pub output_directory: String,
-    pub naming_template: String,
     pub collision_policy: CollisionPolicy,
 
     // Processing
@@ -176,7 +175,6 @@ pub struct SettingsState {
     pub accent_error: Option<String>,
     pub text_error: Option<String>,
     pub shortcut_errors: Vec<String>,
-    pub naming_error: Option<String>,
     pub wheel_error: Option<String>,
     pub concurrency_error: Option<String>,
     pub history_limit_error: Option<String>,
@@ -262,7 +260,6 @@ impl SettingsState {
             had_open_files,
             other_shortcuts,
             output_directory: s.output_directory.clone(),
-            naming_template: s.naming_template.clone(),
             collision_policy: s.collision_policy,
             compression_preset: s.compression_preset,
             concurrency: s.concurrency,
@@ -272,7 +269,6 @@ impl SettingsState {
             accent_error: None,
             text_error: None,
             shortcut_errors: Vec::new(),
-            naming_error: None,
             concurrency_error: None,
             wheel_error: None,
             history_limit_error: None,
@@ -299,11 +295,6 @@ impl SettingsState {
                 HexColor { r: 0, g: 0, b: 0 }
             }
         };
-
-        let trimmed_template = self.naming_template.trim();
-        if trimmed_template.is_empty() || !trimmed_template.contains("{name}") {
-            errs.push("Naming template must be non-empty and contain \"{name}\"".into());
-        }
 
         if self.concurrency < 1 || self.concurrency > 64 {
             errs.push(format!("Concurrency {} is outside 1–64", self.concurrency));
@@ -362,7 +353,6 @@ impl SettingsState {
             triggers_paused: self.triggers_paused,
             shortcuts,
             output_directory: self.output_directory.trim().into(),
-            naming_template: trimmed_template.into(),
             collision_policy: self.collision_policy,
             compression_preset: self.compression_preset,
             concurrency: self.concurrency,
@@ -378,7 +368,6 @@ impl SettingsState {
         self.accent_error = None;
         self.text_error = None;
         self.shortcut_errors.clear();
-        self.naming_error = None;
         self.concurrency_error = None;
         self.wheel_error = None;
         self.history_limit_error = None;
@@ -537,14 +526,6 @@ impl SettingsState {
                     self.is_valid = false;
                 }
             }
-        }
-
-        // Naming template validation
-        let trimmed_template = self.naming_template.trim();
-        if trimmed_template.is_empty() || !trimmed_template.contains("{name}") {
-            self.naming_error =
-                Some("Naming template must be non-empty and contain \"{name}\"".into());
-            self.is_valid = false;
         }
 
         // Concurrency validation
@@ -1097,22 +1078,6 @@ pub fn present_settings(
         .build();
     output_group.add(&output_dir_row);
 
-    let output_naming_row = adw::EntryRow::builder()
-        .title("Output file naming template")
-        .tooltip_text("Pattern for output filenames; must contain {name}")
-        .text(&current.naming_template)
-        .can_focus(true)
-        .build();
-    output_group.add(&output_naming_row);
-
-    let naming_error_label = gtk::Label::builder()
-        .css_classes(["error"])
-        .xalign(0.0)
-        .wrap(true)
-        .visible(false)
-        .build();
-    output_group.add(&naming_error_label);
-
     let collision_row = adw::ComboRow::builder()
         .title("File collision policy")
         .subtitle("What to do when an output file already exists")
@@ -1274,8 +1239,6 @@ pub fn present_settings(
         shortcut_cancel_row: adw::EntryRow,
         shortcut_error_label: gtk::Label,
         output_dir_row: adw::EntryRow,
-        output_naming_row: adw::EntryRow,
-        naming_error_label: gtk::Label,
         collision_row: adw::ComboRow,
         compression_row: adw::ComboRow,
         concurrency_row: adw::SpinRow,
@@ -1319,8 +1282,6 @@ pub fn present_settings(
         shortcut_cancel_row: shortcut_cancel_row.clone(),
         shortcut_error_label: shortcut_error_label.clone(),
         output_dir_row: output_dir_row.clone(),
-        output_naming_row: output_naming_row.clone(),
-        naming_error_label: naming_error_label.clone(),
         collision_row: collision_row.clone(),
         compression_row: compression_row.clone(),
         concurrency_row: concurrency_row.clone(),
@@ -1386,7 +1347,6 @@ pub fn present_settings(
             s.shortcut_cancel = widgets.shortcut_cancel_row.text().to_string();
 
             s.output_directory = widgets.output_dir_row.text().to_string();
-            s.naming_template = widgets.output_naming_row.text().to_string();
 
             s.collision_policy = match widgets.collision_row.selected() {
                 1 => CollisionPolicy::Skip,
@@ -1481,16 +1441,6 @@ pub fn present_settings(
                 widgets.shortcut_error_label.set_visible(true);
             }
 
-            // Inline error display: Naming template
-            if let Some(msg) = &s.naming_error {
-                widgets.naming_error_label.set_text(msg);
-                widgets.naming_error_label.set_visible(true);
-                widgets.output_naming_row.add_css_class("error");
-            } else {
-                widgets.naming_error_label.set_visible(false);
-                widgets.output_naming_row.remove_css_class("error");
-            }
-
             // Summary banner & Save sensitivity
             if valid {
                 widgets.validation_label.set_visible(false);
@@ -1505,9 +1455,6 @@ pub fn present_settings(
                 }
                 if !s.shortcut_errors.is_empty() {
                     msgs.push(s.shortcut_errors.join("; "));
-                }
-                if let Some(msg) = &s.naming_error {
-                    msgs.push(msg.clone());
                 }
                 if let Some(msg) = &s.wheel_error {
                     msgs.push(msg.clone());
@@ -1609,10 +1556,6 @@ pub fn present_settings(
     }
     {
         let f = Rc::clone(&sync_fn);
-        output_naming_row.connect_changed(move |_| f());
-    }
-    {
-        let f = Rc::clone(&sync_fn);
         collision_row.connect_selected_notify(move |_| f());
     }
     {
@@ -1700,9 +1643,6 @@ pub fn present_settings(
             widgets.shortcut_settings_row.set_text("<Ctrl>comma");
             widgets.shortcut_cancel_row.set_text("Escape");
             widgets.output_dir_row.set_text("");
-            widgets
-                .output_naming_row
-                .set_text(&defaults.naming_template);
             widgets.collision_row.set_selected(0);
             widgets.compression_row.set_selected(1);
             widgets
@@ -1999,7 +1939,6 @@ mod tests {
             wheel_mode: WheelMode::Toggle,
             shortcuts,
             output_directory: "/tmp/processed".into(),
-            naming_template: "{name}_output".into(),
             collision_policy: CollisionPolicy::Skip,
             compression_preset: CompressionPreset::Max,
             concurrency: 8,
@@ -2019,7 +1958,6 @@ mod tests {
         assert_eq!(recovered.wheel_mode, original.wheel_mode);
         assert_eq!(recovered.shortcuts, original.shortcuts);
         assert_eq!(recovered.output_directory, original.output_directory);
-        assert_eq!(recovered.naming_template, original.naming_template);
         assert_eq!(recovered.collision_policy, original.collision_policy);
         assert_eq!(recovered.compression_preset, original.compression_preset);
         assert_eq!(recovered.concurrency, original.concurrency);
@@ -2056,7 +1994,6 @@ mod tests {
             wheel_mode: WheelMode::Hold,
             shortcuts,
             output_directory: String::new(),
-            naming_template: "{name}".into(),
             collision_policy: CollisionPolicy::Rename,
             compression_preset: CompressionPreset::Balanced,
             concurrency: 4,
@@ -2073,7 +2010,6 @@ mod tests {
         assert!(state.accent_error.is_none());
         assert!(state.text_error.is_none());
         assert!(state.shortcut_errors.is_empty());
-        assert!(state.naming_error.is_none());
         assert!(state.concurrency_error.is_none());
         assert!(state.history_limit_error.is_none());
     }
@@ -2156,19 +2092,6 @@ mod tests {
         assert!(!state.validate());
         assert!(!state.shortcut_errors.is_empty());
         assert!(state.shortcut_errors[0].contains("cannot be empty"));
-    }
-
-    #[test]
-    fn validation_rejects_invalid_naming_template() {
-        let mut state = SettingsState::from_settings(&Settings::default());
-        state.naming_template = "no_tag_here".into();
-        assert!(!state.validate());
-        assert!(state.naming_error.is_some());
-        assert!(state.naming_error.as_ref().unwrap().contains("{name}"));
-
-        state.naming_template = "".into();
-        assert!(!state.validate());
-        assert!(state.naming_error.is_some());
     }
 
     #[test]

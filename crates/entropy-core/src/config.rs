@@ -186,8 +186,6 @@ pub struct Settings {
     // -- Output --
     /// Default output directory. Empty means "beside input".
     pub output_directory: String,
-    /// Naming template for outputs. Must be non-empty and contain `{name}`.
-    pub naming_template: String,
     pub collision_policy: CollisionPolicy,
 
     // -- Processing --
@@ -241,7 +239,6 @@ impl Default for Settings {
             triggers_paused: false,
             shortcuts: default_shortcuts(),
             output_directory: String::new(),
-            naming_template: "{name}_change".to_owned(),
             collision_policy: CollisionPolicy::Rename,
             compression_preset: CompressionPreset::Balanced,
             concurrency: 4,
@@ -306,10 +303,6 @@ pub enum ValidationError {
     HistoryLimitOutOfRange {
         value: u32,
     },
-    /// Naming template is empty or missing `{name}`.
-    InvalidNamingTemplate {
-        template: String,
-    },
     /// A color string could not be parsed as `#RRGGBB`.
     InvalidColor {
         field: String,
@@ -367,12 +360,6 @@ impl fmt::Display for ValidationError {
             }
             Self::HistoryLimitOutOfRange { value } => {
                 write!(f, "history_limit {value} is outside 1–100000")
-            }
-            Self::InvalidNamingTemplate { template } => {
-                write!(
-                    f,
-                    "naming template {template:?} must be non-empty and contain {{name}}"
-                )
             }
             Self::InvalidColor { field, value } => {
                 write!(
@@ -474,13 +461,6 @@ impl Settings {
                 value: self.drag_hover_delay_ms,
             });
         }
-        // -- Naming template --
-        if self.naming_template.is_empty() || !self.naming_template.contains("{name}") {
-            errs.push(ValidationError::InvalidNamingTemplate {
-                template: self.naming_template.clone(),
-            });
-        }
-
         if self.conversion_modifier == self.tools_modifier
             || self.conversion_modifier == self.actions_modifier
             || self.tools_modifier == self.actions_modifier
@@ -887,45 +867,15 @@ mod tests {
         );
     }
 
-    // -- Validation: naming template --
+    // -- Output naming --
 
     #[test]
-    fn empty_template_fails() {
-        let s = Settings {
-            naming_template: String::new(),
-            ..Settings::default()
-        };
-        let errs = s.validate();
-        assert!(
-            errs.iter()
-                .any(|e| matches!(e, ValidationError::InvalidNamingTemplate { .. }))
-        );
-    }
-
-    #[test]
-    fn template_without_name_fails() {
-        let s = Settings {
-            naming_template: "output".into(),
-            ..Settings::default()
-        };
-        let errs = s.validate();
-        assert!(
-            errs.iter()
-                .any(|e| matches!(e, ValidationError::InvalidNamingTemplate { .. }))
-        );
-    }
-
-    #[test]
-    fn template_with_name_valid() {
-        let s = Settings {
-            naming_template: "{name}_converted".into(),
-            ..Settings::default()
-        };
-        assert!(
-            !s.validate()
-                .iter()
-                .any(|e| matches!(e, ValidationError::InvalidNamingTemplate { .. }))
-        );
+    fn legacy_naming_template_key_still_loads() {
+        // Outputs are always named `<original>_<action>`; older files that
+        // still carry the removed template key must keep loading.
+        let loaded: Settings =
+            toml::from_str("naming_template = \"{name}_change\"\n").expect("old config");
+        assert_eq!(loaded, Settings::default());
     }
 
     // -- Serde round-trip --
@@ -961,7 +911,6 @@ mod tests {
             history_limit: 500,
             notifications_enabled: false,
             output_directory: "/tmp/entropy-out".into(),
-            naming_template: "{name}_processed".into(),
             ..Settings::default()
         };
 
@@ -1073,7 +1022,6 @@ concurrency = 2
             wheel_mode: WheelMode::Toggle,
             concurrency: 16,
             history_limit: 50_000,
-            naming_template: "prefix_{name}_suffix".into(),
             ..Settings::default()
         };
         store.save(&s).expect("save custom");
@@ -1199,7 +1147,6 @@ concurrency = 2
             theme: ThemeMode::Light,
             concurrency: 0,
             history_limit: 0,
-            naming_template: String::new(),
             // Low contrast on light surface (#F7F8FC).
             accent_color: HexColor::parse("#F6F7FB").unwrap(),
             text_color: HexColor::parse("#E0E0E0").unwrap(),
