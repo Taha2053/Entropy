@@ -546,11 +546,12 @@ fn process_single_image(
             mode: CompressionMode::Lossless
         })
     );
-    if target_format == ImageTarget::Raster(ImageFormat::Jpeg)
-        && (lossless || matches!(operation, OperationId::Rotate | OperationId::RemoveMetadata))
-    {
-        // Coefficients and EXIF orientation are retained together. jpegtran
-        // refuses non-perfect MCU rotations instead of silently trimming pixels.
+    let jpeg_coefficient_path = target_format == ImageTarget::Raster(ImageFormat::Jpeg)
+        && (lossless || matches!(operation, OperationId::Rotate | OperationId::RemoveMetadata));
+    // Coefficients and EXIF orientation are retained together. When a rotation
+    // cannot be perfect (partial edge MCUs), fall back to a high-quality pixel
+    // rotation below instead of trimming or misplacing edge pixels.
+    let jpeg_transformed = jpeg_coefficient_path && {
         load_image_with_limits(input, runner, cancellation)?;
         transform_jpeg(
             input,
@@ -558,7 +559,18 @@ fn process_single_image(
             options,
             require_runner(runner)?,
             cancellation,
-        )?;
+        )?
+    };
+    let jpeg_rotate_fallback = jpeg_coefficient_path && !jpeg_transformed;
+    if jpeg_rotate_fallback {
+        let _ = fs::remove_file(tx.staging_path());
+    }
+    let quality = if jpeg_rotate_fallback {
+        Some(95)
+    } else {
+        quality
+    };
+    if jpeg_transformed {
     } else if target_format == ImageTarget::Raster(ImageFormat::WebP)
         && matches!(
             operation,
@@ -684,7 +696,7 @@ fn transform_jpeg(
     options: &OperationOptions,
     runner: &ProcessRunner,
     cancellation: &CancellationToken,
-) -> Result<(), JobError> {
+) -> Result<bool, JobError> {
     check_cancelled(cancellation)?;
     let mut args = Vec::new();
     match options {
@@ -770,26 +782,15 @@ fn transform_jpeg(
     let perfect_rotate = args.iter().any(|arg| arg == "-perfect");
     let spec =
         ProcessSpec::new(EngineKind::Jpegtran, args).output_file_limit(MAX_ENCODED_IMAGE_BYTES);
-    runner
-        .run_blocking(spec, cancellation.clone(), None)
-        .map_err(|error| {
-            if cancellation.is_cancelled() {
-                JobError::Cancelled
-            } else if perfect_rotate {
-                // -perfect fails only when edge blocks are partial iMCUs; rotating
-                // would drop or misplace edge pixels, so refuse with a typed error.
-                JobError::ValidationFailed {
-                    message: format!(
-                        "JPEG dimensions are not whole MCU blocks; lossless rotation \
-                         would trim edge pixels ({error})"
-                    ),
-                }
-            } else {
-                JobError::from(error)
-            }
-        })?;
+    let result = runner.run_blocking(spec, cancellation.clone(), None);
     check_cancelled(cancellation)?;
-    Ok(())
+    match result {
+        Ok(_) => Ok(true),
+        // -perfect fails only when edge blocks are partial iMCUs; the caller
+        // then rotates decoded pixels so no edge pixel is dropped.
+        Err(_) if perfect_rotate => Ok(false),
+        Err(error) => Err(JobError::from(error)),
+    }
 }
 
 struct WebpDecoder(*mut libwebp_sys::WebPAnimDecoder);
