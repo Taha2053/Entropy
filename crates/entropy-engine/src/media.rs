@@ -1571,6 +1571,16 @@ fn append_extract_frames_args(
     args.extend(["-map", "0:v:0", "-frames:v"].iter().map(OsString::from));
     args.push(OsString::from(frame_limit(opts).to_string()));
 
+    // FFmpeg's default WebP encoder is the animated one, which collapses every
+    // extracted frame into a single animated file. Frames must be stills.
+    if opts.format == ConvertFormat::WebP {
+        args.extend(
+            ["-c:v", "libwebp", "-f", "image2"]
+                .iter()
+                .map(OsString::from),
+        );
+    }
+
     args.push(OsString::from("-an"));
     Ok(())
 }
