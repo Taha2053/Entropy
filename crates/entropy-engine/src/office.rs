@@ -222,19 +222,24 @@ impl OfficeRenderer {
     ) -> Result<(), JobError> {
         check_cancelled(&cancellation)?;
         let profile = std::path::absolute(profile).map_err(office_io)?;
-        let mut profile_argument = String::from("-env:UserInstallation=file://");
+        let mut profile_url = String::from("file://");
         const HEX: &[u8; 16] = b"0123456789ABCDEF";
         for &byte in profile.as_os_str().as_encoded_bytes() {
             if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
-                profile_argument.push(char::from(byte));
+                profile_url.push(char::from(byte));
             } else {
-                profile_argument.push('%');
-                profile_argument.push(char::from(HEX[usize::from(byte >> 4)]));
-                profile_argument.push(char::from(HEX[usize::from(byte & 15)]));
+                profile_url.push('%');
+                profile_url.push(char::from(HEX[usize::from(byte >> 4)]));
+                profile_url.push(char::from(HEX[usize::from(byte & 15)]));
             }
         }
         let mut args = vec![
-            OsString::from(profile_argument),
+            OsString::from(format!("-env:UserInstallation={profile_url}")),
+            // The default shared extension cache lives inside the private engine
+            // tree; keep runtime writes out of the verified bundle.
+            OsString::from(format!(
+                "-env:UNO_SHARED_PACKAGES_CACHE={profile_url}/shared-uno-packages"
+            )),
             OsString::from("--headless"),
             OsString::from("--nodefault"),
             OsString::from("--nolockcheck"),
@@ -252,10 +257,24 @@ impl OfficeRenderer {
             output.as_os_str().to_owned(),
             input.as_os_str().to_owned(),
         ]);
-        let spec = ProcessSpec::new(EngineKind::LibreOffice, args)
-            .wall_timeout(Duration::from_secs(60))
-            .output_file_limit(MAX_OUTPUT_BYTES);
-        let result = self.runner.run(spec, cancellation, None).await?;
+        // soffice.bin exits with 81 (E_RESTART) after initializing a fresh user
+        // profile; oosplash normally relaunches it once, so do the same.
+        const OFFICE_RESTART_EXIT: i32 = 81;
+        let mut restarted = false;
+        let result = loop {
+            let spec = ProcessSpec::new(EngineKind::LibreOffice, args.iter().cloned())
+                .wall_timeout(Duration::from_secs(60))
+                .output_file_limit(MAX_OUTPUT_BYTES);
+            match self.runner.run(spec, cancellation.clone(), None).await {
+                Err(crate::EngineError::ProcessFailed { status, .. })
+                    if !restarted && status.code() == Some(OFFICE_RESTART_EXIT) =>
+                {
+                    restarted = true;
+                    check_cancelled(&cancellation)?;
+                }
+                result => break result?,
+            }
+        };
         if !result.success() {
             return Err(JobError::EngineFailed {
                 message: format!("office conversion failed: {}", result.stderr_string_lossy()),

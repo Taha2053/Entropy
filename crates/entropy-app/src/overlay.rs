@@ -49,6 +49,20 @@ fn compute_total_size(paths: &[PathBuf]) -> Option<String> {
     }
 }
 
+/// Title of standalone (`--overlay`) wheel windows.
+pub const OVERLAY_TITLE: &str = "Entropy Radial Overlay";
+/// Title unique to the daemon's single overlay surface, so X11 repositioning
+/// resolves exactly that window and never a concurrently open standalone wheel.
+pub const DAEMON_OVERLAY_TITLE: &str = "Entropy Radial Overlay (desktop)";
+
+/// Whether `window` is any radial overlay surface (daemon or standalone).
+pub fn is_overlay_window(window: &impl IsA<gtk::Window>) -> bool {
+    window
+        .as_ref()
+        .title()
+        .is_some_and(|title| title.starts_with(OVERLAY_TITLE))
+}
+
 impl OverlaySession {
     /// Create a new dormant overlay session attached to the given application.
     pub fn new(
@@ -63,7 +77,7 @@ impl OverlaySession {
         let h = wheel_size + crate::wheel::WHEEL_EXTRA_HEIGHT as i32;
         let window = adw::ApplicationWindow::builder()
             .application(app)
-            .title("Entropy Radial Overlay")
+            .title(DAEMON_OVERLAY_TITLE)
             .default_width(w)
             .default_height(h)
             .resizable(false)
@@ -383,8 +397,8 @@ impl OverlaySession {
             *client_opt = crate::desktop_trigger::x11::X11Client::connect().ok();
         }
         if let Some(client) = client_opt.as_ref()
-            && let Ok(Some(xid)) = client
-                .find_window_by_pid_and_title(Some(std::process::id()), "Entropy Radial Overlay")
+            && let Ok(Some(xid)) =
+                client.find_window_by_pid_and_title(Some(std::process::id()), DAEMON_OVERLAY_TITLE)
         {
             let _ = client.configure_overlay_window_properties(xid);
             let _ = client.configure_window_position_and_size(xid, x, y, size_w, size_h);
@@ -394,8 +408,8 @@ impl OverlaySession {
             let Ok(client) = crate::desktop_trigger::x11::X11Client::connect() else {
                 return;
             };
-            let Ok(Some(xid)) = client
-                .find_window_by_pid_and_title(Some(std::process::id()), "Entropy Radial Overlay")
+            let Ok(Some(xid)) =
+                client.find_window_by_pid_and_title(Some(std::process::id()), DAEMON_OVERLAY_TITLE)
             else {
                 return;
             };
@@ -404,6 +418,34 @@ impl OverlaySession {
             eprintln!("[drag] visual-mapped anchor={root_x},{root_y}");
         });
     }
+}
+
+/// Centers the standalone wheel on the root pointer once its X11 window maps.
+///
+/// Windows already carrying the shared overlay title (the daemon session) are
+/// excluded so only the newly mapped standalone window is moved.
+fn center_standalone_overlay_on_pointer(window: &adw::ApplicationWindow, w: i32, h: i32) {
+    const TITLE: &str = OVERLAY_TITLE;
+    let Ok(client) = crate::desktop_trigger::x11::X11Client::connect() else {
+        return;
+    };
+    let pid = std::process::id();
+    let existing = client
+        .find_windows_by_pid_and_title(pid, TITLE)
+        .unwrap_or_default();
+    let Ok(pointer) = client.poll_snapshot() else {
+        return;
+    };
+    let x = i32::from(pointer.root_x) - w / 2;
+    let y = i32::from(pointer.root_y) - (crate::wheel::WHEEL_TOP_PADDING as i32 + w / 2);
+    window.connect_map(move |_| {
+        let Ok(windows) = client.find_windows_by_pid_and_title(pid, TITLE) else {
+            return;
+        };
+        if let Some(xid) = windows.into_iter().find(|xid| !existing.contains(xid)) {
+            let _ = client.configure_window_position_and_size(xid, x, y, w as u32, h as u32);
+        }
+    });
 }
 
 /// Build and display the dedicated radial overlay window (for standalone ServiceMenu invocation).
@@ -436,7 +478,7 @@ pub fn build_overlay_window(
     let h = wheel_size + crate::wheel::WHEEL_EXTRA_HEIGHT as i32;
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .title("Entropy Radial Overlay")
+        .title(OVERLAY_TITLE)
         .default_width(w)
         .default_height(h)
         .resizable(false)
@@ -588,6 +630,7 @@ pub fn build_overlay_window(
         }
     });
 
+    center_standalone_overlay_on_pointer(&window, w, h);
     window.present();
     let configured_mode = {
         let configured = settings.borrow();

@@ -121,8 +121,12 @@ struct OrganizerUi {
     cache: RefCell<ThumbnailCache>,
 }
 
-/// Open the dedicated PDF organizer with one or more source documents.
-pub fn present_pdf_organizer(parent: Option<&adw::ApplicationWindow>, paths: Vec<PathBuf>) {
+/// Open the dedicated PDF organizer with one or more source documents and
+/// return its window so callers can react to it closing.
+pub fn present_pdf_organizer(
+    parent: Option<&adw::ApplicationWindow>,
+    paths: Vec<PathBuf>,
+) -> adw::Window {
     let window = adw::Window::builder()
         .title("Organize PDF")
         .default_width(980)
@@ -246,7 +250,7 @@ pub fn present_pdf_organizer(parent: Option<&adw::ApplicationWindow>, paths: Vec
             errors.set_tooltip_text(Some(&message));
             errors.set_visible(true);
             window.present();
-            return;
+            return window;
         }
     };
     let thumbnail_dir = Arc::new(thumbnail_dir);
@@ -319,6 +323,7 @@ pub fn present_pdf_organizer(parent: Option<&adw::ApplicationWindow>, paths: Vec
     });
     ui.window.present();
     import_queue(&ui, paths);
+    ui.window.clone()
 }
 
 struct ActionButtons {

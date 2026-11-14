@@ -874,6 +874,9 @@ def stage_engines(
     # Execute staging in an isolated temporary directory
     with tempfile.TemporaryDirectory(prefix=".entropy-stage-", dir=dest_dir.parent) as tmp_dir_str:
         tmp_root = Path(tmp_dir_str) / "bundle"
+        tmp_root.mkdir()
+        # Explicit chmod: mkdir modes are umask-filtered and the runtime rejects group-writable roots.
+        os.chmod(tmp_root, 0o755)
 
         # 1. Create staging directory structure
         (tmp_root / "engines").mkdir(parents=True, mode=0o755)
@@ -881,9 +884,9 @@ def stage_engines(
         if heif_plugin_copies:
             (tmp_root / "lib" / "heif" / "plugins").mkdir(parents=True, mode=0o755)
         (tmp_root / "share" / "licenses").mkdir(parents=True, mode=0o755)
-        if font_copies:
-            (tmp_root / "share" / "entropy" / "fonts").mkdir(parents=True, mode=0o755)
         (tmp_root / "share" / "entropy").mkdir(parents=True, mode=0o755)
+        if font_copies:
+            (tmp_root / "share" / "entropy" / "fonts").mkdir(mode=0o755)
 
         # 2. Copy engines and set safe permissions + patchelf RPATH relocation on copies
         engine_entries: Dict[str, Dict] = {}

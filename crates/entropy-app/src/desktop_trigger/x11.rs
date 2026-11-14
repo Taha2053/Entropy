@@ -692,6 +692,22 @@ impl X11Client {
         Ok(None)
     }
 
+    /// Lists every top-level window owned by `pid` with exactly `exact_title`.
+    pub fn find_windows_by_pid_and_title(
+        &self,
+        pid: u32,
+        exact_title: &str,
+    ) -> Result<Vec<Window>, X11Error> {
+        Ok(self
+            .collect_candidate_windows()?
+            .into_iter()
+            .filter(|&win| matches!(self.read_wm_pid(win), Ok(Some(found)) if found == pid))
+            .filter(|&win| {
+                matches!(self.read_window_title(win), Ok(Some(title)) if title == exact_title)
+            })
+            .collect())
+    }
+
     /// Collects candidate client windows from `_NET_CLIENT_LIST` or root `query_tree`.
     fn collect_candidate_windows(&self) -> Result<Vec<Window>, X11Error> {
         let mut result = Vec::new();

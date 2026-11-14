@@ -451,7 +451,9 @@ impl RadialWheel {
                     HitZone::Center | HitZone::Outside => set_selected(&inner, None),
                 }
             });
-            area.add_controller(motion);
+            // The `content` Fixed overlays `area` and wins picking, so pointer
+            // controllers live on the shared Overlay parent to see every event.
+            inner.root.add_controller(motion);
         }
 
         {
@@ -470,11 +472,10 @@ impl RadialWheel {
                 let count = inner.entries.borrow().len();
                 match hit_test((x - cx, y - cy), outer, dead, count) {
                     HitZone::Wedge(idx) => commit_selection(&inner, Some(idx)),
-                    HitZone::Center => cancel_wheel(&inner),
-                    HitZone::Outside => {}
+                    HitZone::Center | HitZone::Outside => cancel_wheel(&inner),
                 }
             });
-            area.add_controller(click);
+            inner.root.add_controller(click);
         }
 
         {

@@ -210,6 +210,38 @@ impl Default for StatusModel {
 
 // ── Application builder ────────────────────────────────────
 
+unsafe extern "C" {
+    // libglib-2.0 (already linked through glib-sys); glib-rs 0.22 moved the
+    // safe wrapper into the separate `glib-unix` crate.
+    fn g_unix_signal_add_full(
+        priority: libc::c_int,
+        signum: libc::c_int,
+        handler: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
+        user_data: *mut libc::c_void,
+        notify: Option<unsafe extern "C" fn(*mut libc::c_void)>,
+    ) -> libc::c_uint;
+}
+
+unsafe extern "C" fn quit_on_signal(_: *mut libc::c_void) -> libc::c_int {
+    if let Some(app) = gio::Application::default() {
+        app.quit();
+    }
+    1
+}
+
+/// Routes SIGTERM/SIGINT/SIGHUP through `Application::quit`, the same path as
+/// tray Quit, so `connect_shutdown` cancels and drains processing jobs and
+/// their staging instead of the process dying with the default action.
+fn install_quit_signal_handlers() {
+    for signum in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: the handler only touches the default main context's
+        // application on the main thread; no user data is passed.
+        unsafe {
+            g_unix_signal_add_full(0, signum, quit_on_signal, std::ptr::null_mut(), None);
+        }
+    }
+}
+
 /// Build and wire the full Entropy application, returning the `adw::Application`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchCommand {
@@ -323,6 +355,9 @@ pub fn build_app() -> adw::Application {
         .build();
 
     app.connect_startup(|_app| {
+        // Termination signals quit through the same path as tray Quit so
+        // `connect_shutdown` cancels and drains processing jobs.
+        install_quit_signal_handlers();
         crate::wheel::register_icon_resources();
         load_css();
     });
@@ -895,8 +930,7 @@ fn dispatch_operation(
         return false;
     }
 
-    let overlay_parent =
-        window.is_some_and(|window| window.title().as_deref() == Some("Entropy Radial Overlay"));
+    let overlay_parent = window.is_some_and(crate::overlay::is_overlay_window);
 
     let Some(processing) = processing.cloned() else {
         status.set_fatal(
@@ -1197,6 +1231,13 @@ fn present_history(
         .build();
     toolbar.set_content(Some(&scroller));
     parent.set_content(Some(&toolbar));
+    let escape = gtk::ShortcutController::new();
+    escape.set_scope(gtk::ShortcutScope::Managed);
+    escape.add_shortcut(gtk::Shortcut::new(
+        gtk::ShortcutTrigger::parse_string("Escape"),
+        Some(gtk::NamedAction::new("window.close")),
+    ));
+    parent.add_controller(escape);
 }
 
 pub(crate) fn detect_files_helper(paths: &[PathBuf]) -> Vec<entropy_core::detection::DetectedFile> {
@@ -1388,7 +1429,16 @@ pub(crate) fn execute_wheel_action(
             ok
         }
         WheelAction::Tool(OperationId::OrganizePdf) => {
-            crate::pdf_organizer::present_pdf_organizer(window, paths.to_vec());
+            let organizer = crate::pdf_organizer::present_pdf_organizer(window, paths.to_vec());
+            if let Some(parent) = window
+                .filter(|window| crate::overlay::is_overlay_window(*window))
+                .cloned()
+            {
+                organizer.connect_destroy(move |_| {
+                    parent.set_focusable(false);
+                    parent.close();
+                });
+            }
             true
         }
         WheelAction::Tool(OperationId::Rotate) => {
@@ -2047,7 +2097,7 @@ fn dispatch_move_with_picker(
     let status = status.clone();
 
     let overlay_parent = window
-        .filter(|window| window.title().as_deref() == Some("Entropy Radial Overlay"))
+        .filter(|window| crate::overlay::is_overlay_window(*window))
         .cloned();
     let hold = gio::Application::default().map(|application| application.hold());
 
