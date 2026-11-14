@@ -1244,6 +1244,9 @@ pub(crate) fn detect_files_helper(paths: &[PathBuf]) -> Vec<entropy_core::detect
     crate::selection::detect_selection(paths).unwrap_or_default()
 }
 
+/// Suffix appended to manipulated outputs when the naming template adds none.
+const OUTPUT_CHANGE_SUFFIX: &str = "_change";
+
 fn settings_output_spec(settings: &Settings, use_new_ext: bool) -> OutputSpec {
     let location = if settings.output_directory.trim().is_empty() {
         OutputLocation::SameDirectory
@@ -1261,6 +1264,13 @@ fn settings_output_spec(settings: &Settings, use_new_ext: bool) -> OutputSpec {
         .naming_template
         .split_once("{name}")
         .unwrap_or(("", ""));
+    // A bare "{name}" template would reproduce the source name (and, for
+    // same-format operations, the source path itself), so always mark outputs.
+    let suffix = if prefix.is_empty() && suffix.is_empty() {
+        OUTPUT_CHANGE_SUFFIX
+    } else {
+        suffix
+    };
     OutputSpec {
         location,
         collision,

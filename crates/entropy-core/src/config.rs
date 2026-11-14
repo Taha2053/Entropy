@@ -241,7 +241,7 @@ impl Default for Settings {
             triggers_paused: false,
             shortcuts: default_shortcuts(),
             output_directory: String::new(),
-            naming_template: "{name}".to_owned(),
+            naming_template: "{name}_change".to_owned(),
             collision_policy: CollisionPolicy::Rename,
             compression_preset: CompressionPreset::Balanced,
             concurrency: 4,
