@@ -164,7 +164,7 @@
 
 .wheel-hub-label {
     padding: 2px 8px;
-    border-radius: 999px;
+    border-radius: 6px;
     background: alpha(@window_fg_color, 0.06);
     color: @window_fg_color;
     font-size: 12px;
@@ -190,7 +190,7 @@
 
 .wheel-category-unit {
     padding: 2px 8px 2px 3px;
-    border-radius: 999px;
+    border-radius: 6px;
     border: 1px solid alpha(@window_fg_color, 0.12);
     background: alpha(@window_bg_color, 0.92);
 }
@@ -203,7 +203,7 @@
 .wheel-keycap {
     min-width: 0;
     padding: 1px 6px;
-    border-radius: 999px;
+    border-radius: 4px;
     background: alpha(@window_fg_color, 0.08);
     color: alpha(@window_fg_color, 0.8);
     font-size: 10px;
@@ -234,7 +234,7 @@
 
 .wheel-selection-badge {
     padding: 3px 10px;
-    border-radius: 999px;
+    border-radius: 6px;
     border: 1px solid alpha(@window_fg_color, 0.12);
     background: alpha(@window_bg_color, 0.94);
     color: alpha(@window_fg_color, 0.8);

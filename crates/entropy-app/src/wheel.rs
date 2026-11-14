@@ -1093,7 +1093,19 @@ struct PetalVariant {
     min_chars: i32,
 }
 
-const FORMAT_VARIANTS: [PetalVariant; 2] = [
+const FORMAT_VARIANTS: [PetalVariant; 4] = [
+    PetalVariant {
+        icon_px: Some(20),
+        lines: 1,
+        compact: false,
+        min_chars: 3,
+    },
+    PetalVariant {
+        icon_px: Some(16),
+        lines: 1,
+        compact: true,
+        min_chars: 3,
+    },
     PetalVariant {
         icon_px: None,
         lines: 1,
