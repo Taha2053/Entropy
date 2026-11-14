@@ -48,6 +48,8 @@ Left-align instructional copy. Center only the drop target and wheel because the
 - Motion duration: 120 ms open, 80 ms selection. Reduced-motion removes interpolation but preserves state changes.
 - The wheel defaults to 320 logical px, adjustable from 240 to 440; explicit saved sizes remain unchanged.
 - Drawing, labels, hover, and pointer activation share the configured wheel geometry. Rectangular label bounds do not override wedge selection. X11 placement and drag targets account for display scale; sampled root coordinates map through the actual window origin into logical widget coordinates.
+- Petals are separated rounded segments; labels are measured and fitted inside their petal (ellipsized with full name in tooltip and caption), never overlapping. The center shows the selected item; a caption below names the action. Modifier hints sit above the ring as compact pills.
+- Drags show nothing until a fully validated local file selection with available actions exists. Sources that do not offer `text/uri-list` (browser text, tabs) release the target immediately.
 
 ## Accessibility
 

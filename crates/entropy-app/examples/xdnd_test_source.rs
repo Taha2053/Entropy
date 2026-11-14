@@ -57,6 +57,8 @@ struct SourceConfig {
     payload: String,
     source_file: Option<PathBuf>,
     timeout: Duration,
+    /// Single MIME type offered in `XdndEnter` and served for `XdndSelection`.
+    mime_type: String,
 }
 
 struct XdndAtoms {
@@ -69,7 +71,6 @@ struct XdndAtoms {
     xdnd_drop: Atom,
     xdnd_finished: Atom,
     xdnd_action_copy: Atom,
-    text_uri_list: Atom,
     entropy_drag_target: Atom,
 }
 
@@ -84,7 +85,6 @@ impl XdndAtoms {
         let xdnd_drop = conn.intern_atom(false, b"XdndDrop")?;
         let xdnd_finished = conn.intern_atom(false, b"XdndFinished")?;
         let xdnd_action_copy = conn.intern_atom(false, b"XdndActionCopy")?;
-        let text_uri_list = conn.intern_atom(false, b"text/uri-list")?;
         let entropy_drag_target = conn.intern_atom(false, b"ENTROPY_XDND_TARGET")?;
 
         Ok(Self {
@@ -97,7 +97,6 @@ impl XdndAtoms {
             xdnd_drop: xdnd_drop.reply()?.atom,
             xdnd_finished: xdnd_finished.reply()?.atom,
             xdnd_action_copy: xdnd_action_copy.reply()?.atom,
-            text_uri_list: text_uri_list.reply()?.atom,
             entropy_drag_target: entropy_drag_target.reply()?.atom,
         })
     }
@@ -121,6 +120,7 @@ fn parse_args() -> Result<SourceConfig, String> {
         payload: String::new(),
         source_file: None,
         timeout: Duration::from_secs(4),
+        mime_type: "text/uri-list".to_string(),
     };
 
     while let Some(arg) = args.next() {
@@ -215,6 +215,9 @@ fn parse_args() -> Result<SourceConfig, String> {
                     .map_err(|e| format!("{e}"))?;
                 config.timeout = Duration::from_millis(ms);
             }
+            "--mime-type" => {
+                config.mime_type = args.next().ok_or("missing --mime-type value")?;
+            }
             _ => {}
         }
     }
@@ -280,6 +283,13 @@ fn find_xdnd_target(
     Ok(None)
 }
 
+fn window_viewable(conn: &RustConnection, window: Window) -> bool {
+    conn.get_window_attributes(window)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .is_some_and(|attrs| attrs.map_state == xproto::MapState::VIEWABLE)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config =
         parse_args().map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -290,6 +300,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
     let atoms = XdndAtoms::intern(&conn)?;
+    let offered_type = conn
+        .intern_atom(false, config.mime_type.as_bytes())?
+        .reply()?
+        .atom;
     let keycodes = resolve_keycodes(&conn)?;
 
     let source_window = conn.generate_id()?;
@@ -420,7 +434,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [
             source_window,
             (5 << 24), // Xdnd version 5, <= 3 types
-            atoms.text_uri_list,
+            offered_type,
             0,
             0,
         ],
@@ -445,7 +459,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             source_window,
             0,
             (((pos_x as u32) << 16) | ((pos_y as u32) & 0xffff)),
-            x11rb::CURRENT_TIME,
+            // Real sources send server time; CURRENT_TIME is rejected as stale.
+            std::fs::read_to_string("/proc/uptime")
+                .ok()
+                .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+                .map_or(1, |secs| (secs * 1000.0) as u32),
             atoms.xdnd_action_copy,
         ],
     );
@@ -462,6 +480,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut finished_success = false;
     let mut finished_action: Option<String> = None;
     let mut action_sent = false;
+    let mut rejected_before_status = false;
 
     let loop_deadline = Instant::now() + config.timeout;
 
@@ -470,13 +489,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match event {
                 Event::SelectionRequest(req) if req.selection == atoms.xdnd_selection => {
                     selection_requested = true;
-                    // Fulfill text/uri-list
-                    if req.target == atoms.text_uri_list {
+                    // Fulfill only the offered MIME type.
+                    if req.target == offered_type {
                         conn.change_property8(
                             PropMode::REPLACE,
                             req.requestor,
                             req.property,
-                            atoms.text_uri_list,
+                            offered_type,
                             config.payload.as_bytes(),
                         )?
                         .check()?;
@@ -630,8 +649,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if action_sent && (config.action != ActionType::Drop || finished_received) {
             break;
         }
+        // A target that rejects the offered types unmaps before any status;
+        // that is a completed (rejected) handoff, not a timeout.
+        if !action_sent && !window_viewable(&conn, target_window) {
+            rejected_before_status = true;
+            break;
+        }
 
         std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // While the button is still held and the same owner keeps XdndSelection,
+    // keep moving: the target must not be recaptured for this gesture.
+    let mut recaptured = false;
+    if rejected_before_status {
+        for step in 1..=10i16 {
+            conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, pos_x + step * 8, pos_y, 0)?;
+            conn.flush()?;
+            std::thread::sleep(Duration::from_millis(30));
+            recaptured |= window_viewable(&conn, target_window);
+        }
     }
 
     // Release mouse button if not yet released
@@ -662,6 +699,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "finished_success": finished_success,
         "finished_action": finished_action,
         "target_unmapped": target_unmapped,
+        "mime_type": config.mime_type,
+        "rejected_before_status": rejected_before_status,
+        "recaptured": recaptured,
         "source_intact": source_intact,
         "source_sha256": final_source_hash,
     });

@@ -111,85 +111,132 @@
     min-height: 280px;
 }
 
+/* Petal buttons are sized by measurement in wheel.rs; keep chrome tiny so
+   the measured box is the visible content box. */
 .wheel-wedge-content {
-    padding: 2px 4px;
-    border-radius: 12px;
+    min-width: 0;
+    min-height: 0;
+    padding: 1px 2px;
+    border-radius: 8px;
     background: transparent;
-    color: @window_fg_color;
-    transition: color 80ms ease, transform 80ms ease;
+    box-shadow: none;
+    color: alpha(@window_fg_color, 0.86);
+    transition: color 80ms ease;
+}
+
+.wheel-wedge-content:hover,
+.wheel-wedge-content:active {
+    background: transparent;
 }
 
 .wheel-wedge-content.selected {
     color: white;
-    font-weight: 700;
 }
 
 .wheel-wedge-content:focus-visible {
-    outline: 3px solid alpha(@accent_bg_color, 0.85);
-    outline-offset: 1px;
+    outline: 2px solid alpha(@accent_bg_color, 0.85);
+    outline-offset: 0;
 }
 
 .wheel-wedge-label {
     font-size: 11px;
+    font-weight: 600;
+}
+
+.wheel-wedge-content.format .wheel-wedge-label {
+    font-size: 13px;
+    font-weight: 800;
+    letter-spacing: 0.2px;
+}
+
+.wheel-wedge-content.compact .wheel-wedge-label {
+    font-size: 10px;
+}
+
+.wheel-wedge-content.format.compact .wheel-wedge-label {
+    font-size: 11px;
+    letter-spacing: 0;
 }
 
 .wheel-hub {
-    min-width: 80px;
+    padding: 0;
+}
+
+.wheel-hub-label {
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: alpha(@window_fg_color, 0.06);
+    color: @window_fg_color;
+    font-size: 12px;
+    font-weight: 600;
 }
 
 .wheel-hub-size {
-    font-size: 14px;
-    font-weight: 700;
-    color: @window_fg_color;
+    margin-top: 2px;
+    font-size: 9px;
+    font-weight: 600;
+    color: alpha(@window_fg_color, 0.6);
 }
 
+/* Modifier hints: one compact row of key + word pills above the wheel. */
 .wheel-category-chips {
     padding: 0;
 }
 
 .wheel-category-unit {
-    min-width: 60px;
+    padding: 2px 8px 2px 3px;
+    border-radius: 999px;
+    border: 1px solid alpha(@window_fg_color, 0.12);
+    background: alpha(@window_bg_color, 0.92);
+}
+
+.wheel-category-unit.active {
+    border-color: alpha(@accent_color, 0.55);
+    background: alpha(@accent_bg_color, 0.14);
 }
 
 .wheel-keycap {
-    min-width: 44px;
-    padding: 3px 8px;
-    border-radius: 6px;
-    border: 1px solid alpha(@window_fg_color, 0.22);
-    background: alpha(@window_bg_color, 0.9);
-    color: alpha(@window_fg_color, 0.85);
-    font-size: 11px;
+    min-width: 0;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: alpha(@window_fg_color, 0.08);
+    color: alpha(@window_fg_color, 0.8);
+    font-size: 10px;
     font-weight: 700;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
 }
 
 .wheel-keycap.active {
-    border: 2px solid @accent_color;
-    background: @accent_color;
-    color: white;
+    background: @accent_bg_color;
+    color: @accent_fg_color;
 }
 
 .wheel-keycap-desc {
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 600;
-    color: alpha(@window_fg_color, 0.65);
+    color: alpha(@window_fg_color, 0.7);
 }
 
 .wheel-keycap-desc.active {
-    color: @accent_color;
+    color: @window_fg_color;
     font-weight: 700;
 }
 
-.wheel-selection-badge {
-    min-width: 220px;
-    padding: 5px 12px;
-    border-radius: 10px;
-    border: 1px solid alpha(@window_fg_color, 0.16);
-    background: alpha(@window_bg_color, 0.94);
-    color: @window_fg_color;
+.wheel-action-caption {
     font-size: 11px;
+    font-weight: 500;
+    color: alpha(@window_fg_color, 0.62);
+}
+
+.wheel-selection-badge {
+    padding: 3px 10px;
+    border-radius: 999px;
+    border: 1px solid alpha(@window_fg_color, 0.12);
+    background: alpha(@window_bg_color, 0.94);
+    color: alpha(@window_fg_color, 0.8);
+    font-size: 10px;
     font-weight: 600;
 }
+
 /* ── Secondary operation controls ────────────────────────── */
 
 .secondary-controls {

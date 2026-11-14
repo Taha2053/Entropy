@@ -665,13 +665,14 @@ pub fn present_settings(
 
     // ── Window ──────────────────────────────────────────────────────
     let window = adw::PreferencesWindow::builder()
-        .title("Preferences")
+        .title("Settings")
         .transient_for(parent)
         .modal(true)
         .search_enabled(true)
-        .default_width(620)
-        .default_height(720)
+        .default_width(720)
+        .default_height(760)
         .build();
+    window.add_css_class("entropy-preferences");
 
     // ── Action Buttons ──────────────────────────────────────────────
     let cancel_btn = gtk::Button::builder()
@@ -683,14 +684,15 @@ pub fn present_settings(
     let save_btn = gtk::Button::builder()
         .label("Save")
         .tooltip_text("Save settings")
-        .css_classes(["suggested-action", "pill"])
+        .css_classes(["suggested-action"])
         .can_focus(true)
         .build();
 
     let reset_btn = gtk::Button::builder()
-        .label("Reset to defaults")
+        .label("Reset All Settings")
         .tooltip_text("Restore every preference to its default")
-        .css_classes(["flat"])
+        .css_classes(["flat", "destructive-action", "entropy-preferences-reset"])
+        .halign(gtk::Align::Center)
         .can_focus(true)
         .build();
 
@@ -1171,10 +1173,17 @@ pub fn present_settings(
     window.add(&shortcuts_page);
     window.add(&advanced_page);
 
-    // ── Header bar button placement ─────────────────────────────────
+    // ── Header bar: Cancel (start) + Save (end); Reset lives in a content footer
+    // so it never competes with the title or search in the header.
+    let reset_group = adw::PreferencesGroup::builder()
+        .title("Reset")
+        .description("Restore every preference to its default value. Changes still require Save.")
+        .build();
+    reset_group.add(&reset_btn);
+    advanced_page.add(&reset_group);
+
     if let Some(header) = find_header_bar(window.upcast_ref()) {
         header.pack_start(&cancel_btn);
-        header.pack_start(&reset_btn);
         header.pack_end(&save_btn);
     } else {
         // Fallback: append Save/Cancel group to appearance page
@@ -1733,6 +1742,143 @@ pub fn present_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn descendants(root: &gtk::Widget, out: &mut Vec<gtk::Widget>) {
+        let mut child = root.first_child();
+        while let Some(c) = child {
+            out.push(c.clone());
+            descendants(&c, out);
+            child = c.next_sibling();
+        }
+    }
+
+    fn find<W: IsA<gtk::Widget>>(root: &gtk::Widget, pred: impl Fn(&W) -> bool) -> W {
+        let mut all = Vec::new();
+        descendants(root, &mut all);
+        all.into_iter()
+            .filter_map(|w| w.downcast::<W>().ok())
+            .find(|w| pred(w))
+            .expect("widget present")
+    }
+
+    #[test]
+    #[ignore = "requires an isolated X11 display (Xvfb)"]
+    fn preferences_window_gtk_behavior() {
+        use std::time::{Duration, Instant};
+        adw::init().expect("GTK/X11 display");
+        let app = adw::Application::new(
+            Some("dev.entropy.SettingsSmoke"),
+            gtk::gio::ApplicationFlags::NON_UNIQUE,
+        );
+        app.register(None::<&gtk::gio::Cancellable>)
+            .expect("register");
+        let parent = adw::ApplicationWindow::builder().application(&app).build();
+        let settle = |ms: u64| {
+            let ctx = gtk::glib::MainContext::default();
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                while ctx.iteration(false) {}
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let saved: Rc<RefCell<Vec<Settings>>> = Rc::default();
+        let open = |current: Settings| -> adw::PreferencesWindow {
+            let sink = Rc::clone(&saved);
+            present_settings(&parent, current, move |s| sink.borrow_mut().push(s));
+            settle(800);
+            gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|w| w.downcast::<adw::PreferencesWindow>().ok())
+                .find(|w| w.is_visible())
+                .expect("preferences window")
+        };
+        let button = |win: &adw::PreferencesWindow, label: &str| -> gtk::Button {
+            find(win.upcast_ref(), |b: &gtk::Button| {
+                b.label().as_deref() == Some(label)
+            })
+        };
+        let wheel_size = |win: &adw::PreferencesWindow| -> adw::SpinRow {
+            find(win.upcast_ref(), |r: &adw::SpinRow| {
+                r.title() == "Wheel size"
+            })
+        };
+
+        let custom = Settings {
+            wheel_size: Settings::default().wheel_size + 40,
+            ..Settings::default()
+        };
+
+        // Header layout: labels untruncated, interactive controls non-overlapping.
+        let win = open(custom.clone());
+        let header: adw::HeaderBar = find(win.upcast_ref(), |_: &adw::HeaderBar| true);
+        let hw: &gtk::Widget = header.upcast_ref();
+        let mut items = Vec::new();
+        descendants(hw, &mut items);
+        for label in items.iter().filter_map(|w| w.downcast_ref::<gtk::Label>()) {
+            if label.is_mapped() && !label.text().is_empty() {
+                let (_, natural, _, _) = label.measure(gtk::Orientation::Horizontal, -1);
+                assert!(
+                    label.width() >= natural,
+                    "header label {:?} truncated: {} < {natural}",
+                    label.text(),
+                    label.width()
+                );
+            }
+        }
+        let rects: Vec<gtk::graphene::Rect> = items
+            .iter()
+            .filter(|w| w.is_mapped() && (w.is::<gtk::Button>() || w.is::<gtk::ToggleButton>()))
+            .filter_map(|w| w.compute_bounds(hw))
+            .collect();
+        assert!(rects.len() >= 2, "header controls mapped");
+        for (i, a) in rects.iter().enumerate() {
+            for b in &rects[i + 1..] {
+                let overlap = a
+                    .intersection(b)
+                    .is_some_and(|r| r.width() > 0.5 && r.height() > 0.5);
+                let nested = a.contains_rect(b) || b.contains_rect(a);
+                assert!(!overlap || nested, "header controls overlap: {a:?} {b:?}");
+            }
+        }
+
+        // Change a value, then Cancel: no callback.
+        wheel_size(&win).set_value(f64::from(custom.wheel_size + 20));
+        settle(100);
+        button(&win, "Cancel").emit_clicked();
+        settle(300);
+        assert!(!win.is_visible());
+        assert!(saved.borrow().is_empty(), "cancel must not save");
+
+        // Invalid input blocks Save.
+        let win = open(custom.clone());
+        let accent: adw::EntryRow = find(win.upcast_ref(), |r: &adw::EntryRow| {
+            r.title() == "Accent color"
+        });
+        accent.set_text("not-a-color");
+        settle(100);
+        let save = button(&win, "Save");
+        assert!(!save.is_sensitive(), "invalid input must disable Save");
+        save.emit_clicked();
+        settle(100);
+        assert!(saved.borrow().is_empty());
+
+        // Reset + Save yields valid defaults exactly once.
+        button(&win, "Reset All Settings").emit_clicked();
+        settle(100);
+        assert!(save.is_sensitive());
+        save.emit_clicked();
+        settle(300);
+        assert!(!win.is_visible());
+        let saved = saved.borrow();
+        assert_eq!(saved.len(), 1, "exactly one save callback");
+        let defaults = Settings::default();
+        assert_eq!(saved[0].wheel_size, defaults.wheel_size);
+        assert_eq!(saved[0].accent_color, defaults.accent_color);
+        assert!(
+            saved[0].validate().is_empty(),
+            "saved settings must validate"
+        );
+    }
 
     #[test]
     fn parse_hex_colors() {

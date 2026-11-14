@@ -52,9 +52,14 @@ pub fn format_file_size(bytes: u64) -> String {
 }
 /// Wheel outer ring radius as a fraction of widget diameter.
 const RING_DIAMETER_RATIO: f64 = 0.74;
-/// Center dead-zone radius as a fraction of the outer radius.
-const DEAD_ZONE_FRACTION: f64 = 0.32;
-const SELECTED_EXPAND_PX: f64 = 4.0;
+/// Center dead-zone radius as a fraction of the outer radius. Large enough
+/// for the hub to show the selected short label inside the cancel zone.
+const DEAD_ZONE_FRACTION: f64 = 0.38;
+const SELECTED_EXPAND_PX: f64 = 3.0;
+/// Visual gap between neighbouring petals and between petals and hub.
+const PETAL_GAP_PX: f64 = 5.0;
+/// Minimum clearance between a petal label box and its petal outline.
+const LABEL_MARGIN_PX: f64 = 3.0;
 /// Ten 36° wedges remain readable at the minimum supported size.
 const MAX_WEDGES: usize = 10;
 
@@ -66,21 +71,31 @@ const SELECT_DURATION: Duration = Duration::from_millis(80);
 // ── Design tokens ───────────────────────────────────────────────────
 
 struct Palette {
-    surface: (f64, f64, f64),
-    panel: (f64, f64, f64),
-    muted: (f64, f64, f64),
+    /// Soft backing disc behind the petals.
+    ring: (f64, f64, f64),
+    /// Hub fill.
+    hub: (f64, f64, f64),
+    /// Petal fill (top and bottom of the subtle vertical gradient).
+    petal_top: (f64, f64, f64),
+    petal_bottom: (f64, f64, f64),
+    /// Hairline outline for petals, hub, and ring.
+    edge: (f64, f64, f64, f64),
 }
 
 const PALETTE_LIGHT: Palette = Palette {
-    surface: (0.969, 0.973, 0.988), // #F7F8FC
-    panel: (1.0, 1.0, 1.0),         // #FFFFFF
-    muted: (0.392, 0.420, 0.478),   // #646B7A
+    ring: (0.925, 0.929, 0.937),         // #ECEDEF
+    hub: (1.0, 1.0, 1.0),                // #FFFFFF
+    petal_top: (0.976, 0.976, 0.980),    // #F9F9FA
+    petal_bottom: (0.937, 0.941, 0.949), // #EFF0F2
+    edge: (0.0, 0.0, 0.0, 0.07),
 };
 
 const PALETTE_DARK: Palette = Palette {
-    surface: (0.090, 0.098, 0.122), // #17191F
-    panel: (0.133, 0.145, 0.176),   // #22252D
-    muted: (0.682, 0.710, 0.765),   // #AEB5C3
+    ring: (0.110, 0.118, 0.137),         // #1C1E23
+    hub: (0.153, 0.165, 0.192),          // #272A31
+    petal_top: (0.204, 0.216, 0.247),    // #34373F
+    petal_bottom: (0.173, 0.184, 0.212), // #2C2F36
+    edge: (1.0, 1.0, 1.0, 0.07),
 };
 
 // ── Hit testing ─────────────────────────────────────────────────────
@@ -204,6 +219,23 @@ impl WheelEntry {
             Self::MoreActions => "Show additional operations".to_string(),
         }
     }
+
+    /// Conversion targets render as bold format text only, like a format
+    /// picker; tools, file actions, and overflow keep their bundled icons.
+    fn is_format(&self) -> bool {
+        matches!(self.action(), Some(WheelAction::Convert(_)))
+    }
+
+    /// Plain-language caption shown below the wheel for the selection.
+    fn caption(&self) -> String {
+        match self {
+            Self::Item(item) if matches!(item.action, WheelAction::Convert(_)) => {
+                format!("Convert to {}", item.label)
+            }
+            Self::Item(item) => item.label.to_owned(),
+            Self::MoreActions => "Show more actions".to_owned(),
+        }
+    }
 }
 
 type ActionActivateCallback = Box<dyn Fn(WheelAction)>;
@@ -218,6 +250,7 @@ enum WheelState {
     Closing,
 }
 struct CategoryChipWidgets {
+    unit: gtk::Box,
     keycap: gtk::Label,
     desc: gtk::Label,
 }
@@ -228,7 +261,9 @@ struct WheelInner {
     content: gtk::Fixed,
     entry_buttons: RefCell<Vec<gtk::Button>>,
     hub: gtk::Box,
+    hub_label: gtk::Label,
     hub_size: gtk::Label,
+    action_caption: gtk::Label,
     category_chip_box: gtk::Box,
     category_chips: Vec<CategoryChipWidgets>,
     selection_badge: gtk::Label,
@@ -299,13 +334,22 @@ impl RadialWheel {
         content.set_size_request(w, h);
         content.set_opacity(0.0);
 
+        // Hub: the selected short label (like a format pill) with the file
+        // size underneath when it fits inside the cancel zone.
+        let hub_label = gtk::Label::builder()
+            .css_classes(["wheel-hub-label"])
+            .halign(gtk::Align::Center)
+            .justify(gtk::Justification::Center)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .single_line_mode(true)
+            .build();
         let hub_size = gtk::Label::builder()
             .css_classes(["wheel-hub-size"])
             .halign(gtk::Align::Center)
             .justify(gtk::Justification::Center)
-            .width_chars(8)
-            .max_width_chars(12)
             .ellipsize(gtk::pango::EllipsizeMode::End)
+            .single_line_mode(true)
+            .visible(false)
             .build();
         let hub = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -314,23 +358,36 @@ impl RadialWheel {
             .valign(gtk::Align::Center)
             .css_classes(["wheel-hub"])
             .build();
+        hub.append(&hub_label);
         hub.append(&hub_size);
         hub.set_can_target(false);
-        content.put(&hub, 100.0, 190.0);
+        content.put(&hub, 0.0, 0.0);
+
+        // Small caption under the wheel naming what release/drop will do.
+        let action_caption = gtk::Label::builder()
+            .css_classes(["wheel-action-caption"])
+            .halign(gtk::Align::Center)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .single_line_mode(true)
+            .build();
+        action_caption.set_can_target(false);
+        content.put(&action_caption, 0.0, 0.0);
 
         let selection_badge = gtk::Label::builder()
             .css_classes(["wheel-selection-badge"])
             .ellipsize(gtk::pango::EllipsizeMode::Middle)
-            .max_width_chars(32)
+            .single_line_mode(true)
             .halign(gtk::Align::Center)
             .visible(false)
             .build();
         selection_badge.set_can_target(false);
-        content.put(&selection_badge, 30.0, 310.0);
+        content.put(&selection_badge, 0.0, 0.0);
 
+        // Modifier hints above the wheel: one compact row of
+        // "Shift Convert · Ctrl Tools · Alt Actions" pills.
         let category_chip_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(8)
+            .spacing(4)
             .halign(gtk::Align::Center)
             .css_classes(["wheel-category-chips"])
             .build();
@@ -338,28 +395,31 @@ impl RadialWheel {
         let mut category_chips = Vec::new();
         for (key, desc_text) in chip_data {
             let unit = gtk::Box::builder()
-                .orientation(gtk::Orientation::Vertical)
-                .spacing(3)
-                .halign(gtk::Align::Center)
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(5)
+                .valign(gtk::Align::Center)
                 .css_classes(["wheel-category-unit"])
                 .build();
             let keycap = gtk::Label::builder()
                 .label(key)
                 .css_classes(["wheel-keycap"])
-                .halign(gtk::Align::Center)
+                .valign(gtk::Align::Center)
                 .build();
             let desc = gtk::Label::builder()
                 .label(desc_text)
                 .css_classes(["wheel-keycap-desc"])
-                .halign(gtk::Align::Center)
+                .valign(gtk::Align::Center)
                 .build();
             unit.append(&keycap);
             unit.append(&desc);
+            unit.update_property(&[gtk::accessible::Property::Label(&format!(
+                "Hold {key} for {desc_text}"
+            ))]);
             category_chip_box.append(&unit);
-            category_chips.push(CategoryChipWidgets { keycap, desc });
+            category_chips.push(CategoryChipWidgets { unit, keycap, desc });
         }
         category_chip_box.set_can_target(false);
-        content.put(&category_chip_box, 35.0, 12.0);
+        content.put(&category_chip_box, 0.0, 0.0);
 
         let root = gtk::Overlay::new();
         root.set_child(Some(&area));
@@ -374,7 +434,9 @@ impl RadialWheel {
             content,
             entry_buttons: RefCell::new(Vec::new()),
             hub,
+            hub_label,
             hub_size,
+            action_caption,
             selection_badge,
             category_chip_box,
             category_chips,
@@ -410,6 +472,29 @@ impl RadialWheel {
                     inner.reduce_motion.set(
                         !settings.is_gtk_enable_animations() || !inner.animations_enabled.get(),
                     );
+                }
+            });
+            // Petal labels are measured, so re-fit them whenever the font
+            // family/size or text scaling (DPI) changes.
+            let weak = Rc::downgrade(&inner);
+            settings.connect_gtk_font_name_notify(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    rebuild_entry_widgets(&inner);
+                }
+            });
+            let weak = Rc::downgrade(&inner);
+            settings.connect_gtk_xft_dpi_notify(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    rebuild_entry_widgets(&inner);
+                }
+            });
+        }
+        {
+            // Re-measure once styled in a real window (theme CSS applied).
+            let weak = Rc::downgrade(&inner);
+            inner.root.connect_map(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    rebuild_entry_widgets(&inner);
                 }
             });
         }
@@ -657,15 +742,9 @@ impl RadialWheel {
             (Some(name), n) => format!("{name}  +{}", n - 1),
             (None, n) => format!("{n} files"),
         };
+        // Visibility of both labels is decided by measured layout.
         self.inner.selection_badge.set_label(&text);
-        self.inner.selection_badge.set_visible(count > 0);
-        if let Some(size) = file_size {
-            self.inner.hub_size.set_label(size);
-            self.inner.hub_size.set_visible(true);
-        } else {
-            self.inner.hub_size.set_label("");
-            self.inner.hub_size.set_visible(false);
-        }
+        self.inner.hub_size.set_label(file_size.unwrap_or_default());
         position_static_widgets(&self.inner);
     }
 
@@ -835,18 +914,213 @@ fn install_entries(inner: &Rc<WheelInner>, all_entries: Vec<WheelEntry>) {
     inner.area.queue_draw();
 }
 
-fn position_static_widgets(inner: &WheelInner) {
-    let (cx, cy) = widget_center(inner);
-    let (outer, _) = effective_radii(inner);
+/// Natural (allocated-by-`GtkFixed`) size of a widget in logical pixels.
+fn natural_size(widget: &impl IsA<gtk::Widget>) -> (f64, f64) {
+    let (_, width, _, _) = widget.measure(gtk::Orientation::Horizontal, -1);
+    let (_, height, _, _) = widget.measure(gtk::Orientation::Vertical, width);
+    (f64::from(width), f64::from(height))
+}
 
-    inner.content.move_(&inner.hub, cx - 40.0, cy - 10.0);
+/// Shrink `label` (ellipsizing) until `widget`'s measured natural size
+/// satisfies `fits`, keeping at least `min_chars` characters. Returns the
+/// final size and whether it fits.
+fn fit_label(
+    widget: &impl IsA<gtk::Widget>,
+    label: &gtk::Label,
+    min_chars: i32,
+    fits: impl Fn(f64, f64) -> bool,
+) -> ((f64, f64), bool) {
+    label.set_max_width_chars(-1);
+    let mut chars = label.text().chars().count() as i32;
+    loop {
+        let size = natural_size(widget);
+        if fits(size.0, size.1) {
+            return (size, true);
+        }
+        if chars <= min_chars.max(1) {
+            return (size, false);
+        }
+        chars -= 1;
+        label.set_max_width_chars(chars);
+    }
+}
+
+/// Whether an axis-aligned `w`×`h` box centred at `(px, py)` (relative to
+/// the wheel centre) lies inside one petal: between `r_in` and `r_out`, and
+/// at least half a petal gap plus margin away from both petal edges.
+#[allow(clippy::too_many_arguments)]
+fn box_fits_petal(
+    (px, py): (f64, f64),
+    w: f64,
+    h: f64,
+    mid_angle: f64,
+    half_angle: f64,
+    r_in: f64,
+    r_out: f64,
+    count: usize,
+) -> bool {
+    const STEPS: i32 = 8;
+    let side_clearance = PETAL_GAP_PX / 2.0 + LABEL_MARGIN_PX;
+    let (l, t) = (px - w / 2.0, py - h / 2.0);
+    let point_ok = |x: f64, y: f64| {
+        let r = x.hypot(y);
+        if r < r_in + LABEL_MARGIN_PX || r > r_out - LABEL_MARGIN_PX {
+            return false;
+        }
+        if count < 2 {
+            return true;
+        }
+        let d =
+            (y.atan2(x) - mid_angle + std::f64::consts::PI).rem_euclid(TAU) - std::f64::consts::PI;
+        let slack = half_angle - d.abs();
+        slack >= 0.0 && (slack >= FRAC_PI_2 || r * slack.sin() >= side_clearance)
+    };
+    (0..=STEPS).all(|i| {
+        let f = f64::from(i) / f64::from(STEPS);
+        point_ok(l + w * f, t)
+            && point_ok(l + w * f, t + h)
+            && point_ok(l, t + h * f)
+            && point_ok(l + w, t + h * f)
+    })
+}
+
+fn position_static_widgets(inner: &WheelInner) {
+    let size = f64::from(inner.wheel_size.get());
+    let height = size + WHEEL_EXTRA_HEIGHT;
+    let (cx, cy) = widget_center(inner);
+    let (outer, dead) = effective_radii(inner);
+    let ring_top = cy - outer - SELECTED_EXPAND_PX - 6.0;
+    let ring_bottom = cy + outer + SELECTED_EXPAND_PX + 6.0;
+    let side_width = size - 12.0;
+
+    // Modifier hints: every hint shows its word when the row fits; otherwise
+    // inactive hints collapse to their key so the row never exceeds the wheel.
+    for chip in &inner.category_chips {
+        chip.desc.set_visible(true);
+    }
+    let (mut cw, mut ch) = natural_size(&inner.category_chip_box);
+    if cw > side_width {
+        for chip in &inner.category_chips {
+            chip.desc.set_visible(chip.unit.has_css_class("active"));
+        }
+        (cw, ch) = natural_size(&inner.category_chip_box);
+    }
+    inner.content.move_(
+        &inner.category_chip_box,
+        (cx - cw / 2.0).max(0.0),
+        (ring_top - ch - 6.0).max(2.0),
+    );
+
+    // Hub content stays inside the cancel circle.
+    let text_radius = (dead - 8.0).max(8.0);
+    let in_hub = |w: f64, h: f64| {
+        let half_h = h / 2.0;
+        half_h <= text_radius && w / 2.0 <= (text_radius * text_radius - half_h * half_h).sqrt()
+    };
+    inner.hub_size.set_visible(false);
+    fit_label(&inner.hub, &inner.hub_label, 1, in_hub);
+    if !inner.hub_size.text().is_empty() {
+        inner.hub_size.set_visible(true);
+        let (w, h) = natural_size(&inner.hub);
+        if !in_hub(w, h) {
+            inner.hub_size.set_visible(false);
+        }
+    }
+    let (hw, hh) = natural_size(&inner.hub);
     inner
         .content
-        .move_(&inner.category_chip_box, cx - 105.0, 12.0);
-    let bot_y = cy + outer + 14.0;
+        .move_(&inner.hub, cx - hw / 2.0, cy - hh / 2.0);
+
+    // Caption, then the file-context badge, below the wheel.
+    let fits_width = |w: f64, _h: f64| w <= side_width;
+    let ((aw, ah), _) = fit_label(&inner.action_caption, &inner.action_caption, 1, fits_width);
     inner
         .content
-        .move_(&inner.selection_badge, cx - 110.0, bot_y);
+        .move_(&inner.action_caption, cx - aw / 2.0, ring_bottom);
+    let badge_wanted = !inner.selection_badge.text().is_empty();
+    inner.selection_badge.set_visible(badge_wanted);
+    if badge_wanted {
+        let ((bw, bh), _) = fit_label(
+            &inner.selection_badge,
+            &inner.selection_badge,
+            1,
+            fits_width,
+        );
+        let by = ring_bottom + ah + 4.0;
+        inner.selection_badge.set_visible(by + bh <= height);
+        inner
+            .content
+            .move_(&inner.selection_badge, cx - bw / 2.0, by);
+    }
+}
+
+/// Presentation variants tried from richest to most compact until the
+/// measured button fits inside its petal.
+#[derive(Clone, Copy)]
+struct PetalVariant {
+    icon_px: Option<i32>,
+    /// Label lines; 0 hides the label (icon only, name in tooltip/caption).
+    lines: i32,
+    compact: bool,
+    min_chars: i32,
+}
+
+const FORMAT_VARIANTS: [PetalVariant; 2] = [
+    PetalVariant {
+        icon_px: None,
+        lines: 1,
+        compact: false,
+        min_chars: 3,
+    },
+    PetalVariant {
+        icon_px: None,
+        lines: 1,
+        compact: true,
+        min_chars: 1,
+    },
+];
+
+const ICON_VARIANTS: [PetalVariant; 4] = [
+    PetalVariant {
+        icon_px: Some(20),
+        lines: 2,
+        compact: false,
+        min_chars: 5,
+    },
+    PetalVariant {
+        icon_px: Some(18),
+        lines: 1,
+        compact: false,
+        min_chars: 5,
+    },
+    PetalVariant {
+        icon_px: Some(16),
+        lines: 1,
+        compact: true,
+        min_chars: 4,
+    },
+    PetalVariant {
+        icon_px: Some(16),
+        lines: 0,
+        compact: true,
+        min_chars: 0,
+    },
+];
+
+fn apply_variant(button: &gtk::Button, image: &gtk::Image, label: &gtk::Label, v: PetalVariant) {
+    image.set_visible(v.icon_px.is_some());
+    if let Some(px) = v.icon_px {
+        image.set_pixel_size(px);
+    }
+    label.set_visible(v.lines > 0);
+    label.set_wrap(v.lines > 1);
+    label.set_lines(v.lines.max(1));
+    label.set_max_width_chars(-1);
+    if v.compact {
+        button.add_css_class("compact");
+    } else {
+        button.remove_css_class("compact");
+    }
 }
 
 fn rebuild_entry_widgets(inner: &Rc<WheelInner>) {
@@ -854,33 +1128,27 @@ fn rebuild_entry_widgets(inner: &Rc<WheelInner>) {
         inner.content.remove(&button);
     }
 
-    position_static_widgets(inner);
     let entries = inner.entries.borrow();
     let count = entries.len();
-    if count == 0 {
-        return;
-    }
-
     let (cx, cy) = widget_center(inner);
     let (outer, dead) = effective_radii(inner);
-    let label_radius = (outer + dead) / 2.0;
-    let button_width = if count > 7 { 64 } else { 82 };
-    let button_height = if count > 7 { 44 } else { 50 };
-    let wedge_angle = TAU / count as f64;
+    let r_in = dead + PETAL_GAP_PX;
+    let label_radius = (outer + r_in) / 2.0;
+    let wedge_angle = TAU / count.max(1) as f64;
     let mut buttons = Vec::with_capacity(count);
 
     for (index, entry) in entries.iter().enumerate() {
         let image = gtk::Image::from_icon_name(entry.icon_name());
-        image.set_pixel_size(if count > 7 { 16 } else { 20 });
         let label = gtk::Label::builder()
             .label(entry.label())
             .ellipsize(gtk::pango::EllipsizeMode::End)
-            .max_width_chars(if count > 7 { 9 } else { 13 })
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .justify(gtk::Justification::Center)
             .css_classes(["wheel-wedge-label"])
             .build();
         let content = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
-            .spacing(1)
+            .spacing(2)
             .halign(gtk::Align::Center)
             .valign(gtk::Align::Center)
             .build();
@@ -890,13 +1158,13 @@ fn rebuild_entry_widgets(inner: &Rc<WheelInner>) {
             .child(&content)
             .css_classes(["flat", "wheel-wedge-content"])
             .tooltip_text(entry.accessible_description())
-            .width_request(button_width)
-            .height_request(button_height)
             // Pointer hover/click resolve through polar `hit_test` on the
-            // root; rectangular button hit areas overlap neighbouring
-            // wedges. Buttons stay focusable and keyboard/AT activatable.
+            // root; buttons stay focusable and keyboard/AT activatable.
             .can_target(false)
             .build();
+        if entry.is_format() {
+            button.add_css_class("format");
+        }
         button.update_property(&[
             gtk::accessible::Property::Label(entry.label()),
             gtk::accessible::Property::Description(&entry.accessible_description()),
@@ -912,34 +1180,100 @@ fn rebuild_entry_widgets(inner: &Rc<WheelInner>) {
             }
         });
 
-        let angle = -FRAC_PI_2 + (index as f64 + 0.5) * wedge_angle;
-        let x = cx + label_radius * angle.cos() - button_width as f64 / 2.0;
-        let y = cy + label_radius * angle.sin() - button_height as f64 / 2.0;
-        inner.content.put(&button, x, y);
+        let mid_angle = -FRAC_PI_2 + (index as f64 + 0.5) * wedge_angle;
+        // A single petal is a full ring; its label sits at the bottom.
+        let center = (
+            label_radius * mid_angle.cos(),
+            label_radius * mid_angle.sin(),
+        );
+        let fits = |w: f64, h: f64| {
+            box_fits_petal(
+                center,
+                w,
+                h,
+                mid_angle,
+                wedge_angle / 2.0,
+                r_in,
+                outer,
+                count,
+            )
+        };
+        // Measure inside the styled tree so theme CSS and fonts apply.
+        inner.content.put(&button, 0.0, 0.0);
+        let variants: &[PetalVariant] = if entry.is_format() {
+            &FORMAT_VARIANTS
+        } else {
+            &ICON_VARIANTS
+        };
+        let mut size = (0.0, 0.0);
+        for &variant in variants {
+            apply_variant(&button, &image, &label, variant);
+            let (measured, ok) = if variant.lines > 0 {
+                fit_label(&button, &label, variant.min_chars, fits)
+            } else {
+                let measured = natural_size(&button);
+                (measured, fits(measured.0, measured.1))
+            };
+            size = measured;
+            if ok {
+                break;
+            }
+        }
+        inner.content.move_(
+            &button,
+            cx + center.0 - size.0 / 2.0,
+            cy + center.1 - size.1 / 2.0,
+        );
         buttons.push(button);
     }
+    drop(entries);
     *inner.entry_buttons.borrow_mut() = buttons;
+    update_hub(inner);
 }
 
 fn update_hub(inner: &WheelInner) {
-    let active_chip = match inner.category.get() {
+    let category = inner.category.get();
+    let active_chip = match category {
         WheelCategory::Conversion => 0,
         WheelCategory::ProcessingTools => 1,
         WheelCategory::FileActions => 2,
     };
     for (index, chip) in inner.category_chips.iter().enumerate() {
-        if index == active_chip {
-            chip.keycap.add_css_class("active");
-            chip.desc.add_css_class("active");
-            chip.keycap
-                .update_state(&[gtk::accessible::State::Selected(Some(true))]);
-        } else {
-            chip.keycap.remove_css_class("active");
-            chip.desc.remove_css_class("active");
-            chip.keycap
-                .update_state(&[gtk::accessible::State::Selected(Some(false))]);
+        let active = index == active_chip;
+        for widget in [
+            chip.unit.upcast_ref::<gtk::Widget>(),
+            chip.keycap.upcast_ref(),
+            chip.desc.upcast_ref(),
+        ] {
+            if active {
+                widget.add_css_class("active");
+            } else {
+                widget.remove_css_class("active");
+            }
         }
+        chip.unit
+            .update_state(&[gtk::accessible::State::Selected(Some(active))]);
     }
+
+    let selected = inner
+        .selected
+        .get()
+        .and_then(|idx| inner.entries.borrow().get(idx).cloned());
+    let (hub_text, caption) = match &selected {
+        Some(entry) => (entry.label().to_owned(), entry.caption()),
+        None => (
+            match category {
+                WheelCategory::Conversion => "Convert",
+                WheelCategory::ProcessingTools => "Tools",
+                WheelCategory::FileActions => "Actions",
+            }
+            .to_owned(),
+            "Release in the center to cancel".to_owned(),
+        ),
+    };
+    inner.hub_label.set_label(&hub_text);
+    inner.action_caption.set_label(&caption);
+    position_static_widgets(inner);
 }
 
 // ── Internal helpers ────────────────────────────────────────────────
@@ -1156,6 +1490,52 @@ fn start_select_animation(inner: &Rc<WheelInner>) {
 
 // ── Drawing ─────────────────────────────────────────────────────────
 
+/// Trace one rounded annular petal between radii `r0..r1` and angles
+/// `start..end`, inset by a constant-width `gap` along both side edges.
+#[allow(clippy::too_many_arguments)]
+fn petal_path(
+    cr: &gtk::cairo::Context,
+    (cx, cy): (f64, f64),
+    r0: f64,
+    r1: f64,
+    start: f64,
+    end: f64,
+    gap: f64,
+    corner: f64,
+) {
+    let pt = |r: f64, a: f64| (cx + r * a.cos(), cy + r * a.sin());
+    let toward = |from: (f64, f64), to: (f64, f64), d: f64| {
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let len = dx.hypot(dy).max(f64::EPSILON);
+        (from.0 + dx / len * d, from.1 + dy / len * d)
+    };
+    let half_gap = gap / 2.0;
+    let (a0o, a1o) = (start + half_gap / r1, end - half_gap / r1);
+    let (a0i, a1i) = (start + half_gap / r0, end - half_gap / r0);
+    let rc = corner
+        .min((r1 - r0) / 2.5)
+        .min((a1i - a0i).max(0.0) * r0 / 2.5)
+        .max(0.0);
+    let (p_os, p_oe, p_ie, p_is) = (pt(r1, a0o), pt(r1, a1o), pt(r0, a1i), pt(r0, a0i));
+
+    cr.new_path();
+    cr.arc(cx, cy, r1, a0o + rc / r1, a1o - rc / r1);
+    let c = toward(p_oe, p_ie, rc);
+    cr.curve_to(p_oe.0, p_oe.1, p_oe.0, p_oe.1, c.0, c.1);
+    let c = toward(p_ie, p_oe, rc);
+    cr.line_to(c.0, c.1);
+    let c = pt(r0, a1i - rc / r0);
+    cr.curve_to(p_ie.0, p_ie.1, p_ie.0, p_ie.1, c.0, c.1);
+    cr.arc_negative(cx, cy, r0, a1i - rc / r0, a0i + rc / r0);
+    let c = toward(p_is, p_os, rc);
+    cr.curve_to(p_is.0, p_is.1, p_is.0, p_is.1, c.0, c.1);
+    let c = toward(p_os, p_is, rc);
+    cr.line_to(c.0, c.1);
+    let c = pt(r1, a0o + rc / r1);
+    cr.curve_to(p_os.0, p_os.1, p_os.0, p_os.1, c.0, c.1);
+    cr.close_path();
+}
+
 fn draw_wheel(inner: &WheelInner, cr: &gtk::cairo::Context, _width: f64, _height: f64) {
     let progress = inner.anim_progress.get();
 
@@ -1183,85 +1563,89 @@ fn draw_wheel(inner: &WheelInner, cr: &gtk::cairo::Context, _width: f64, _height
     // expands/contracts smoothly.
     let outer = full_outer * progress;
     let dead = outer * DEAD_ZONE_FRACTION;
+    if outer - dead < 4.0 {
+        return;
+    }
+    let gap = PETAL_GAP_PX * progress;
+    let r_in = dead + gap;
     let selected = inner.selected.get();
     let sel_anim = inner.select_anim.get();
     let wedge_angle = TAU / count as f64;
+    let edge = |cr: &gtk::cairo::Context| {
+        let (r, g, b, a) = palette.edge;
+        cr.set_source_rgba(r, g, b, a);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+    };
 
     let _ = cr.save();
 
-    // ── Outer circular boundary ring ────────────────────────────
+    // ── Soft backing disc ───────────────────────────────────────
     cr.new_path();
-    cr.arc(cx, cy, outer + 6.0, 0.0, TAU);
+    cr.arc(cx, cy, outer + 6.0 * progress, 0.0, TAU);
     {
-        let (r, g, b) = palette.muted;
-        cr.set_source_rgba(r, g, b, 0.35);
-    }
-    cr.set_line_width(1.5);
-    let _ = cr.stroke();
-
-    // ── Center hub circle ───────────────────────────────────────
-    cr.new_path();
-    cr.arc(cx, cy, dead, 0.0, TAU);
-    cr.close_path();
-    {
-        let (r, g, b) = palette.surface;
-        cr.set_source_rgb(r, g, b);
+        let (r, g, b) = palette.ring;
+        cr.set_source_rgba(r, g, b, 0.96);
     }
     let _ = cr.fill_preserve();
+    edge(cr);
+
+    // ── Separated rounded petals ────────────────────────────────
+    let petal_fill = gtk::cairo::LinearGradient::new(0.0, cy - outer, 0.0, cy + outer);
     {
-        let (r, g, b) = palette.muted;
-        cr.set_source_rgba(r, g, b, 0.4);
+        let (r, g, b) = palette.petal_top;
+        petal_fill.add_color_stop_rgb(0.0, r, g, b);
+        let (r, g, b) = palette.petal_bottom;
+        petal_fill.add_color_stop_rgb(1.0, r, g, b);
     }
-    cr.set_line_width(1.5);
-    let _ = cr.stroke();
-
-    // ── Distinct rounded petal wedges ───────────────────────────
-    let mid_radius = (dead + outer) / 2.0;
-    let gap_px = 6.0;
-    let ang_gap = gap_px / mid_radius;
-    let corner_radius = 5.0;
-
+    let corner = (outer - dead) * 0.16;
     for i in 0..count {
-        let a1 = -FRAC_PI_2 + (i as f64) * wedge_angle + ang_gap / 2.0;
-        let a2 = a1 + wedge_angle - ang_gap;
-
         let is_selected = selected == Some(i);
-        let expand = if is_selected {
-            SELECTED_EXPAND_PX * sel_anim
+        let r_outer = outer
+            + if is_selected {
+                SELECTED_EXPAND_PX * sel_anim
+            } else {
+                0.0
+            };
+        let start = -FRAC_PI_2 + i as f64 * wedge_angle;
+        let end = start + wedge_angle;
+        if count == 1 {
+            // One full ring: no side edges to separate.
+            cr.new_path();
+            cr.arc(cx, cy, r_outer, 0.0, TAU);
+            cr.new_sub_path();
+            cr.arc_negative(cx, cy, r_in, TAU, 0.0);
         } else {
-            0.0
-        };
-        let r_outer = outer + expand;
-        let r_inner = dead + 4.0;
-
-        cr.new_path();
-        cr.arc(cx, cy, r_outer, a1, a2);
-        cr.arc_negative(cx, cy, r_inner, a2, a1);
-        cr.close_path();
-
-        cr.set_line_join(gtk::cairo::LineJoin::Round);
-        cr.set_line_cap(gtk::cairo::LineCap::Round);
-        cr.set_line_width(corner_radius * 2.0);
+            petal_path(cr, (cx, cy), r_in, r_outer, start, end, gap, corner);
+        }
 
         if is_selected {
             let (r, g, b) = accent;
             cr.set_source_rgb(r, g, b);
-            let _ = cr.stroke_preserve();
             let _ = cr.fill_preserve();
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.25);
-            cr.set_line_width(1.5);
-            let _ = cr.stroke();
-        } else {
-            let (r, g, b) = palette.panel;
-            cr.set_source_rgba(r, g, b, 0.94);
-            let _ = cr.stroke_preserve();
-            let _ = cr.fill_preserve();
-            let (mr, mg, mb) = palette.muted;
-            cr.set_source_rgba(mr, mg, mb, 0.35);
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.10);
             cr.set_line_width(1.0);
             let _ = cr.stroke();
+        } else {
+            let _ = cr.set_source(&petal_fill);
+            let _ = cr.fill_preserve();
+            edge(cr);
         }
     }
+
+    // ── Center hub (cancel zone) ────────────────────────────────
+    cr.new_path();
+    cr.arc(cx, cy + 1.0, dead - 1.0, 0.0, TAU);
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.06);
+    let _ = cr.fill();
+    cr.new_path();
+    cr.arc(cx, cy, dead - 1.0, 0.0, TAU);
+    {
+        let (r, g, b) = palette.hub;
+        cr.set_source_rgb(r, g, b);
+    }
+    let _ = cr.fill_preserve();
+    edge(cr);
 
     // ── Focus ring ──────────────────────────────────────────────
     if inner.focus_visible.get() {
@@ -1535,139 +1919,187 @@ mod tests {
             conn.flush().unwrap();
         };
 
-        let actions = [
-            FileManagementAction::Float,
-            FileManagementAction::Copy,
-            FileManagementAction::Move,
-            FileManagementAction::CopyPath,
-            FileManagementAction::Inspect,
-            FileManagementAction::Rename,
-            FileManagementAction::Duplicate,
-            FileManagementAction::FindDuplicates,
+        // Real catalog names, short formats and long tool names.
+        let tools = [
+            (OperationId::Convert, "Convert"),
+            (OperationId::RemoveMetadata, "Remove Metadata"),
+            (OperationId::ExtractFrames, "Extract Frames"),
+            (OperationId::OrganizePdf, "Organize Pages"),
+            (OperationId::ChangeBitrate, "Change Bitrate"),
+            (OperationId::ExtractAudio, "Extract Audio"),
+            (OperationId::Compress, "Compress"),
+            (OperationId::Rotate, "Rotate Pages"),
+            (OperationId::Inspect, "Inspect"),
+            (OperationId::Rename, "Rename"),
+        ];
+        let formats = [
+            (ConvertFormat::WebP, "WebP"),
+            (ConvertFormat::Png, "PNG"),
+            (ConvertFormat::Jpeg, "JPG"),
+            (ConvertFormat::Heic, "HEIC"),
+            (ConvertFormat::Tiff, "TIFF"),
+            (ConvertFormat::Avif, "AVIF"),
+            (ConvertFormat::Bmp, "BMP"),
+            (ConvertFormat::Pdf, "PDF"),
+            (ConvertFormat::Pages, "PAGES"),
+            (ConvertFormat::Md, "Markdown"),
+        ];
+        let catalogs: [(WheelCategory, Vec<(WheelAction, &'static str)>); 2] = [
+            (
+                WheelCategory::ProcessingTools,
+                tools
+                    .iter()
+                    .map(|&(o, l)| (WheelAction::Tool(o), l))
+                    .collect(),
+            ),
+            (
+                WheelCategory::Conversion,
+                formats
+                    .iter()
+                    .map(|&(f, l)| (WheelAction::Convert(f), l))
+                    .collect(),
+            ),
         ];
         let accent = HexColor {
             r: 0x31,
             g: 0x57,
             b: 0xD5,
         };
-        let mut overlap_cases = 0;
+        type Rect = (f64, f64, f64, f64);
         for size in [240_u32, 440, 320] {
-            for count in [4_usize, 8] {
-                let items = actions[..count]
-                    .iter()
-                    .map(|&a| WheelItem {
-                        action: WheelAction::FileAction(a),
-                        label: "Action",
-                        icon: "",
-                        loss: LossClass::Lossless,
-                        description: "",
-                    })
-                    .collect();
-                wheel.set_visual_options(size, 1.0, false, &accent);
-                wheel.set_wheel_items(WheelCategory::FileActions, items);
-                wheel.open(WheelMode::Toggle);
-                pump(250);
+            for (category, catalog) in &catalogs {
+                for count in [6_usize, 8, 10] {
+                    let items = catalog[..count]
+                        .iter()
+                        .map(|&(action, label)| WheelItem {
+                            action,
+                            label,
+                            icon: "",
+                            loss: LossClass::Lossless,
+                            description: "",
+                        })
+                        .collect();
+                    wheel.set_visual_options(size, 1.0, false, &accent);
+                    wheel.set_wheel_items(*category, items);
+                    wheel.set_selection_context(Some("holiday-photo.heic"), 3, Some("4.2 MB"));
+                    wheel.open(WheelMode::Toggle);
+                    pump(250);
+                    let case = format!("{category:?} {size}/{count}");
 
-                let inner = &wheel.inner;
-                let root = inner.root.clone();
-                let origin = |w: &gtk::Widget| {
-                    let p = w
-                        .compute_point(&root, &gtk::graphene::Point::new(0.0, 0.0))
-                        .expect("descendant of wheel root");
-                    (f64::from(p.x()), f64::from(p.y()))
-                };
-                // Renderer (area), button layer (content), and pointer
-                // controllers (root) must share one coordinate origin.
-                assert_eq!(
-                    origin(inner.area.upcast_ref()),
-                    (0.0, 0.0),
-                    "area origin @ {size}"
-                );
-                assert_eq!(
-                    origin(inner.content.upcast_ref()),
-                    (0.0, 0.0),
-                    "content origin @ {size}"
-                );
-                let (cx, cy) = widget_center(inner);
-                let (outer, dead) = effective_radii(inner);
-                assert!(
-                    (cx - f64::from(size) / 2.0).abs() < 0.5,
-                    "cx @ {size}: {cx}"
-                );
-                assert!(
-                    (outer - f64::from(size) * RING_DIAMETER_RATIO / 2.0).abs() < 0.5,
-                    "outer radius follows configured size {size}: {outer}"
-                );
+                    let inner = &wheel.inner;
+                    let root = inner.root.clone();
+                    let rect = |w: &gtk::Widget| -> Rect {
+                        let p = w
+                            .compute_point(&root, &gtk::graphene::Point::new(0.0, 0.0))
+                            .expect("descendant of wheel root");
+                        (
+                            f64::from(p.x()),
+                            f64::from(p.y()),
+                            f64::from(w.width()),
+                            f64::from(w.height()),
+                        )
+                    };
+                    // Renderer (area), button layer (content), and pointer
+                    // controllers (root) must share one coordinate origin.
+                    let (ax, ay, _, _) = rect(inner.area.upcast_ref());
+                    assert_eq!((ax, ay), (0.0, 0.0), "area origin @ {case}");
+                    let (fx, fy, _, _) = rect(inner.content.upcast_ref());
+                    assert_eq!((fx, fy), (0.0, 0.0), "content origin @ {case}");
+                    let (cx, cy) = widget_center(inner);
+                    let (outer, dead) = effective_radii(inner);
+                    assert!((cx - f64::from(size) / 2.0).abs() < 0.5, "cx @ {case}");
+                    assert!(
+                        (outer - f64::from(size) * RING_DIAMETER_RATIO / 2.0).abs() < 0.5,
+                        "outer radius follows configured size @ {case}"
+                    );
 
-                let buttons = inner.entry_buttons.borrow().clone();
-                assert_eq!(buttons.len(), count);
-                let mut overlap = None;
-                for (i, button) in buttons.iter().enumerate() {
-                    let (bx, by) = origin(button.upcast_ref());
-                    let (bw, bh) = (f64::from(button.width()), f64::from(button.height()));
-                    let zone =
-                        hit_test((bx + bw / 2.0 - cx, by + bh / 2.0 - cy), outer, dead, count);
-                    assert_eq!(zone, HitZone::Wedge(i), "button {i} centre @ size {size}");
-                    // A point inside button i's rectangle that is polar-wise in another wedge.
-                    for step_y in 1..10 {
-                        for step_x in 1..10 {
-                            let (px, py) = (
-                                bx + bw * f64::from(step_x) / 10.0,
-                                by + bh * f64::from(step_y) / 10.0,
+                    // Every petal button sits wholly inside its own petal:
+                    // no overlap with neighbours, the hub, or the outside.
+                    let buttons = inner.entry_buttons.borrow().clone();
+                    assert_eq!(buttons.len(), count);
+                    for (i, button) in buttons.iter().enumerate() {
+                        let (bx, by, bw, bh) = rect(button.upcast_ref());
+                        assert!(bw > 0.0 && bh > 0.0, "button {i} allocated @ {case}");
+                        for (px, py) in [
+                            (bx, by),
+                            (bx + bw, by),
+                            (bx, by + bh),
+                            (bx + bw, by + bh),
+                            (bx + bw / 2.0, by),
+                            (bx + bw / 2.0, by + bh),
+                            (bx, by + bh / 2.0),
+                            (bx + bw, by + bh / 2.0),
+                        ] {
+                            assert_eq!(
+                                hit_test((px - cx, py - cy), outer, dead, count),
+                                HitZone::Wedge(i),
+                                "button {i} ({}) box escapes its petal @ {case}",
+                                catalog[i].1
                             );
-                            if let HitZone::Wedge(j) =
-                                hit_test((px - cx, py - cy), outer, dead, count)
-                                && j != i
-                                && overlap.is_none()
-                            {
-                                overlap = Some((px, py, j));
-                            }
                         }
                     }
-                }
 
-                // Hover over a wedge interior first, then the overlap point.
-                let radius = (outer + dead) / 2.0;
-                let angle = -FRAC_PI_2 + TAU / (2.0 * count as f64);
-                move_to(cx + radius * angle.cos(), cy + radius * angle.sin());
-                pump(150);
-                assert_eq!(
-                    inner.selected.get(),
-                    Some(0),
-                    "polar hover @ {size}/{count}"
-                );
-                let Some((px, py, j)) = overlap else {
-                    wheel.close();
-                    pump(100);
-                    continue;
-                };
-                overlap_cases += 1;
-                move_to(px, py);
-                pump(150);
-                assert_eq!(
-                    inner.selected.get(),
-                    Some(j),
-                    "rect/polar overlap hover @ {size}/{count}"
-                );
-                for (k, b) in buttons.iter().enumerate() {
-                    assert_eq!(
-                        b.has_css_class("selected"),
-                        k == j,
-                        "highlight {k} @ {size}/{count}"
+                    // Hub inside the cancel circle; hints above and caption
+                    // below the ring, all within the wheel's width/height.
+                    let (hx, hy, hw, hh) = rect(inner.hub.upcast_ref());
+                    for (px, py) in [(hx, hy), (hx + hw, hy), (hx, hy + hh), (hx + hw, hy + hh)] {
+                        assert!(
+                            (px - cx).hypot(py - cy) <= dead,
+                            "hub escapes cancel zone @ {case}"
+                        );
+                    }
+                    let width = f64::from(size);
+                    let height = width + WHEEL_EXTRA_HEIGHT;
+                    let (kx, ky, kw, kh) = rect(inner.category_chip_box.upcast_ref());
+                    assert!(
+                        kx >= 0.0 && kx + kw <= width && ky >= 0.0 && ky + kh < cy - outer,
+                        "modifier hints overlap wheel @ {case}"
                     );
+                    let (qx, qy, qw, qh) = rect(inner.action_caption.upcast_ref());
+                    assert!(
+                        qx >= 0.0 && qx + qw <= width && qy > cy + outer && qy + qh <= height,
+                        "caption placement @ {case}"
+                    );
+                    if inner.selection_badge.is_visible() {
+                        let (sx, sy, sw, sh) = rect(inner.selection_badge.upcast_ref());
+                        assert!(
+                            sx >= 0.0 && sx + sw <= width && sy >= qy + qh && sy + sh <= height,
+                            "badge placement @ {case}"
+                        );
+                    }
+
+                    // Hover just inside wedge 1's leading edge (polar-only),
+                    // then click: highlight, hub, caption, and commit follow.
+                    let radius = (outer + dead) / 2.0;
+                    let angle = -FRAC_PI_2 + TAU / count as f64 + 0.03;
+                    move_to(cx + radius * angle.cos(), cy + radius * angle.sin());
+                    pump(150);
+                    assert_eq!(inner.selected.get(), Some(1), "polar hover @ {case}");
+                    for (k, b) in buttons.iter().enumerate() {
+                        assert_eq!(
+                            b.has_css_class("selected"),
+                            k == 1,
+                            "highlight {k} @ {case}"
+                        );
+                    }
+                    assert_eq!(inner.hub_label.text(), catalog[1].1, "hub label @ {case}");
+                    let caption = match catalog[1].0 {
+                        WheelAction::Convert(_) => format!("Convert to {}", catalog[1].1),
+                        _ => catalog[1].1.to_owned(),
+                    };
+                    assert_eq!(inner.action_caption.text(), caption, "caption @ {case}");
+                    committed.borrow_mut().clear();
+                    click();
+                    pump(200);
+                    assert_eq!(
+                        committed.borrow().as_slice(),
+                        &[catalog[1].0],
+                        "click commits polar wedge @ {case}"
+                    );
+                    pump(100);
                 }
-                committed.borrow_mut().clear();
-                click();
-                pump(200);
-                assert_eq!(
-                    committed.borrow().as_slice(),
-                    &[WheelAction::FileAction(actions[j])],
-                    "click commits polar wedge @ {size}/{count}"
-                );
-                pump(100);
             }
         }
-        assert!(overlap_cases > 0, "no rectangular/polar overlap exercised");
         window.close();
         pump(50);
     }

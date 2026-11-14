@@ -179,32 +179,45 @@ impl OverlaySession {
         self.reposition_x11(root_x, root_y);
     }
 
-    /// Display an empty wheel after the raw XDND target has been mapped.
+    /// Arm a drag gesture after the raw XDND target has been mapped.
     ///
-    /// Actions remain absent until a strictly validated URI selection arrives.
+    /// Nothing is shown here: the wheel stays unmapped until a strictly
+    /// validated, fully detected URI selection yields actions (`set_drag_paths`).
     pub fn begin_drag_at(&self, root_x: i32, root_y: i32, category: WheelCategory) {
         self.drag_active.set(true);
         self.paths_ready.set(false);
         self.anchor.set((root_x, root_y));
         self.window.set_focusable(false);
+        self.window.set_visible(false);
         self.pointer.set((root_x, root_y));
         self.selected_paths.borrow_mut().clear();
         self.detected_files.borrow_mut().clear();
         self.current_category.set(category);
         self.wheel.set_wheel_items(category, Vec::new());
         self.wheel.set_selection_context(None, 0, None);
-        self.wheel.open(entropy_core::config::WheelMode::Hold);
-        self.window.set_visible(true);
-        self.reposition_x11(root_x, root_y);
     }
 
-    /// Populate a drag wheel only after the worker validates the complete payload.
+    /// Populate and reveal a drag wheel only after the complete payload is
+    /// revalidated, every path is detected, and the category has actions.
+    /// Anything less keeps the overlay hidden (fail closed).
     pub fn set_drag_paths(
         &self,
         paths: Vec<PathBuf>,
         detected: Vec<entropy_core::detection::DetectedFile>,
     ) {
         if !self.drag_active.get() {
+            return;
+        }
+        let complete = validate_local_paths(&paths)
+            .is_ok_and(|valid| valid == paths && detected.len() == paths.len());
+        if !complete {
+            self.paths_ready.set(false);
+            self.selected_paths.borrow_mut().clear();
+            self.detected_files.borrow_mut().clear();
+            self.wheel
+                .set_wheel_items(self.current_category.get(), Vec::new());
+            self.wheel.set_selection_context(None, 0, None);
+            self.sync_drag_visibility();
             return;
         }
         let category = self.current_category.get();
@@ -220,6 +233,29 @@ impl OverlaySession {
         let size_str = compute_total_size(&paths);
         self.wheel
             .set_selection_context(first_name, paths.len(), size_str.as_deref());
+        self.sync_drag_visibility();
+    }
+
+    /// Map the drag wheel only while a validated selection has actions in the
+    /// current category; otherwise keep every overlay surface hidden.
+    fn sync_drag_visibility(&self) {
+        let has_actions = self.paths_ready.get()
+            && !wheel_items_for_category(
+                self.current_category.get(),
+                &self.detected_files.borrow(),
+            )
+            .is_empty();
+        if has_actions {
+            if !self.window.is_visible() {
+                let (x, y) = self.anchor.get();
+                self.wheel.open(entropy_core::config::WheelMode::Hold);
+                self.window.set_visible(true);
+                self.reposition_x11(x, y);
+            }
+        } else if self.window.is_visible() {
+            self.wheel.close();
+            self.window.set_visible(false);
+        }
     }
 
     /// Update highlighted wedge from current root coordinates.
@@ -241,6 +277,9 @@ impl OverlaySession {
             Vec::new()
         };
         self.wheel.set_wheel_items(category, items);
+        if self.drag_active.get() {
+            self.sync_drag_visibility();
+        }
     }
 
     /// Release modifier over wedge to execute, or cancel if center/outside.
@@ -750,5 +789,76 @@ mod tests {
         );
         let (rx, _) = session.local_point(anchor.0 + 100 * scale, anchor.1);
         assert!((rx - (center.0 + 100.0)).abs() < 0.5, "{rx}");
+    }
+}
+
+#[cfg(test)]
+mod drag_visibility_tests {
+    use super::*;
+
+    /// Run under Xvfb with `GDK_BACKEND=x11`:
+    /// `cargo test -p entropy-app overlay::drag_visibility_tests -- --ignored`.
+    #[test]
+    #[ignore = "requires an isolated X11 display (Xvfb)"]
+    fn drag_overlay_hidden_until_validated_selection_has_actions() {
+        adw::init().expect("GTK/X11 display");
+        let app = adw::Application::new(
+            Some("dev.entropy.OverlayDragGate"),
+            gtk::gio::ApplicationFlags::NON_UNIQUE,
+        );
+        app.register(None::<&gtk::gio::Cancellable>)
+            .expect("register");
+        let session = OverlaySession::new(
+            &app,
+            Rc::new(RefCell::new(Settings::default())),
+            None,
+            Rc::new(Cell::new(false)),
+            NotificationController::new(&app, false),
+        );
+        let ctx = glib::MainContext::default();
+        let settle = || {
+            for _ in 0..20 {
+                while ctx.iteration(false) {}
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let png = dir.path().join("a.txt");
+        std::fs::write(&png, b"hello entropy\n").expect("write file");
+        let missing = dir.path().join("missing.txt");
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&png, &link).expect("symlink");
+
+        // Armed but no payload yet: nothing visible (no chips, no empty wheel).
+        session.begin_drag_at(500, 400, WheelCategory::FileActions);
+        settle();
+        assert!(!session.window.is_visible(), "visible before paths");
+        assert!(!session.drag_action_ready());
+
+        // Mixed valid + missing/symlink payloads fail closed and stay hidden.
+        for bad in [
+            vec![png.clone(), missing.clone()],
+            vec![png.clone(), link.clone()],
+        ] {
+            let detected = crate::app::detect_files_helper(&bad);
+            session.set_drag_paths(bad, detected);
+            settle();
+            assert!(!session.window.is_visible(), "visible for invalid payload");
+            assert!(!session.drag_action_ready());
+        }
+
+        // A complete, validated, detected selection reveals the wheel.
+        let good = vec![png.clone()];
+        let detected = crate::app::detect_files_helper(&good);
+        assert_eq!(detected.len(), 1);
+        session.set_drag_paths(good, detected);
+        settle();
+        assert!(session.window.is_visible(), "valid selection not shown");
+
+        // Cancellation hides it again.
+        session.cancel();
+        settle();
+        assert!(!session.window.is_visible());
     }
 }

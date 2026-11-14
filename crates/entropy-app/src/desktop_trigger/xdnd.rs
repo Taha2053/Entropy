@@ -1013,6 +1013,14 @@ impl XdndWorker {
 
         let supports_uri_list =
             advertised_version >= 3 && self.source_offers_uri_list(source_window, data)?;
+        if !supports_uri_list {
+            // Browser text, tabs, and other non-file payloads are not ours:
+            // unmap the target at once so the source re-targets the window
+            // beneath on its next motion and the drop lands where intended.
+            eprintln!("[drag] enter source={source_window:#x} unsupported types; releasing target");
+            self.cancel_active(CancelReason::Rejected);
+            return Ok(());
+        }
         self.active_drag = Some(ActiveDrag {
             source_window,
             supports_uri_list,
