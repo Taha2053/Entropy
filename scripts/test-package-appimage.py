@@ -24,6 +24,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import importlib
 
 packager = importlib.import_module("package-appimage")
+# Full builds bundle host GTK/GIO plugins whose host RUNPATHs must be stripped.
+PATCHELF = os.environ.get("PATCHELF") or shutil.which("patchelf")
 PackagingError = packager.PackagingError
 
 
@@ -170,7 +172,7 @@ class TestPackageAppImage(unittest.TestCase):
             "#!/bin/sh\nprintf '%s\\n' \"$LD_LIBRARY_PATH\" \"$LIBHEIF_PLUGIN_PATH\"\n"
         )
         binary.chmod(0o755)
-        loaders = appdir / "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders"
+        loaders = appdir / "usr/runtime/lib/gdk-pixbuf-2.0/2.10.0/loaders"
         loaders.mkdir(parents=True)
         launcher = Path(__file__).resolve().parents[1] / "packaging/appimage/AppRun"
         result = subprocess.run(
@@ -180,6 +182,7 @@ class TestPackageAppImage(unittest.TestCase):
         )
         libraries, plugins = result.stdout.splitlines()
         self.assertEqual(libraries.split(":")[0], str(appdir / "usr/lib/engine-libraries"))
+        self.assertIn(str(appdir / "usr/runtime/lib"), libraries.split(":"))
         self.assertNotIn("/untrusted", libraries)
         self.assertEqual(plugins, str(appdir / "usr/lib/heif/plugins"))
 
@@ -204,6 +207,12 @@ class TestPackageAppImage(unittest.TestCase):
             with self.assertRaisesRegex(PackagingError, "Unlisted or unsafe"):
                 packager.validate_manifest_and_engines(appdir)
             candidate.unlink()
+        manifest = packager.validate_manifest_and_engines(appdir)
+        packager.validate_engine_tree_inventory(appdir, manifest)
+        gtk_library = appdir / "usr/lib/libgtk-4.so.1"
+        gtk_library.write_bytes(b"desktop runtime")
+        with self.assertRaisesRegex(PackagingError, "Unmanifested file in private engine library tree"):
+            packager.validate_engine_tree_inventory(appdir, manifest)
 
     def test_large_office_manifest_uses_runtime_eight_mib_limit(self) -> None:
         appdir = self.tmp_path / "AppDir"
@@ -399,7 +408,7 @@ class TestPackageAppImage(unittest.TestCase):
     def test_gdk_pixbuf_loaders_cache_rewriting(self) -> None:
         """Verify absolute paths in loaders.cache are rewritten to bare filenames."""
         appdir = self.tmp_path / "AppDir"
-        loaders_dir = appdir / "usr" / "lib" / "gdk-pixbuf-2.0" / "2.10.0" / "loaders"
+        loaders_dir = appdir / "usr" / "runtime" / "lib" / "gdk-pixbuf-2.0" / "2.10.0" / "loaders"
         loaders_dir.mkdir(parents=True, mode=0o755)
 
         # Create dummy loader plugins.
@@ -423,7 +432,7 @@ class TestPackageAppImage(unittest.TestCase):
 
         packager.rewrite_gdk_pixbuf_loaders_cache(appdir, host_cache_override=host_cache)
 
-        dest_cache = appdir / "usr" / "lib" / "gdk-pixbuf-2.0" / "2.10.0" / "loaders.cache"
+        dest_cache = appdir / "usr" / "runtime" / "lib" / "gdk-pixbuf-2.0" / "2.10.0" / "loaders.cache"
         self.assertTrue(dest_cache.is_file())
 
         with open(dest_cache, "r") as f:
@@ -446,7 +455,7 @@ class TestPackageAppImage(unittest.TestCase):
     def test_validate_cache_paths_rejects_absolute_path(self) -> None:
         """Verify that absolute host paths in loaders.cache are rejected."""
         appdir = self.tmp_path / "AppDir"
-        cache_dir = appdir / "usr" / "lib" / "gdk-pixbuf-2.0" / "2.10.0"
+        cache_dir = appdir / "usr" / "runtime" / "lib" / "gdk-pixbuf-2.0" / "2.10.0"
         cache_dir.mkdir(parents=True, mode=0o755)
 
         cache_file = cache_dir / "loaders.cache"
@@ -457,6 +466,7 @@ class TestPackageAppImage(unittest.TestCase):
             packager.validate_cache_paths(appdir)
         self.assertIn("Absolute host path found in loaders.cache", str(ctx.exception))
 
+    @unittest.skipUnless(PATCHELF, "patchelf required (set PATCHELF) to strip host RUNPATHs")
     def test_deterministic_layout_and_permissions(self) -> None:
         """Full mock build verifies deterministic layout, regular file .DirIcon, and safe permissions."""
         staged_root = create_mock_staged_root(self.tmp_path / "staged")
@@ -736,7 +746,10 @@ exit 0
         with patch.object(packager, "get_elf_needed_and_rpaths", return_value=([], ["/home/builder/workspace"])):
             with self.assertRaises(PackagingError) as ctx:
                 packager.validate_rpaths_and_closure(appdir, packager.DEFAULT_EXCLUDED_DEPENDENCIES)
-            self.assertIn("unsafe hardcoded external RPATH", str(ctx.exception))
+            self.assertIn("non-relocatable RPATH/RUNPATH entry", str(ctx.exception))
+        with patch.object(packager, "get_elf_needed_and_rpaths", return_value=([], ["/usr/lib/x86_64-linux-gnu/gvfs"])):
+            with self.assertRaisesRegex(PackagingError, "non-relocatable RPATH/RUNPATH entry"):
+                packager.validate_rpaths_and_closure(appdir, packager.DEFAULT_EXCLUDED_DEPENDENCIES)
 
     def test_validate_rpaths_closure_resolves_only_private_origin_paths(self) -> None:
         """An office dependency resolves through a private $ORIGIN path, never one escaping the AppDir."""
@@ -905,6 +918,7 @@ exit 0
         self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o755)
         self.assertFalse(os.path.lexists(temporary))
 
+    @unittest.skipUnless(PATCHELF, "patchelf required (set PATCHELF) to strip host RUNPATHs")
     def test_dolphin_and_nautilus_integration_artifacts_and_permissions(self) -> None:
         """Verify that Dolphin service menus and Nautilus scripts are packaged into standard usr/share locations."""
         staged_root = create_mock_staged_root(self.tmp_path / "staged")

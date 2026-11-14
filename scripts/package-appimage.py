@@ -46,6 +46,9 @@ PRIVATE_RUNTIME_TREES = (
     "lib/engine-libraries", "lib/heif/plugins", "share/ghostscript",
     "engines/libreoffice", "share/entropy/fonts",
 )
+# GTK/libadwaita desktop runtime closure. Kept outside usr/lib because EngineBundle treats
+# usr/lib (libpdfium's $ORIGIN search path) as a private, fully manifest-verified directory.
+RUNTIME_LIB = Path("usr") / "runtime" / "lib"
 OFFICE_REQUIRED_RESOURCES = tuple(
     f"engines/libreoffice/program/{name}"
     for name in ("fundamentalrc", "unorc", "bootstraprc", "sofficerc", "services.rdb", "types.rdb")
@@ -294,8 +297,8 @@ def collect_runtime_libraries(
 
 def rewrite_gdk_pixbuf_loaders_cache(appdir: Path, host_cache_override: Optional[Path] = None) -> None:
     """Rewrite GDK-Pixbuf loaders.cache to strip absolute host paths and reference relative modules."""
-    loaders_dir = appdir / "usr" / "lib" / "gdk-pixbuf-2.0" / "2.10.0" / "loaders"
-    cache_path = appdir / "usr" / "lib" / "gdk-pixbuf-2.0" / "2.10.0" / "loaders.cache"
+    loaders_dir = appdir / RUNTIME_LIB / "gdk-pixbuf-2.0" / "2.10.0" / "loaders"
+    cache_path = appdir / RUNTIME_LIB / "gdk-pixbuf-2.0" / "2.10.0" / "loaders.cache"
 
     if not loaders_dir.exists():
         return
@@ -408,8 +411,8 @@ def collect_gdk_pixbuf_loaders(appdir: Path, exclusions: Set[str]) -> None:
     if not host_loaders_dir.exists():
         host_loaders_dir = Path("/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders")
 
-    dest_loaders_dir = appdir / "usr" / "lib" / "gdk-pixbuf-2.0" / "2.10.0" / "loaders"
-    dest_lib_dir = appdir / "usr" / "lib"
+    dest_loaders_dir = appdir / RUNTIME_LIB / "gdk-pixbuf-2.0" / "2.10.0" / "loaders"
+    dest_lib_dir = appdir / RUNTIME_LIB
 
     if host_loaders_dir.exists():
         dest_loaders_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
@@ -433,8 +436,8 @@ def collect_gio_modules(appdir: Path, exclusions: Set[str]) -> None:
     if not host_gio_dir.exists():
         host_gio_dir = Path("/usr/lib/gio/modules")
 
-    dest_gio_dir = appdir / "usr" / "lib" / "gio" / "modules"
-    dest_lib_dir = appdir / "usr" / "lib"
+    dest_gio_dir = appdir / RUNTIME_LIB / "gio" / "modules"
+    dest_lib_dir = appdir / RUNTIME_LIB
 
     if host_gio_dir.exists():
         dest_gio_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
@@ -762,9 +765,39 @@ def validate_manifest_and_engines(appdir: Path) -> Dict:
     return manifest
 
 
+def strip_host_rpaths(appdir: Path, patchelf_path: Optional[Path]) -> None:
+    """Drop non-$ORIGIN RPATH/RUNPATH entries copied in with host runtime libraries.
+
+    Host GTK/GIO plugins (libproxy, gvfs) ship RUNPATHs like /usr/lib/x86_64-linux-gnu/gvfs,
+    which would make the bundled copies resolve dependencies from the host instead of the AppDir.
+    """
+    patchelf = str(patchelf_path) if patchelf_path else (
+        os.environ.get("PATCHELF") or shutil.which("patchelf")
+    )
+    for root, _, files in os.walk(appdir):
+        for f in files:
+            fp = Path(root) / f
+            if not is_elf_file(fp):
+                continue
+            _, rpaths = get_elf_needed_and_rpaths(fp)
+            kept = [r for r in rpaths if r == "$ORIGIN" or r.startswith("$ORIGIN/")]
+            if kept == rpaths:
+                continue
+            if not patchelf:
+                raise PackagingError(
+                    f"'{fp}' has host RPATH/RUNPATH {rpaths}; patchelf is required (use --patchelf)"
+                )
+            if kept:
+                cmd = [patchelf, "--set-rpath", ":".join(kept), str(fp)]
+            else:
+                cmd = [patchelf, "--remove-rpath", str(fp)]
+            subprocess.run(cmd, check=True, capture_output=True)
+
+
 def validate_rpaths_and_closure(appdir: Path, exclusions: Set[str]) -> None:
     """Validate dynamic library closure and assert no hardcoded host paths in RPATH/RUNPATH."""
     usr_lib = appdir / "usr" / "lib"
+    runtime_lib = appdir / RUNTIME_LIB
     engine_libs = appdir / "usr" / "lib" / "engine-libraries"
 
     elf_files: List[Path] = []
@@ -779,9 +812,9 @@ def validate_rpaths_and_closure(appdir: Path, exclusions: Set[str]) -> None:
 
         # Check for unsafe RPATHs (e.g. host user/build directories)
         for rpath in rpaths:
-            if rpath.startswith("/") and not rpath.startswith("/lib") and not rpath.startswith("/usr"):
+            if not (rpath == "$ORIGIN" or rpath.startswith("$ORIGIN/")):
                 raise PackagingError(
-                    f"ELF file '{elf_file}' contains unsafe hardcoded external RPATH: '{rpath}'"
+                    f"ELF file '{elf_file}' contains non-relocatable RPATH/RUNPATH entry: '{rpath}'"
                 )
 
         # Private $ORIGIN search directories that stay inside the AppDir (e.g. office program/).
@@ -800,6 +833,7 @@ def validate_rpaths_and_closure(appdir: Path, exclusions: Set[str]) -> None:
             # Dep must exist in usr/lib, usr/lib/engine-libraries, the same directory, or a private $ORIGIN path
             found = (
                 (usr_lib / dep).exists()
+                or (runtime_lib / dep).exists()
                 or (engine_libs / dep).exists()
                 or (elf_file.parent / dep).exists()
                 or any((directory / dep).is_file() for directory in origin_dirs)
@@ -810,9 +844,23 @@ def validate_rpaths_and_closure(appdir: Path, exclusions: Set[str]) -> None:
                 )
 
 
+def validate_engine_tree_inventory(appdir: Path, manifest: Dict) -> None:
+    """Mirror EngineBundle: every file under usr/lib must be a manifest entry."""
+    usr = appdir / "usr"
+    known = set(manifest.get("libraries", {})) | set(manifest.get("resources", {}))
+    known |= {info.get("path") for info in manifest.get("engines", {}).values()}
+    for root, _, files in os.walk(usr / "lib"):
+        for f in files:
+            relative = (Path(root) / f).relative_to(usr).as_posix()
+            if relative not in known:
+                raise PackagingError(
+                    f"Unmanifested file in private engine library tree: 'usr/{relative}'"
+                )
+
+
 def validate_cache_paths(appdir: Path) -> None:
     """Verify that generated cache files contain no absolute host paths."""
-    loaders_cache = appdir / "usr" / "lib" / "gdk-pixbuf-2.0" / "2.10.0" / "loaders.cache"
+    loaders_cache = appdir / RUNTIME_LIB / "gdk-pixbuf-2.0" / "2.10.0" / "loaders.cache"
     if loaders_cache.is_file():
         with open(loaders_cache, "r", encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -824,7 +872,7 @@ def validate_cache_paths(appdir: Path) -> None:
                             f"Absolute host path found in loaders.cache: '{line.strip()}'"
                         )
 
-    gio_cache = appdir / "usr" / "lib" / "gio" / "modules" / "giomodule.cache"
+    gio_cache = appdir / RUNTIME_LIB / "gio" / "modules" / "giomodule.cache"
     if gio_cache.is_file():
         with open(gio_cache, "r", encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -1023,6 +1071,7 @@ def build_appdir(
     source_date_epoch: Optional[int] = None,
     skip_smoke: bool = False,
     allow_dependencies: Optional[List[str]] = None,
+    patchelf_path: Optional[Path] = None,
 ) -> Tuple[Path, Optional[Path]]:
     """Build AppDir transactionally and optionally generate AppImage."""
     if not binary_path.is_file():
@@ -1147,20 +1196,22 @@ def build_appdir(
                         os.chmod(df, 0o755 if is_exec else 0o644)
 
         # 4. GTK4 / Libadwaita runtime closure
-        dest_lib_dir = tmp_appdir / "usr" / "lib"
+        dest_lib_dir = tmp_appdir / RUNTIME_LIB
         collect_runtime_libraries([dest_binary], dest_lib_dir, exclusions)
 
         # 5. Schemas, Pixbuf loaders, GIO modules
         collect_gtk_schemas(tmp_appdir)
         collect_gdk_pixbuf_loaders(tmp_appdir, exclusions)
         collect_gio_modules(tmp_appdir, exclusions)
+        strip_host_rpaths(tmp_appdir, patchelf_path)
 
         # 6. Normalize permissions and timestamps
         normalize_permissions_and_timestamps(tmp_appdir, epoch)
 
         # 7. Validations
         validate_no_symlinks_and_safety(tmp_appdir)
-        validate_manifest_and_engines(tmp_appdir)
+        manifest = validate_manifest_and_engines(tmp_appdir)
+        validate_engine_tree_inventory(tmp_appdir, manifest)
         validate_rpaths_and_closure(tmp_appdir, exclusions)
         validate_cache_paths(tmp_appdir)
 
@@ -1274,6 +1325,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=[],
         help="Allow specific companion library pattern.",
     )
+    parser.add_argument(
+        "--patchelf",
+        type=lambda p: Path(p).resolve() if p else None,
+        default=None,
+        help="Optional path to patchelf (default: $PATCHELF, then PATH); needed to strip host RPATHs.",
+    )
     return parser.parse_args(argv)
 
 
@@ -1295,6 +1352,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             source_date_epoch=args.source_date_epoch,
             skip_smoke=args.skip_smoke,
             allow_dependencies=args.allow_dependencies,
+            patchelf_path=args.patchelf,
         )
         print(f"Successfully packaged AppDir: {appdir}")
         if appimage:

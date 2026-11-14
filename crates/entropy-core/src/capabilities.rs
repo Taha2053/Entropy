@@ -583,6 +583,15 @@ pub fn capabilities_for_file(file: &DetectedFile) -> Vec<Capability> {
         FileKind::Directory => directory_capabilities(),
         FileKind::Unknown => Vec::new(),
     };
+    if file.kind == FileKind::Image && file.mime == "image/svg+xml" {
+        // SVG is input-only: no SVG writer exists, so only conversions apply.
+        capabilities.retain(|cap| {
+            matches!(
+                cap.operation,
+                OperationId::Convert | OperationId::Inspect | OperationId::Rename
+            )
+        });
+    }
     if file.kind == FileKind::Image
         && file.mime == "image/jpeg"
         && let Some(rotate) = capabilities
@@ -1130,6 +1139,7 @@ pub fn processing_tools_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
     }
 
     let mut items = match files[0].kind {
+        FileKind::Image if files[0].mime == "image/svg+xml" => Vec::new(),
         FileKind::Image => vec![
             WheelItem {
                 action: WheelAction::Tool(OperationId::Compress),
@@ -1952,7 +1962,9 @@ mod tests {
                 .iter()
                 .all(|item| item.loss == LossClass::Lossy)
         );
-        for files in [[jpeg.clone(), svg.clone()], [svg, jpeg]] {
+        let mut webp = make_file(FileKind::Image);
+        webp.mime = "image/webp".into();
+        for files in [[jpeg.clone(), webp.clone()], [webp, jpeg]] {
             let rotate = common_capabilities(&files)
                 .into_iter()
                 .find(|cap| cap.operation == OperationId::Rotate)
@@ -1963,6 +1975,43 @@ mod tests {
                 .find(|item| item.action == WheelAction::Tool(OperationId::Rotate))
                 .unwrap();
             assert_eq!(wheel_rotate.loss, rotate.loss);
+        }
+    }
+
+    #[test]
+    fn svg_is_input_only_with_conversions_but_no_tools() {
+        let mut svg = make_file(FileKind::Image);
+        svg.mime = "image/svg+xml".into();
+        let ops: Vec<_> = capabilities_for_file(&svg)
+            .into_iter()
+            .map(|cap| cap.operation)
+            .collect();
+        for tool in [
+            OperationId::Compress,
+            OperationId::Resize,
+            OperationId::Crop,
+            OperationId::Rotate,
+            OperationId::RemoveMetadata,
+        ] {
+            assert!(!ops.contains(&tool), "{tool:?} offered for SVG");
+        }
+        assert!(ops.contains(&OperationId::Convert));
+        assert!(processing_tools_wheel_items(std::slice::from_ref(&svg)).is_empty());
+        let targets: Vec<_> = conversion_wheel_items(std::slice::from_ref(&svg))
+            .into_iter()
+            .map(|item| item.action)
+            .collect();
+        for format in [
+            ConvertFormat::Png,
+            ConvertFormat::Jpeg,
+            ConvertFormat::WebP,
+            ConvertFormat::Heic,
+            ConvertFormat::Avif,
+            ConvertFormat::Tiff,
+            ConvertFormat::Bmp,
+            ConvertFormat::Pdf,
+        ] {
+            assert!(targets.contains(&WheelAction::Convert(format)));
         }
     }
 }

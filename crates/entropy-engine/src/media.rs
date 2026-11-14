@@ -1207,7 +1207,8 @@ fn append_media_convert_args(
         }
         ConvertFormat::Wav => {
             args.push(OsString::from("-vn"));
-            args.extend(["-c:a", "pcm_s16le"].iter().map(OsString::from));
+            args.push(OsString::from("-c:a"));
+            args.push(OsString::from(pcm_codec(probe, false)));
         }
         ConvertFormat::Flac => {
             args.push(OsString::from("-vn"));
@@ -1307,7 +1308,8 @@ fn append_media_convert_args(
         }
         ConvertFormat::Aiff => {
             args.push(OsString::from("-vn"));
-            args.extend(["-c:a", "pcm_s16be"].iter().map(OsString::from));
+            args.push(OsString::from("-c:a"));
+            args.push(OsString::from(pcm_codec(probe, true)));
         }
         ConvertFormat::Wma => {
             args.push(OsString::from("-vn"));
@@ -1345,6 +1347,40 @@ fn append_media_convert_args(
     }
 
     Ok(())
+}
+
+/// PCM encoder that keeps the precision of a lossless source; lossy sources
+/// decode to conventional 16-bit PCM.
+fn pcm_codec(probe: &FfprobeOutput, big_endian: bool) -> &'static str {
+    let Some(stream) = probe.audio_stream() else {
+        return if big_endian { "pcm_s16be" } else { "pcm_s16le" };
+    };
+    let codec = stream.codec_name.as_deref().unwrap_or("");
+    let lossless =
+        codec.starts_with("pcm_") || matches!(codec, "flac" | "alac" | "wavpack" | "tta" | "ape");
+    let raw_bits = stream
+        .bits_per_raw_sample
+        .as_deref()
+        .and_then(|bits| bits.parse::<u32>().ok())
+        .filter(|bits| *bits > 0)
+        .or(stream.bits_per_sample.filter(|bits| *bits > 0));
+    let float = matches!(
+        stream.sample_fmt.as_deref(),
+        Some("flt" | "fltp" | "dbl" | "dblp")
+    );
+    let double = matches!(stream.sample_fmt.as_deref(), Some("dbl" | "dblp"));
+    match (lossless, float, double, raw_bits, big_endian) {
+        (true, true, true, _, false) => "pcm_f64le",
+        (true, true, true, _, true) => "pcm_f64be",
+        (true, true, false, _, false) => "pcm_f32le",
+        (true, true, false, _, true) => "pcm_f32be",
+        (true, false, _, Some(bits), false) if bits > 24 => "pcm_s32le",
+        (true, false, _, Some(bits), true) if bits > 24 => "pcm_s32be",
+        (true, false, _, Some(bits), false) if bits > 16 => "pcm_s24le",
+        (true, false, _, Some(bits), true) if bits > 16 => "pcm_s24be",
+        (_, _, _, _, false) => "pcm_s16le",
+        (_, _, _, _, true) => "pcm_s16be",
+    }
 }
 
 fn custom_scale(options: &MediaEncodingOptions) -> Option<String> {
@@ -2704,6 +2740,57 @@ mod tests {
             let args = build_ffmpeg_args(&ctx).expect("audio args build ok");
             assert!(args.contains(&OsString::from("-vn")));
             assert!(args.contains(&OsString::from(codec)));
+        }
+    }
+
+    #[test]
+    fn pcm_targets_preserve_lossless_source_precision() {
+        let audio = |codec: &str, fmt: &str, raw: Option<&str>, bits: Option<u32>| FfprobeOutput {
+            streams: vec![StreamInfo {
+                codec_name: Some(codec.into()),
+                codec_type: Some("audio".into()),
+                sample_fmt: Some(fmt.into()),
+                bits_per_raw_sample: raw.map(Into::into),
+                bits_per_sample: bits,
+                ..Default::default()
+            }],
+            format: None,
+        };
+        let cases = [
+            (
+                audio("pcm_s24le", "s32", None, Some(24)),
+                "pcm_s24le",
+                "pcm_s24be",
+            ),
+            (
+                audio("flac", "s32", Some("24"), Some(0)),
+                "pcm_s24le",
+                "pcm_s24be",
+            ),
+            (
+                audio("pcm_s32le", "s32", None, Some(32)),
+                "pcm_s32le",
+                "pcm_s32be",
+            ),
+            (
+                audio("pcm_f32le", "flt", None, Some(32)),
+                "pcm_f32le",
+                "pcm_f32be",
+            ),
+            (
+                audio("pcm_s16le", "s16", None, Some(16)),
+                "pcm_s16le",
+                "pcm_s16be",
+            ),
+            (
+                audio("aac", "fltp", None, Some(0)),
+                "pcm_s16le",
+                "pcm_s16be",
+            ),
+        ];
+        for (probe, wav, aiff) in cases {
+            assert_eq!(pcm_codec(&probe, false), wav);
+            assert_eq!(pcm_codec(&probe, true), aiff);
         }
     }
 

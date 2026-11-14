@@ -15,10 +15,14 @@ Versions are pinned in `Cargo.lock`, packaging manifests, and engine checksum fi
 | fast_image_resize | 6.1.0 | MIT | bounded-memory resize |
 | oxipng | 9.1.5 | MIT | PNG optimization |
 | lopdf | 0.36.0 | MIT | structural PDF edits, organizer export, validation, and lossless-compression fallback |
-| FFmpeg / FFprobe | 8.1.3-34-ga35157abb9 | GPL-3.0-or-later (staged artifact metadata) | private bundled executables |
-| qpdf | 12.4 | Apache-2.0 | private executable used when available for lossless PDF optimization |
-| PDFium | 159.0.8138.0 | BSD-3-Clause and third-party notices | required by the current staging/package manifest but unused by runtime code |
-| Ghostscript | 10.05 | AGPL-3.0-or-later | lossy PDF compression and PDF page rendering |
+| FFmpeg / FFprobe | 8.1.3-34-ga35157abb9 | GPL-3.0-or-later (staged artifact metadata) | required private executables (video and audio) |
+| qpdf | 12.4.0 | Apache-2.0 | optional private executable for lossless PDF optimization; `lopdf` fallback |
+| PDFium | 159.0.8138.0 | BSD-3-Clause and third-party notices | staged because `scripts/stage-engines.py` requires `--libpdfium`; no runtime backend calls it |
+| Ghostscript | 10.05.0 | AGPL-3.0-or-later | required; ROM-resource build from `scripts/fetch-ghostscript.py` (`--disable-fontconfig`, `--with-drivers=pdfwrite,png16m,jpeg`, no X/CUPS/GTK); lossy PDF compression and page/slide rendering |
+| jpegtran (libjpeg-turbo) | 2.1.5 (Ubuntu 2.1.5-2ubuntu2) | IJG AND BSD-3-Clause | required; lossless JPEG transforms (`-copy … -perfect`) |
+| heif-dec / heif-enc (libheif) | 1.17.6 (Ubuntu 1.17.6-1ubuntu4.9) | CLIs MIT; libheif LGPL-3.0-or-later | required; HEIC/AVIF via plugins `aomdec`, `aomenc`, `x265`, `libde265`. `heif-dec` is staged from Ubuntu's `heif-convert` |
+| bsdtar (libarchive) | 3.7.2 (Ubuntu 3.7.2-2ubuntu0.9) | BSD-2-Clause | required; RAR input converted to PAX tar, then validated by the Rust TAR path |
+| LibreOffice | 24.2.7 (Ubuntu 4:24.2.7-0ubuntu0.24.04.7) | MPL-2.0 | required; presentation → PDF and PDF → PPTX/DOCX via `impress_pdf_import`/`writer_pdf_import` |
 | zip | 9.3.0 | MIT | inspect and create; custom safe extraction loop |
 | tar | 0.4.46 | MIT OR Apache-2.0 | inspect and create; custom safe extraction loop |
 | flate2 | 1.1.0 | MIT OR Apache-2.0 | GZIP streams |
@@ -26,24 +30,33 @@ Versions are pinned in `Cargo.lock`, packaging manifests, and engine checksum fi
 | zbus | 6.2.1 | MIT | pure-Rust AT-SPI D-Bus client for Dolphin selection resolution; no libatspi C dependency |
 | x11rb | 0.14.0 | MIT OR Apache-2.0 | pure-Rust X11 state queries, window properties, and XDND destination protocol; no global input grab |
 
-PDF engine roles follow source, not package inventory: `lopdf` performs structural edits and validation; QPDF is an optional lossless-optimization path; Ghostscript performs lossy compression and page rasterization. PDFium is packaged but has no runtime caller.
+PDF engine roles follow source, not package inventory: `lopdf` performs structural edits and validation; QPDF is an optional lossless-optimization path; Ghostscript performs lossy compression and page rasterization; LibreOffice performs PDF→PPTX/DOCX. PDFium is packaged but has no runtime caller.
+
+Required engines are `BackendRegistry::REQUIRED_ENGINES` (`crates/entropy-engine/src/registry.rs`): FFmpeg, FFprobe, Ghostscript, jpegtran, LibreOffice, heif-dec, heif-enc, bsdtar. Initialization fails rather than advertising operations with a missing engine. QPDF and PDFium are not required.
+
+Versions above are those recorded in the proof bundle's `engine-manifest.json` (`/tmp/entropy-bundle-proof`, staged from Ubuntu 24.04 packages for jpegtran, libheif, libarchive, and LibreOffice).
+
+### LibreOffice dependency closure (license review required)
+
+The private LibreOffice tree is ~407 MiB and pulls in many Ubuntu system libraries that are copied into `lib/engine-libraries/` (the proof bundle has 188 entries there, 327 manifest library records). Examples: NSS/NSPR, GnuTLS, OpenSSL, libcurl, Kerberos, LDAP, GStreamer, GTK 3, ICU, Boost, Poppler, libpython3.12 (via pyuno). The proof staging allowed 148 extra libraries with `--allow-dependency`, and many SPDX identifiers came from a hand-written mapping rather than machine-readable copyright files (e.g. CUPS, liblzma, libselinux are approximations). **Every staged library's license must be reviewed before distribution.** At runtime these libraries are covered by the same process containment (no IP sockets), but they enlarge the bundle and the review surface.
 
 ## Bundle layout
 
 ```text
-/opt/entropy/
+<install root>/
   bin/entropy
-  engines/ffmpeg
-  engines/ffprobe
-  engines/qpdf
-  engines/gs
+  engines/{ffmpeg,ffprobe,qpdf,gs,jpegtran,heif-dec,heif-enc,bsdtar}
+  engines/libreoffice/program/soffice.bin   (+ LibreOffice runtime tree)
   lib/libpdfium.so
-  lib/engine-libraries/
+  lib/engine-libraries/                     companion shared libraries
+  lib/heif/plugins/                         libheif codec plugins
+  share/ghostscript/                        Resource/, iccprofiles/
+  share/entropy/fonts/                      Noto fonts + fonts.conf
   share/licenses/<component>/
   share/entropy/engine-manifest.json
 ```
 
-`engine-manifest.json` records component name, version, relative path, SHA-256, license, and required companion libraries. Startup validates the manifest and rejects writable-by-group/world engine files. Engine loading never falls back to `/usr/bin` or `PATH`.
+`engine-manifest.json` records engines, libraries, and resource files with relative path, SHA-256, version, and license. See `docs/PACKAGING.md` for what `EngineBundle::open` verifies. Engine loading never falls back to `/usr/bin` or `PATH`. The staged proof bundle is ~1.1 GiB.
 
 ## Packaging choice
 
@@ -60,11 +73,13 @@ Their child environments exclude bundle-specific library/module overrides.
 Folders selected for Bluetooth sharing are packed into a private temporary ZIP by
 the bundled in-process archive backend; the ZIP remains until the sender exits.
 Clipboard file Copy and the floating shelf require no external helper.
+Bluetooth transfer has not been verified end to end: it needs paired Bluetooth
+hardware, which no recorded test exercised.
 
 ## Reproducibility and updates
 
 - Source URLs, checksums, and observed artifact metadata live under `packaging/engines/`.
-- The pinned FFmpeg/FFprobe artifact is the GPL static BtbN build named in `ffmpeg.lock.json`; the LGPL-only configure recipe below is historical intent and does not describe that artifact.
+- The pinned FFmpeg/FFprobe artifact is the GPL static BtbN build named in `ffmpeg.lock.json`.
 - Ghostscript packaging preserves AGPL notices; distribution must also satisfy the corresponding-source obligation.
 - `cargo vendor` and locked builds are used for release artifacts.
 - Engine updates require checksum refresh, license-diff review, representative backend tests, malicious-input tests, and clean Ubuntu package verification.

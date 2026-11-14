@@ -11,7 +11,7 @@ KDE Plasma / X11 supports the signature drag gesture through an active XDND v5 d
 ## Workspace
 
 - `entropy-core`: platform-independent file detection, capability registry, operation values, configuration, and organizer document model.
-- `entropy-engine`: platform-independent scheduling plus in-process image/archive/PDF implementations; absolute-path adapters for bundled FFmpeg, FFprobe, QPDF, and Ghostscript. PDFium is represented in the package manifest but has no runtime adapter call.
+- `entropy-engine`: platform-independent scheduling plus in-process image/archive/PDF/document/spreadsheet/subtitle implementations; absolute-path adapters for the bundled FFmpeg, FFprobe, QPDF (optional), Ghostscript, jpegtran, heif-dec/heif-enc, bsdtar, and LibreOffice. `BackendRegistry::REQUIRED_ENGINES` lists every engine except QPDF and PDFium. PDFium is represented in the package manifest but has no runtime adapter call.
 - `entropy-app`: GTK/libadwaita UI and Linux desktop adapters. No processing algorithms live here.
 
 Only these three crates are allowed initially. A new crate requires a demonstrated build or ownership boundary.
@@ -19,7 +19,7 @@ Only these three crates are allowed initially. A new crate requires a demonstrat
 ## Stable domain interfaces
 
 ```rust
-pub enum FileKind { Image, Video, Audio, Pdf, Archive, Directory, Unknown }
+pub enum FileKind { Image, Video, Audio, Pdf, Document, Slide, Spreadsheet, Subtitle, Archive, Directory, Unknown }
 
 pub struct DetectedFile {
     pub path: PathBuf,
@@ -29,7 +29,7 @@ pub struct DetectedFile {
 }
 
 pub enum OperationId {
-    Convert, Compress, Resize, Crop, Rotate, RemoveMetadata,
+    Convert, Compress, ChangeBitrate, Resize, Crop, Rotate, RemoveMetadata,
     Trim, ExtractAudio, ExtractFrames, RemoveAudio, Inspect,
     Merge, Split, OrganizePdf, ExtractPages, CreateArchive, ExtractArchive,
     Rename, FindDuplicates,
@@ -90,7 +90,7 @@ pub trait OutputValidator: Send + Sync {
 
 1. Read type signatures from bounded file headers; extension is only a hint. Mixed selections receive the intersection of per-file capabilities.
 2. Inputs are read-only. A job stages output in a hidden sibling on the destination filesystem, validates it, then publishes with no-clobber semantics. Cancellation or failure removes staging data.
-3. Engine paths come only from `EngineBundle::from_install_root`. Missing or wrong-version engines fail closed. Child processes receive explicit argument vectors and a minimal environment; no shell is involved.
+3. Engine paths come only from `EngineBundle::from_install_root` / `EngineBundle::open`, which verify SHA-256, ELF identity, private `$ORIGIN` RPATHs, SONAMEs, ancestors, and resource trees (see `docs/PACKAGING.md`). Missing or unverified engines fail closed. Child processes run without a shell or `PATH`, with `env_clear`, a private 0700 `TMPDIR`/`HOME`/XDG root, rlimits, their own process group, and (Linux x86-64) a seccomp filter denying IP sockets and `io_uring`.
 4. Scheduler concurrency is bounded by persisted settings. Each job has a cancellation token and immutable request. Progress is monotonic and never implies success.
 5. Success is emitted only after semantic validation: image decode and dimensions, FFprobe stream/container checks, `lopdf` PDF reopen and page-count checks, or archive re-open and entry audit.
 6. Archive extraction rejects absolute paths, `..`, Windows prefixes, device nodes, links, duplicate normalized names, and quota overruns before publication.

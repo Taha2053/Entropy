@@ -713,6 +713,42 @@ fn transform_jpeg(
         OperationOptions::RemoveMetadata => {
             args.push(OsString::from("-copy"));
             args.push(OsString::from("none"));
+            // Dropping EXIF also drops orientation; bake it into the
+            // coefficients losslessly so the displayed image is unchanged.
+            let orientation = ImageReader::open(input)
+                .and_then(|reader| reader.with_guessed_format())
+                .map_err(|error| JobError::EngineFailed {
+                    message: format!("image open: {error}"),
+                })
+                .and_then(|mut reader| {
+                    reader.limits(image_limits());
+                    let mut decoder =
+                        reader
+                            .into_decoder()
+                            .map_err(|error| JobError::EngineFailed {
+                                message: format!("image decoder: {error}"),
+                            })?;
+                    decoder
+                        .orientation()
+                        .map_err(|error| JobError::EngineFailed {
+                            message: format!("image orientation: {error}"),
+                        })
+                })?;
+            use image::metadata::Orientation;
+            let transform: &[&str] = match orientation {
+                Orientation::NoTransforms => &[],
+                Orientation::Rotate90 => &["-rotate", "90"],
+                Orientation::Rotate180 => &["-rotate", "180"],
+                Orientation::Rotate270 => &["-rotate", "270"],
+                Orientation::FlipHorizontal => &["-flip", "horizontal"],
+                Orientation::FlipVertical => &["-flip", "vertical"],
+                Orientation::Rotate90FlipH => &["-transpose"],
+                Orientation::Rotate270FlipH => &["-transverse"],
+            };
+            if !transform.is_empty() {
+                args.push(OsString::from("-perfect"));
+                args.extend(transform.iter().map(OsString::from));
+            }
         }
         OperationOptions::Compress(compress_opts) => {
             args.push(OsString::from("-copy"));
@@ -731,9 +767,9 @@ fn transform_jpeg(
     args.push(dest.as_os_str().to_os_string());
     args.push(input.as_os_str().to_os_string());
 
+    let perfect_rotate = args.iter().any(|arg| arg == "-perfect");
     let spec =
         ProcessSpec::new(EngineKind::Jpegtran, args).output_file_limit(MAX_ENCODED_IMAGE_BYTES);
-    let perfect_rotate = matches!(options, OperationOptions::Rotate(_));
     runner
         .run_blocking(spec, cancellation.clone(), None)
         .map_err(|error| {
