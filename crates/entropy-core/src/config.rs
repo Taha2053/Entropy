@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -589,10 +589,9 @@ impl ConfigStore {
     /// 1. Validates all constraints; returns `ConfigError::Validation` on
     ///    failure without writing anything.
     /// 2. Creates parent directories if missing.
-    /// 3. Writes to a temporary file in the same directory.
-    /// 4. Calls `fsync` on the file descriptor (Unix).
+    /// 3. Exclusively creates a unique owner-only temporary file beside the target.
+    /// 4. Writes and calls `fsync` on that same file descriptor.
     /// 5. Renames the temporary file over the target path.
-    /// 6. On Unix, sets file permissions to `0o600`.
     pub fn save(&self, settings: &Settings) -> Result<(), ConfigError> {
         let errors = settings.validate();
         if !errors.is_empty() {
@@ -606,37 +605,51 @@ impl ConfigStore {
             std::fs::create_dir_all(parent)?;
         }
 
-        // Write to a temporary file in the same directory so rename is
-        // guaranteed to be same-filesystem.
+        // Keep the exclusively created descriptor through writing and syncing.
         let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        let tmp_path = parent.join(format!(".settings.{}.tmp", std::process::id()));
-
-        std::fs::write(&tmp_path, serialized.as_bytes())?;
-
-        // Sync contents to disk before rename.
-        sync_and_restrict(&tmp_path)?;
-
-        // Atomic rename.
-        std::fs::rename(&tmp_path, &self.path)?;
+        let mut temporary = TemporaryConfig::create(parent)?;
+        temporary.file.write_all(serialized.as_bytes())?;
+        temporary.file.sync_all()?;
+        std::fs::rename(&temporary.path, &self.path)?;
 
         Ok(())
     }
 }
 
-/// Fsync the file and set restrictive permissions on Unix.
-fn sync_and_restrict(path: &Path) -> Result<(), io::Error> {
-    // Open for reading to call fsync.
-    let file = std::fs::File::open(path)?;
-    file.sync_all()?;
+/// A same-directory, exclusively created staging file, removed on failure.
+struct TemporaryConfig {
+    path: PathBuf,
+    file: std::fs::File,
+}
 
-    // Restrictive permissions on Unix: owner read/write only.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+impl TemporaryConfig {
+    fn create(parent: &Path) -> io::Result<Self> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        for _ in 0..128 {
+            let path = parent.join(format!(".settings.{}.tmp", uuid::Uuid::new_v4()));
+            match options.open(&path) {
+                Ok(file) => return Ok(Self { path, file }),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not create a unique configuration temporary file",
+        ))
     }
+}
 
-    Ok(())
+impl Drop for TemporaryConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1080,6 +1093,93 @@ concurrency = 2
         store.save(&Settings::default()).expect("save");
         let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "file should be owner-only: {mode:o}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_files_are_private_and_independent_from_creation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = TemporaryConfig::create(dir.path()).unwrap();
+        let mut second = TemporaryConfig::create(dir.path()).unwrap();
+        assert_ne!(first.path, second.path);
+        for temporary in [&first, &second] {
+            assert_eq!(
+                temporary.file.metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        first.file.write_all(b"first").unwrap();
+        second.file.write_all(b"second").unwrap();
+        assert_eq!(std::fs::read(&first.path).unwrap(), b"first");
+        assert_eq!(std::fs::read(&second.path).unwrap(), b"second");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_does_not_follow_predictable_temporary_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("unrelated");
+        std::fs::write(&victim, b"untouched").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let old_temporary = dir
+            .path()
+            .join(format!(".settings.{}.tmp", std::process::id()));
+        symlink(&victim, &old_temporary).unwrap();
+        let store = ConfigStore::at(dir.path().join("settings.toml"));
+        store.save(&Settings::default()).unwrap();
+        assert_eq!(store.load().unwrap(), Settings::default());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert_eq!(
+            std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert!(
+            std::fs::symlink_metadata(old_temporary)
+                .unwrap()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn concurrent_saves_publish_complete_settings_and_remove_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for concurrency in 1..=8 {
+                let path = &path;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let settings = Settings {
+                        concurrency,
+                        ..Settings::default()
+                    };
+                    barrier.wait();
+                    ConfigStore::at(path).save(&settings).unwrap();
+                });
+            }
+        });
+        let loaded = ConfigStore::at(path).load().unwrap();
+        assert!((1..=8).contains(&loaded.concurrency));
+        assert!(loaded.validate().is_empty());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_save_removes_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("settings.toml");
+        std::fs::create_dir(&destination).unwrap();
+        assert!(
+            ConfigStore::at(destination)
+                .save(&Settings::default())
+                .is_err()
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

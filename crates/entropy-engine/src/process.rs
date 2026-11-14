@@ -27,8 +27,18 @@ const MAX_PROGRESS_LINE_BYTES: usize = 64 * 1024;
 const DEFAULT_WALL_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 #[cfg(unix)]
 const MAX_ADDRESS_SPACE_BYTES: libc::rlim_t = 16 * 1024 * 1024 * 1024;
-#[cfg(unix)]
-const MAX_OUTPUT_FILE_BYTES: libc::rlim_t = 64 * 1024 * 1024 * 1024;
+const MAX_OUTPUT_FILE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+pub(crate) fn private_tempdir(prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
 
 /// Specification for executing an engine process.
 #[derive(Debug, Clone)]
@@ -37,6 +47,7 @@ pub struct ProcessSpec {
     pub args: Vec<OsString>,
     pub cwd: Option<PathBuf>,
     pub wall_timeout: Duration,
+    pub output_file_limit: u64,
 }
 
 impl ProcessSpec {
@@ -47,6 +58,7 @@ impl ProcessSpec {
             args: args.into_iter().map(Into::into).collect(),
             cwd: None,
             wall_timeout: DEFAULT_WALL_TIMEOUT,
+            output_file_limit: MAX_OUTPUT_FILE_BYTES,
         }
     }
 
@@ -71,6 +83,12 @@ impl ProcessSpec {
     /// Override the wall-clock deadline for this operation.
     pub fn wall_timeout(mut self, timeout: Duration) -> Self {
         self.wall_timeout = timeout;
+        self
+    }
+
+    /// Bound each output file while the engine writes it.
+    pub fn output_file_limit(mut self, bytes: u64) -> Self {
+        self.output_file_limit = bytes.min(MAX_OUTPUT_FILE_BYTES);
         self
     }
 }
@@ -101,6 +119,7 @@ impl ProcessOutput {
 }
 
 /// Runner for child processes spawned from bundled engines.
+#[derive(Debug)]
 pub struct ProcessRunner {
     bundle: Arc<EngineBundle>,
 }
@@ -114,6 +133,38 @@ impl ProcessRunner {
     /// Access the underlying engine bundle.
     pub fn bundle(&self) -> &EngineBundle {
         &self.bundle
+    }
+
+    /// Execute from synchronous backend code using the same process policy.
+    pub fn run_blocking(
+        &self,
+        spec: ProcessSpec,
+        cancellation: CancellationToken,
+        progress: Option<tokio::sync::mpsc::Sender<JobProgress>>,
+    ) -> Result<ProcessOutput, EngineError> {
+        static RUNTIME: std::sync::LazyLock<Result<tokio::runtime::Runtime, std::io::Error>> =
+            std::sync::LazyLock::new(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .thread_name("entropy-process-io")
+                    .enable_all()
+                    .build()
+            });
+        let runtime = RUNTIME.as_ref().map_err(|error| {
+            EngineError::Io(std::io::Error::new(error.kind(), error.to_string()))
+        })?;
+        let execute = || runtime.block_on(self.run(spec, cancellation, progress));
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(execute)
+            }
+            Ok(_) => std::thread::scope(|scope| {
+                scope.spawn(execute).join().map_err(|_| {
+                    EngineError::Io(std::io::Error::other("process execution thread panicked"))
+                })?
+            }),
+            Err(_) => execute(),
+        }
     }
 
     /// Execute the process specification under security invariants.
@@ -133,10 +184,14 @@ impl ProcessRunner {
         }
 
         // 2. Setup temporary directory for safe TMPDIR cleanup
-        let temp_dir = tempfile::TempDir::new().map_err(EngineError::Io)?;
+        let temp_dir = private_tempdir("entropy-process-").map_err(EngineError::Io)?;
 
         // 3. Configure command with direct argument vector (no shell)
         let mut cmd = tokio::process::Command::new(exe_path);
+        if spec.engine == EngineKind::Ghostscript {
+            // Disable cwd resource lookup before Ghostscript parses any input.
+            cmd.args(["-P-", "-dSAFER"]);
+        }
         cmd.args(&spec.args);
 
         // 4. Clear environment and inject only safe minimal variables
@@ -145,38 +200,90 @@ impl ProcessRunner {
         cmd.env("LANG", "C.UTF-8");
         cmd.env("TZ", "UTC");
 
-        // Companion libraries path
-        let lib_dir = self.bundle.install_root().join("lib");
-        let eng_libs_dir = lib_dir.join("engine-libraries");
-        let ld_path = format!("{}:{}", lib_dir.display(), eng_libs_dir.display());
-        cmd.env("LD_LIBRARY_PATH", ld_path);
-        cmd.env("TMPDIR", temp_dir.path());
-        if spec.engine == EngineKind::Ghostscript {
-            let ghostscript_share = self.bundle.install_root().join("share/ghostscript");
-            let gs_lib = format!(
-                "{}:{}",
-                ghostscript_share.join("Resource").display(),
-                ghostscript_share.join("iccprofiles").display()
+        // Only directories of verified companion files participate in lookup.
+        let mut library_dirs = self
+            .bundle
+            .library_paths()
+            .filter_map(|path| path.parent())
+            .collect::<Vec<_>>();
+        library_dirs.sort_unstable();
+        library_dirs.dedup();
+        if !library_dirs.is_empty() {
+            cmd.env(
+                "LD_LIBRARY_PATH",
+                std::env::join_paths(library_dirs).map_err(|error| {
+                    EngineError::ManifestInvalid {
+                        path: self.bundle.install_root().to_path_buf(),
+                        reason: format!("invalid library search directory: {error}"),
+                    }
+                })?,
             );
-            cmd.env("GS_LIB", gs_lib);
         }
-
-        if let Some(cwd) = &spec.cwd {
-            cmd.current_dir(cwd);
+        cmd.env(
+            "LIBHEIF_PLUGIN_PATH",
+            self.bundle.install_root().join("lib/heif/plugins"),
+        );
+        cmd.env("TMPDIR", temp_dir.path());
+        cmd.env("HOME", temp_dir.path());
+        cmd.env("XDG_CACHE_HOME", temp_dir.path().join("cache"));
+        cmd.env("XDG_CONFIG_HOME", temp_dir.path().join("config"));
+        cmd.env("XDG_DATA_HOME", temp_dir.path().join("data"));
+        cmd.env("OMP_NUM_THREADS", "2");
+        cmd.env("OPENBLAS_NUM_THREADS", "2");
+        cmd.env("RAYON_NUM_THREADS", "2");
+        if spec.engine == EngineKind::Ghostscript {
+            let share = self.bundle.install_root().join("share/ghostscript");
+            cmd.env(
+                "GS_LIB",
+                std::env::join_paths([
+                    share.join("Resource/Init"),
+                    share.join("Resource"),
+                    share.join("Resource/Font"),
+                    share.join("iccprofiles"),
+                ])
+                .map_err(|error| EngineError::Io(std::io::Error::other(error)))?,
+            );
+            cmd.env("GS_FONTPATH", share.join("Resource/Font"));
         }
+        if spec.engine == EngineKind::LibreOffice {
+            let program = self
+                .bundle
+                .install_root()
+                .join("engines/libreoffice/program");
+            let fonts = self.bundle.install_root().join("share/entropy/fonts");
+            let mut bootstrap = OsString::from("vnd.sun.star.pathname:");
+            bootstrap.push(program.join("fundamentalrc"));
+            cmd.env("URE_BOOTSTRAP", bootstrap);
+            cmd.env("SAL_USE_VCLPLUGIN", "svp");
+            cmd.env("SAL_DISABLE_OPENCL", "1");
+            cmd.env("FONTCONFIG_FILE", fonts.join("fonts.conf"));
+            cmd.env("FONTCONFIG_PATH", fonts);
+        }
+        cmd.current_dir(spec.cwd.as_deref().unwrap_or_else(|| temp_dir.path()));
 
-        // 5. Isolate the process group and apply hard resource ceilings.
+        cmd.kill_on_drop(true);
+        // 5. Isolate the process group and apply operation-specific hard ceilings.
+        #[cfg(unix)]
+        let file_limit = spec.output_file_limit.min(MAX_OUTPUT_FILE_BYTES) as libc::rlim_t;
+        #[cfg(unix)]
+        let cpu_limit = spec
+            .wall_timeout
+            .as_secs()
+            .saturating_add(1)
+            .min(DEFAULT_WALL_TIMEOUT.as_secs())
+            .max(1) as libc::rlim_t;
         #[cfg(unix)]
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
                 for (resource, limit) in [
                     (libc::RLIMIT_AS, MAX_ADDRESS_SPACE_BYTES),
-                    (libc::RLIMIT_FSIZE, MAX_OUTPUT_FILE_BYTES),
+                    (libc::RLIMIT_FSIZE, file_limit),
                     (libc::RLIMIT_NOFILE, 512),
-                    (libc::RLIMIT_CPU, DEFAULT_WALL_TIMEOUT.as_secs()),
+                    (libc::RLIMIT_CPU, cpu_limit),
+                    (libc::RLIMIT_CORE, 0),
                 ] {
                     let limits = libc::rlimit {
                         rlim_cur: limit,
@@ -186,6 +293,7 @@ impl ProcessRunner {
                         return Err(std::io::Error::last_os_error());
                     }
                 }
+                restrict_processing_network()?;
                 Ok(())
             });
         }
@@ -203,6 +311,7 @@ impl ProcessRunner {
             })?;
 
         let pid = child.id().map(|p| p as i32);
+        let mut process_group_guard = ProcessGroupGuard(pid);
 
         let stdout_pipe = child.stdout.take().expect("piped stdout");
         let stderr_pipe = child.stderr.take().expect("piped stderr");
@@ -211,71 +320,178 @@ impl ProcessRunner {
         let is_ffmpeg = spec.engine == EngineKind::Ffmpeg;
         let progress_for_reader = progress.clone();
 
-        let stdout_task = tokio::spawn(drain_process_output(
-            stdout_pipe,
-            is_ffmpeg,
-            progress_for_reader,
-        ));
-        let stderr_task = tokio::spawn(drain_process_output(stderr_pipe, is_ffmpeg, progress));
+        let readers = async {
+            tokio::join!(
+                drain_process_output(stdout_pipe, is_ffmpeg, progress_for_reader),
+                drain_process_output(stderr_pipe, is_ffmpeg, progress),
+            )
+        };
+        tokio::pin!(readers);
 
-        // 8. Wait for completion, cancellation, or the wall-clock deadline.
-        tokio::select! {
-            _ = cancellation.cancelled() => {
-                terminate_process(&mut child, pid).await;
-                stdout_task.abort();
-                stderr_task.abort();
-                Err(EngineError::ProcessCancelled)
-            }
-            _ = tokio::time::sleep(spec.wall_timeout) => {
-                terminate_process(&mut child, pid).await;
-                stdout_task.abort();
-                stderr_task.abort();
-                Err(EngineError::ProcessLimitExceeded { limit: "wall-clock" })
-            }
-            status_res = child.wait() => {
-                let status = status_res.map_err(EngineError::Io)?;
-                let stdout = stdout_task.await.unwrap_or_default();
-                let stderr = stderr_task.await.unwrap_or_default();
-
+        // Output readers stay in this future: aborting it closes their pipes immediately.
+        // The group guard also runs on abortion/runtime shutdown, without needing Tokio.
+        let result = {
+            let execution = async {
+                let wait = async {
+                    let status = child.wait().await;
+                    // Close descendant-held pipes once the leader exits.
+                    kill_process_group(pid);
+                    status
+                };
+                let (status, (stdout, stderr)) = tokio::join!(wait, &mut readers);
+                let status = status.map_err(EngineError::Io)?;
                 if !status.success() {
                     return Err(EngineError::ProcessFailed {
                         status,
                         stderr: String::from_utf8_lossy(&stderr).into_owned(),
                     });
                 }
-
                 Ok(ProcessOutput {
                     status,
                     stdout,
                     stderr,
                 })
+            };
+            tokio::pin!(execution);
+            tokio::select! {
+                _ = cancellation.cancelled() => {
+                    kill_process_group(pid);
+                    Err(EngineError::ProcessCancelled)
+                }
+                _ = tokio::time::sleep(spec.wall_timeout) => {
+                    kill_process_group(pid);
+                    Err(EngineError::ProcessLimitExceeded { limit: "wall-clock" })
+                }
+                result = &mut execution => result,
             }
+        };
+        // The execution future's mutable child borrow has ended. Reap the leader
+        // before returning cancellation/timeout (drop remains the abort fallback).
+        if matches!(
+            result,
+            Err(EngineError::ProcessCancelled | EngineError::ProcessLimitExceeded { .. })
+        ) {
+            let _ = child.wait().await;
+        }
+        process_group_guard.0 = None;
+        result
+    }
+}
+
+/// A synchronous fallback is essential: an aborted future cannot await cleanup.
+pub(crate) struct ProcessGroupGuard(pub Option<i32>);
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        kill_process_group(self.0);
+    }
+}
+
+fn kill_process_group(pid: Option<i32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        // Kill descendants even when the group leader already exited.
+        unsafe {
+            libc::kill(-pid, libc::SIGTERM);
+            libc::kill(-pid, libc::SIGKILL);
         }
     }
 }
 
-async fn terminate_process(child: &mut tokio::process::Child, pid: Option<i32>) {
+/// Install hard limits before re-executing the isolated PDF parser worker.
+pub(crate) fn limit_pdf_worker(command: &mut std::process::Command) -> std::io::Result<()> {
     #[cfg(unix)]
-    if let Some(pid) = pid {
-        let process_group = -pid;
+    {
+        use std::os::unix::process::CommandExt;
         unsafe {
-            libc::kill(process_group, libc::SIGTERM);
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                for (resource, limit) in [
+                    (libc::RLIMIT_AS, 1024 * 1024 * 1024),
+                    (libc::RLIMIT_CPU, 30),
+                    (libc::RLIMIT_FSIZE, 512 * 1024 * 1024),
+                    (libc::RLIMIT_CORE, 0),
+                ] {
+                    let limits = libc::rlimit {
+                        rlim_cur: limit,
+                        rlim_max: limit,
+                    };
+                    if libc::setrlimit(resource, &limits) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                restrict_processing_network()?;
+                Ok(())
+            });
         }
-        let grace = tokio::time::sleep(Duration::from_millis(300));
-        tokio::pin!(grace);
-        tokio::select! {
-            _ = child.wait() => return,
-            _ = &mut grace => {}
-        }
-        unsafe {
-            libc::kill(process_group, libc::SIGKILL);
-        }
-        let _ = child.wait().await;
-        return;
+        Ok(())
     }
+    #[cfg(not(unix))]
+    {
+        let _ = command;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "PDF worker resource limits require Unix",
+        ))
+    }
+}
 
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+/// Processing children may use local IPC, never IP sockets or io_uring bypasses.
+/// This is not a filesystem sandbox. The filter survives engine helper execs.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn restrict_processing_network() -> std::io::Result<()> {
+    const LOAD: u16 = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
+    const EQ: u16 = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
+    const GE: u16 = (libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K) as u16;
+    const RET: u16 = (libc::BPF_RET | libc::BPF_K) as u16;
+    const fn instruction(code: u16, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
+        libc::sock_filter { code, jt, jf, k }
+    }
+    let filter = [
+        instruction(LOAD, 0, 0, 4),         // seccomp_data.arch
+        instruction(EQ, 1, 0, 0xc000_003e), // AUDIT_ARCH_X86_64
+        instruction(RET, 0, 0, libc::SECCOMP_RET_KILL_PROCESS),
+        instruction(LOAD, 0, 0, 0),         // seccomp_data.nr
+        instruction(GE, 0, 1, 0x4000_0000), // Reject the x32 syscall ABI.
+        instruction(RET, 0, 0, libc::SECCOMP_RET_KILL_PROCESS),
+        instruction(EQ, 0, 1, libc::SYS_io_uring_setup as u32),
+        instruction(RET, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        instruction(EQ, 1, 0, libc::SYS_socket as u32),
+        instruction(EQ, 0, 3, libc::SYS_socketpair as u32),
+        instruction(LOAD, 0, 0, 16), // seccomp_data.args[0], socket domain
+        instruction(EQ, 1, 0, libc::AF_UNIX as u32),
+        instruction(RET, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        instruction(RET, 0, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_ptr().cast_mut(),
+    };
+    unsafe {
+        // Do not leak a GUI/desktop socket into the engine's descriptor table.
+        if libc::syscall(
+            libc::SYS_close_range,
+            3u32,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        ) == -1
+            || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1
+            || libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) == -1
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn restrict_processing_network() -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "processing network confinement requires Linux x86-64",
+    ))
 }
 
 async fn drain_process_output<R>(
@@ -473,103 +689,70 @@ impl FfmpegProgressTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bundle::Sha256;
-    use std::fs;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
+    use crate::bundle::test_fixture::NativeBundle;
     use std::path::Path;
-    use tempfile::tempdir;
-
-    fn make_test_executable(path: &Path, script: &str) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(path, script).unwrap();
-        #[cfg(unix)]
-        {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
-
-    fn setup_dummy_bundle(root: &Path, engine_kind: &str, script: &str) -> Arc<EngineBundle> {
-        let bin_rel = format!("engines/{engine_kind}");
-        let bin_path = root.join(&bin_rel);
-        make_test_executable(&bin_path, script);
-        let sha = Sha256::digest_hex(script.as_bytes());
-
-        let manifest_dir = root.join("share/entropy");
-        fs::create_dir_all(&manifest_dir).unwrap();
-
-        let manifest_json = format!(
-            r#"{{
-                "schema_version": 1,
-                "engines": {{
-                    "{engine_kind}": {{
-                        "path": "{bin_rel}",
-                        "version": "1.0",
-                        "sha256": "{sha}",
-                        "executable": true
-                    }}
-                }}
-            }}"#
-        );
-        fs::write(manifest_dir.join("engine-manifest.json"), manifest_json).unwrap();
-        Arc::new(EngineBundle::open(root).unwrap())
-    }
 
     #[tokio::test]
     async fn test_process_runner_sets_minimal_env_and_no_path() {
-        let temp = tempdir().unwrap();
-        // Script that prints PATH and LC_ALL to stdout
-        let script = "#!/bin/sh\necho PATH=$PATH\necho LC_ALL=$LC_ALL\n";
-        let bundle = setup_dummy_bundle(temp.path(), "ffmpeg", script);
-
-        let runner = ProcessRunner::new(bundle);
-        let spec = ProcessSpec::new(EngineKind::Ffmpeg, Vec::<String>::new());
-        let token = CancellationToken::new();
-
-        let output = runner.run(spec, token, None).await.unwrap();
+        let fixture = NativeBundle::new(EngineKind::Ffmpeg, Path::new("/usr/bin/env"));
+        let runner = ProcessRunner::new(Arc::new(fixture.open()));
+        let literal = "ENTROPY_LITERAL=$(touch should-not-exist); 'quoted' *";
+        let output = runner
+            .run(
+                ProcessSpec::new(EngineKind::Ffmpeg, [literal]),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
         let stdout = output.stdout_string_lossy();
-
-        // PATH must be empty because env_clear was called and PATH was never injected
-        assert!(stdout.contains("PATH="));
-        assert!(!stdout.contains("PATH=/usr/bin"));
-        assert!(stdout.contains("LC_ALL=C.UTF-8"));
+        let variables: std::collections::HashMap<_, _> = stdout
+            .lines()
+            .map(|line| line.split_once('=').expect("env emits name=value"))
+            .collect();
+        assert!(!variables.contains_key("PATH"));
+        assert!(!variables.contains_key("LD_PRELOAD"));
+        assert!(!variables.contains_key("PYTHONPATH"));
+        assert!(!variables.contains_key("DBUS_SESSION_BUS_ADDRESS"));
+        assert_eq!(variables.get("LC_ALL"), Some(&"C.UTF-8"));
+        assert_eq!(
+            variables.get("ENTROPY_LITERAL"),
+            Some(&literal.split_once('=').unwrap().1)
+        );
+        assert_eq!(variables.get("HOME"), variables.get("TMPDIR"));
+        let temporary = variables.get("TMPDIR").unwrap();
+        assert!(
+            !Path::new(temporary).exists(),
+            "private process directory must be removed"
+        );
     }
 
     #[tokio::test]
-    async fn test_process_runner_cancellation_terminates_group() {
-        let temp = tempdir().unwrap();
-        // Script that sleeps for a long time
-        let script = "#!/bin/sh\nsleep 60\n";
-        let bundle = setup_dummy_bundle(temp.path(), "ffmpeg", script);
-
-        let runner = ProcessRunner::new(bundle);
-        let spec = ProcessSpec::new(EngineKind::Ffmpeg, Vec::<String>::new());
+    async fn test_process_runner_cancellation_terminates_child() {
+        let fixture = NativeBundle::new(EngineKind::Ffmpeg, Path::new("/usr/bin/sleep"));
+        let runner = ProcessRunner::new(Arc::new(fixture.open()));
         let token = CancellationToken::new();
-
         let token_clone = token.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let cancel = async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
             token_clone.cancel();
-        });
-
+        };
         let start = std::time::Instant::now();
-        let result = runner.run(spec, token, None).await;
-        let elapsed = start.elapsed();
-
+        let (result, ()) = tokio::join!(
+            runner.run(ProcessSpec::new(EngineKind::Ffmpeg, ["60"]), token, None),
+            cancel,
+        );
         assert!(matches!(result, Err(EngineError::ProcessCancelled)));
-        assert!(elapsed < std::time::Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test]
     async fn process_runner_enforces_wall_deadline() {
-        let temp = tempdir().unwrap();
-        let script = "#!/bin/sh\nwhile :; do :; done\n";
-        let bundle = setup_dummy_bundle(temp.path(), "ffmpeg", script);
-        let runner = ProcessRunner::new(bundle);
-        let spec = ProcessSpec::new(EngineKind::Ffmpeg, Vec::<String>::new())
-            .wall_timeout(Duration::from_millis(50));
+        let fixture = NativeBundle::new(EngineKind::Ffmpeg, Path::new("/usr/bin/sleep"));
+        let runner = ProcessRunner::new(Arc::new(fixture.open()));
+        let spec =
+            ProcessSpec::new(EngineKind::Ffmpeg, ["60"]).wall_timeout(Duration::from_millis(50));
+        let start = std::time::Instant::now();
         let result = runner.run(spec, CancellationToken::new(), None).await;
         assert!(matches!(
             result,
@@ -577,6 +760,199 @@ mod tests {
                 limit: "wall-clock"
             })
         ));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn oversized_pipes_are_drained_without_unbounded_capture_or_progress_lines() {
+        use tokio::io::AsyncWriteExt;
+        let (mut stdout, stdout_reader) = tokio::io::duplex(4096);
+        let (mut stderr, stderr_reader) = tokio::io::duplex(4096);
+        let (progress, mut updates) = tokio::sync::mpsc::channel(16);
+        let write = async move {
+            let chunk = [b'x'; 8192];
+            for _ in 0..(MAX_PROCESS_OUTPUT_BYTES / chunk.len() + 8) {
+                stdout.write_all(&chunk).await.unwrap();
+                stderr.write_all(&chunk).await.unwrap();
+            }
+            stdout
+                .write_all(b"\nframe=42\nprogress=end\n")
+                .await
+                .unwrap();
+            stderr.write_all(b"\n").await.unwrap();
+        };
+        let read = async {
+            tokio::join!(
+                drain_process_output(stdout_reader, true, Some(progress)),
+                drain_process_output(stderr_reader, false, None),
+            )
+        };
+        let ((), (captured_out, captured_err)) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(write, read) })
+                .await
+                .expect("bounded pipes must keep draining after capture fills");
+        assert_eq!(captured_out, vec![b'x'; MAX_PROCESS_OUTPUT_BYTES]);
+        assert_eq!(captured_err, vec![b'x'; MAX_PROCESS_OUTPUT_BYTES]);
+        let mut finished = false;
+        while let Some(update) = updates.recv().await {
+            finished |= update.fraction == 1.0;
+        }
+        assert!(
+            finished,
+            "valid progress after an oversized line must still be parsed"
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn network_filter_denies_ip_and_uring_but_allows_local_ipc_in_isolated_child() {
+        // Fork isolates irreversible seccomp restrictions from the test harness.
+        // The child uses only async-signal-safe libc calls after fork.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            let mut exit_code = 0;
+            if restrict_processing_network().is_err() {
+                unsafe { libc::_exit(10) };
+            }
+            for domain in [libc::AF_INET, libc::AF_INET6, libc::AF_NETLINK] {
+                let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
+                if fd >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+                    exit_code = 11;
+                }
+                if fd >= 0 {
+                    unsafe { libc::close(fd) };
+                }
+                let mut pair = [-1; 2];
+                let result =
+                    unsafe { libc::socketpair(domain, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) };
+                if result != -1
+                    || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+                {
+                    exit_code = 12;
+                }
+                if result == 0 {
+                    unsafe {
+                        libc::close(pair[0]);
+                        libc::close(pair[1]);
+                    }
+                }
+            }
+            let mut pair = [-1; 2];
+            if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) }
+                != 0
+            {
+                exit_code = 13;
+            } else {
+                unsafe {
+                    libc::close(pair[0]);
+                    libc::close(pair[1]);
+                }
+            }
+            let result = unsafe {
+                libc::syscall(
+                    libc::SYS_io_uring_setup,
+                    1u32,
+                    std::ptr::null_mut::<libc::c_void>(),
+                )
+            };
+            if result != -1 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+                exit_code = 14;
+            }
+            unsafe { libc::_exit(exit_code) };
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert!(
+            libc::WIFEXITED(status),
+            "isolated network child status: {status}"
+        );
+        assert_eq!(libc::WEXITSTATUS(status), 0);
+        // The parent remains unrestricted and can still create local sockets.
+        std::os::unix::net::UnixStream::pair().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_group_guard_kills_term_ignoring_descendants() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let mut pipe = [-1; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        let reader = unsafe { OwnedFd::from_raw_fd(pipe[0]) };
+        let writer = unsafe { OwnedFd::from_raw_fd(pipe[1]) };
+        let leader = unsafe { libc::fork() };
+        assert!(leader >= 0);
+        if leader == 0 {
+            unsafe {
+                libc::close(reader.as_raw_fd());
+                if libc::setsid() < 0 {
+                    libc::_exit(20);
+                }
+                let descendant = libc::fork();
+                if descendant < 0 {
+                    libc::_exit(21);
+                }
+                if descendant == 0 {
+                    libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                    let pid = libc::getpid();
+                    libc::write(
+                        writer.as_raw_fd(),
+                        std::ptr::from_ref(&pid).cast(),
+                        size_of::<i32>(),
+                    );
+                }
+                libc::close(writer.as_raw_fd());
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        drop(writer);
+        let guard = ProcessGroupGuard(Some(leader));
+        let mut ready = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(
+            unsafe { libc::poll(&mut ready, 1, 2000) },
+            1,
+            "descendant must signal readiness"
+        );
+        let mut descendant = 0i32;
+        assert_eq!(
+            unsafe {
+                libc::read(
+                    reader.as_raw_fd(),
+                    std::ptr::from_mut(&mut descendant).cast(),
+                    size_of::<i32>(),
+                )
+            },
+            size_of::<i32>() as isize,
+        );
+        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, descendant, 0) };
+        assert!(
+            pidfd >= 0,
+            "descendant must be alive before group cancellation"
+        );
+        let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd as i32) };
+        drop(guard);
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(leader, &mut status, 0) }, leader);
+        assert!(libc::WIFSIGNALED(status));
+        let mut exited = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(
+            unsafe { libc::poll(&mut exited, 1, 2000) },
+            1,
+            "SIGKILL must reach the TERM-ignoring descendant"
+        );
     }
 
     #[test]

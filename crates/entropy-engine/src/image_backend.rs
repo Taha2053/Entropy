@@ -18,6 +18,7 @@
 //!   `JobProgress` reporting.
 //! - **No Fake Outputs**: `Inspect` returns diagnostic result metadata without creating dummy files.
 use std::borrow::Cow;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -25,7 +26,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::bundle::{EngineBundle, EngineKind};
-use crate::process::ProcessRunner;
+use crate::process::{ProcessRunner, ProcessSpec};
+use tokio_util::sync::CancellationToken;
 
 use entropy_core::capabilities::OperationId;
 use entropy_core::detection::{FileKind, detect_file};
@@ -37,7 +39,7 @@ use entropy_core::jobs::{
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{PixelType, Resizer};
 use image::{
-    DynamicImage, GrayAlphaImage, GrayImage, ImageEncoder, ImageFormat, ImageReader, Limits,
+    DynamicImage, GrayAlphaImage, GrayImage, ImageDecoder, ImageFormat, ImageReader, Limits,
     RgbImage, RgbaImage,
 };
 use oxipng::{Options as OxipngOptions, StripChunks as OxipngStripChunks};
@@ -61,6 +63,41 @@ pub const MAX_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Maximum encoded input accepted by whole-file codec paths (512 MiB).
 pub const MAX_ENCODED_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
+
+pub(crate) fn checked_image_bytes(
+    width: u32,
+    height: u32,
+    bytes_per_pixel: u64,
+) -> Result<u64, JobError> {
+    let bytes = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(bytes_per_pixel));
+    if width == 0
+        || height == 0
+        || width > MAX_IMAGE_DIMENSION
+        || height > MAX_IMAGE_DIMENSION
+        || bytes.is_none_or(|bytes| bytes > MAX_ALLOC_BYTES)
+    {
+        return Err(JobError::ValidationFailed {
+            message: format!("image dimensions/allocation exceed safety bounds: {width}x{height}"),
+        });
+    }
+    Ok(bytes.unwrap())
+}
+
+fn check_cancelled(cancellation: &CancellationToken) -> Result<(), JobError> {
+    if cancellation.is_cancelled() {
+        Err(JobError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn require_runner(runner: Option<&ProcessRunner>) -> Result<&ProcessRunner, JobError> {
+    runner.ok_or_else(|| JobError::EngineFailed {
+        message: "this codec requires the verified private engine bundle".into(),
+    })
+}
 
 // ---------------------------------------------------------------------------
 // ImageBackend
@@ -92,6 +129,11 @@ impl ImageBackend {
         }
     }
 
+    /// Access the underlying process runner.
+    pub fn runner(&self) -> Option<&ProcessRunner> {
+        self.runner.as_deref()
+    }
+
     /// Execute `Inspect` operation without creating output files.
     async fn execute_inspect(
         &self,
@@ -119,7 +161,12 @@ impl ImageBackend {
             }
 
             let input_clone = input_path.clone();
-            let res = tokio::task::spawn_blocking(move || inspect_single_image(&input_clone)).await;
+            let runner = self.runner.clone();
+            let cancellation = context.cancellation.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                inspect_single_image(&input_clone, runner.as_deref(), &cancellation)
+            })
+            .await;
 
             let file_name = input_path
                 .file_name()
@@ -278,6 +325,7 @@ impl Backend for ImageBackend {
             let options_clone = request.options.clone();
             let operation = request.operation;
             let runner_clone = self.runner.clone();
+            let cancellation = context.cancellation.clone();
 
             // Run blocking CPU image operations safely on the threadpool
             let res = tokio::task::spawn_blocking(move || {
@@ -287,6 +335,7 @@ impl Backend for ImageBackend {
                     &options_clone,
                     &output_spec_clone,
                     runner_clone.as_deref(),
+                    &cancellation,
                 )
             })
             .await;
@@ -395,7 +444,9 @@ fn process_single_image(
     options: &OperationOptions,
     output_spec: &OutputSpec,
     runner: Option<&ProcessRunner>,
+    cancellation: &CancellationToken,
 ) -> Result<PathBuf, JobError> {
+    check_cancelled(cancellation)?;
     if !input.exists() {
         return Err(JobError::InputNotFound {
             path: input.to_path_buf(),
@@ -430,8 +481,8 @@ fn process_single_image(
             (fmt, Some(ext), opts.quality, false)
         }
         (OperationId::Compress, OperationOptions::Compress(opts)) => {
-            let input_fmt = detect_input_format(input)?;
-            let ext = image_format_extension(input_fmt);
+            let input_fmt = detect_input_target(input)?;
+            let ext = image_target_extension(input_fmt);
             let q = match opts.mode {
                 CompressionMode::Lossless => None,
                 CompressionMode::Lossy { quality } => {
@@ -440,29 +491,33 @@ fn process_single_image(
                             message: format!("quality must be 1-100, got {quality}"),
                         });
                     }
-                    if !matches!(input_fmt, ImageFormat::Jpeg | ImageFormat::Avif) {
-                        return Err(JobError::EngineFailed {
-                            message: format!(
-                                "lossy compression is only supported for JPEG and AVIF, not {input_fmt:?}"
-                            ),
+                    if !matches!(
+                        input_fmt,
+                        ImageTarget::Heic
+                            | ImageTarget::Raster(
+                                ImageFormat::Jpeg | ImageFormat::Avif | ImageFormat::WebP
+                            )
+                    ) {
+                        return Err(JobError::InvalidRequest {
+                            message: "lossy compression requires JPEG, WebP, AVIF or HEIC".into(),
                         });
                     }
                     Some(quality)
                 }
             };
-            (ImageTarget::Raster(input_fmt), Some(ext), q, false)
+            (input_fmt, Some(ext), q, false)
         }
         (OperationId::Resize, OperationOptions::Resize(_))
         | (OperationId::Crop, OperationOptions::Crop(_))
         | (OperationId::Rotate, OperationOptions::Rotate(_)) => {
-            let input_fmt = detect_input_format(input)?;
-            let ext = image_format_extension(input_fmt);
-            (ImageTarget::Raster(input_fmt), Some(ext), None, false)
+            let input_fmt = detect_input_target(input)?;
+            let ext = image_target_extension(input_fmt);
+            (input_fmt, Some(ext), None, false)
         }
         (OperationId::RemoveMetadata, OperationOptions::RemoveMetadata) => {
-            let input_fmt = detect_input_format(input)?;
-            let ext = image_format_extension(input_fmt);
-            (ImageTarget::Raster(input_fmt), Some(ext), None, true)
+            let input_fmt = detect_input_target(input)?;
+            let ext = image_target_extension(input_fmt);
+            (input_fmt, Some(ext), None, true)
         }
         _ => {
             return Err(JobError::EngineFailed {
@@ -484,7 +539,40 @@ fn process_single_image(
     .map_err(JobError::from)?;
 
     // 4. Staged processing
-    if target_format == ImageTarget::Raster(ImageFormat::Png)
+    check_cancelled(cancellation)?;
+    let lossless = matches!(
+        options,
+        OperationOptions::Compress(CompressOptions {
+            mode: CompressionMode::Lossless
+        })
+    );
+    if target_format == ImageTarget::Raster(ImageFormat::Jpeg)
+        && (lossless || matches!(operation, OperationId::Rotate | OperationId::RemoveMetadata))
+    {
+        // Coefficients and EXIF orientation are retained together. jpegtran
+        // refuses non-perfect MCU rotations instead of silently trimming pixels.
+        load_image_with_limits(input, runner, cancellation)?;
+        transform_jpeg(
+            input,
+            tx.staging_path(),
+            options,
+            require_runner(runner)?,
+            cancellation,
+        )?;
+    } else if target_format == ImageTarget::Raster(ImageFormat::WebP)
+        && matches!(
+            operation,
+            OperationId::Compress | OperationId::RemoveMetadata
+        )
+    {
+        recompress_webp(
+            input,
+            tx.staging_path(),
+            quality,
+            strip_metadata,
+            cancellation,
+        )?;
+    } else if target_format == ImageTarget::Raster(ImageFormat::Png)
         && matches!(
             options,
             OperationOptions::Compress(CompressOptions {
@@ -502,7 +590,8 @@ fn process_single_image(
         })?;
     } else {
         // Load image under decoded-pixel defense
-        let img = load_image_with_limits(input, runner)?;
+        let img = load_image_with_limits(input, runner, cancellation)?;
+        check_cancelled(cancellation)?;
 
         // Execute operation transform
         let processed_img = match (operation, options) {
@@ -519,123 +608,606 @@ fn process_single_image(
             (OperationId::RemoveMetadata, _) => img,
             _ => unreachable!(),
         };
+        check_cancelled(cancellation)?;
 
         // Write transformed pixels to hidden sibling staging path
         match target_format {
             ImageTarget::Raster(fmt) => {
-                write_image_to_staging(
-                    &processed_img,
-                    fmt,
-                    quality,
-                    strip_metadata,
-                    tx.staging_path(),
-                )?;
+                if fmt == ImageFormat::Avif {
+                    let rgba = processed_img.to_rgba8();
+                    crate::heif::encode_heic_file(
+                        require_runner(runner)?,
+                        crate::heif::HeifEncoding {
+                            format: crate::heif::HeifFormat::Avif,
+                            compression: if quality.is_none() && operation != OperationId::Convert {
+                                CompressionMode::Lossless
+                            } else {
+                                CompressionMode::Lossy {
+                                    quality: quality.unwrap_or(80),
+                                }
+                            },
+                        },
+                        rgba.as_raw(),
+                        rgba.width(),
+                        rgba.height(),
+                        tx.staging_path(),
+                        cancellation,
+                    )?;
+                } else {
+                    write_image_to_staging(
+                        &processed_img,
+                        fmt,
+                        quality,
+                        strip_metadata,
+                        tx.staging_path(),
+                    )?;
+                }
             }
             ImageTarget::Heic => {
                 let rgba = processed_img.to_rgba8();
                 let q = quality.unwrap_or(80).clamp(1, 100);
                 crate::heif::encode_heic_file(
+                    require_runner(runner)?,
+                    crate::heif::HeifEncoding {
+                        format: crate::heif::HeifFormat::Heic,
+                        compression: if quality.is_none() && operation != OperationId::Convert {
+                            CompressionMode::Lossless
+                        } else {
+                            CompressionMode::Lossy { quality: q }
+                        },
+                    },
                     rgba.as_raw(),
                     rgba.width(),
                     rgba.height(),
-                    q,
                     tx.staging_path(),
+                    cancellation,
                 )?;
             }
         }
     }
 
     // 5. Reopen staged output file, validate dimensions/format, and commit transaction
+    check_cancelled(cancellation)?;
     let validator = ImageValidator {
         expected_target: target_format,
+        runner,
+        cancellation,
     };
+    check_cancelled(cancellation)?;
     let published_path = tx.commit(&validator).map_err(JobError::from)?;
     Ok(published_path)
+}
+
+fn transform_jpeg(
+    input: &Path,
+    dest: &Path,
+    options: &OperationOptions,
+    runner: &ProcessRunner,
+    cancellation: &CancellationToken,
+) -> Result<(), JobError> {
+    check_cancelled(cancellation)?;
+    let mut args = Vec::new();
+    match options {
+        OperationOptions::Rotate(rotate_opts) => {
+            let angle_str = match rotate_opts.angle {
+                RotateAngle::Cw90 => "90",
+                RotateAngle::Rotate180 => "180",
+                RotateAngle::Ccw90 => "270",
+            };
+            args.push(OsString::from("-copy"));
+            args.push(OsString::from("all"));
+            args.push(OsString::from("-perfect"));
+            args.push(OsString::from("-rotate"));
+            args.push(OsString::from(angle_str));
+        }
+        OperationOptions::Crop(crop_opts) => {
+            let crop_arg = format!(
+                "{}x{}+{}+{}",
+                crop_opts.width, crop_opts.height, crop_opts.x, crop_opts.y
+            );
+            args.push(OsString::from("-copy"));
+            args.push(OsString::from("all"));
+            args.push(OsString::from("-crop"));
+            args.push(OsString::from(crop_arg));
+        }
+        OperationOptions::RemoveMetadata => {
+            args.push(OsString::from("-copy"));
+            args.push(OsString::from("none"));
+        }
+        OperationOptions::Compress(compress_opts) => {
+            args.push(OsString::from("-copy"));
+            args.push(OsString::from("all"));
+            if matches!(compress_opts.mode, CompressionMode::Lossless) {
+                args.push(OsString::from("-optimize"));
+            }
+        }
+        _ => {
+            args.push(OsString::from("-copy"));
+            args.push(OsString::from("all"));
+        }
+    }
+
+    args.push(OsString::from("-outfile"));
+    args.push(dest.as_os_str().to_os_string());
+    args.push(input.as_os_str().to_os_string());
+
+    let spec =
+        ProcessSpec::new(EngineKind::Jpegtran, args).output_file_limit(MAX_ENCODED_IMAGE_BYTES);
+    let perfect_rotate = matches!(options, OperationOptions::Rotate(_));
+    runner
+        .run_blocking(spec, cancellation.clone(), None)
+        .map_err(|error| {
+            if cancellation.is_cancelled() {
+                JobError::Cancelled
+            } else if perfect_rotate {
+                // -perfect fails only when edge blocks are partial iMCUs; rotating
+                // would drop or misplace edge pixels, so refuse with a typed error.
+                JobError::ValidationFailed {
+                    message: format!(
+                        "JPEG dimensions are not whole MCU blocks; lossless rotation \
+                         would trim edge pixels ({error})"
+                    ),
+                }
+            } else {
+                JobError::from(error)
+            }
+        })?;
+    check_cancelled(cancellation)?;
+    Ok(())
+}
+
+struct WebpDecoder(*mut libwebp_sys::WebPAnimDecoder);
+
+impl Drop for WebpDecoder {
+    fn drop(&mut self) {
+        unsafe { libwebp_sys::WebPAnimDecoderDelete(self.0) };
+    }
+}
+
+struct WebpMux(*mut libwebp_sys::WebPMux);
+
+impl Drop for WebpMux {
+    fn drop(&mut self) {
+        unsafe { libwebp_sys::WebPMuxDelete(self.0) };
+    }
+}
+
+struct WebpPicture(libwebp_sys::WebPPicture);
+
+impl Drop for WebpPicture {
+    fn drop(&mut self) {
+        unsafe { libwebp_sys::WebPPictureFree(&mut self.0) };
+    }
+}
+
+struct WebpData(libwebp_sys::WebPData);
+
+impl Drop for WebpData {
+    fn drop(&mut self) {
+        unsafe { libwebp_sys::WebPFree(self.0.bytes.cast_mut().cast()) };
+    }
+}
+
+fn invalid_webp(message: &str) -> JobError {
+    JobError::ValidationFailed {
+        message: message.into(),
+    }
+}
+
+struct WebpLayout<'a> {
+    width: u32,
+    height: u32,
+    durations: Vec<i32>,
+    animation: Option<libwebp_sys::WebPMuxAnimParams>,
+    metadata: Vec<([u8; 4], &'a [u8])>,
+}
+
+fn webp_features(data: &[u8]) -> Result<(u32, u32), JobError> {
+    let mut features = unsafe { std::mem::zeroed::<libwebp_sys::WebPBitstreamFeatures>() };
+    // Header parsing only: unlike WebPAnimDecoderNew this allocates no canvas.
+    if unsafe {
+        libwebp_sys::WebPGetFeaturesInternal(
+            data.as_ptr(),
+            data.len(),
+            &mut features,
+            libwebp_sys::WEBP_DECODER_ABI_VERSION as i32,
+        )
+    } != libwebp_sys::VP8StatusCode::VP8_STATUS_OK
+    {
+        return Err(invalid_webp("invalid WebP bitstream header"));
+    }
+    let width = u32::try_from(features.width).map_err(|_| invalid_webp("invalid WebP width"))?;
+    let height = u32::try_from(features.height).map_err(|_| invalid_webp("invalid WebP height"))?;
+    checked_image_bytes(width, height, 4)?;
+    Ok((width, height))
+}
+
+fn webp_layout(data: &[u8]) -> Result<WebpLayout<'_>, JobError> {
+    if data.len() < 12
+        || data.len() as u64 > MAX_ENCODED_IMAGE_BYTES
+        || &data[..4] != b"RIFF"
+        || &data[8..12] != b"WEBP"
+        || u64::from(u32::from_le_bytes(data[4..8].try_into().unwrap())) + 8 != data.len() as u64
+    {
+        return Err(invalid_webp("invalid or oversized WebP container"));
+    }
+    let (width, height) = webp_features(data)?;
+    let mut layout = WebpLayout {
+        width,
+        height,
+        durations: Vec::new(),
+        animation: None,
+        metadata: Vec::new(),
+    };
+    let mut offset = 12usize;
+    let mut chunks = 0;
+    let mut total_duration = 0i32;
+    while offset < data.len() {
+        chunks += 1;
+        if chunks > 65_536 || data.len() - offset < 8 {
+            return Err(invalid_webp("WebP chunk count/header exceeds bounds"));
+        }
+        let id: [u8; 4] = data[offset..offset + 4].try_into().unwrap();
+        let size = u32::from_le_bytes(data[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        let start = offset + 8;
+        let end = start
+            .checked_add(size)
+            .filter(|end| *end <= data.len())
+            .ok_or_else(|| invalid_webp("truncated WebP chunk"))?;
+        let chunk = &data[start..end];
+        match &id {
+            b"ANIM" => {
+                if chunk.len() != 6 || layout.animation.is_some() {
+                    return Err(invalid_webp(
+                        "invalid or duplicate WebP animation parameters",
+                    ));
+                }
+                layout.animation = Some(libwebp_sys::WebPMuxAnimParams {
+                    bgcolor: u32::from_le_bytes(chunk[..4].try_into().unwrap()),
+                    loop_count: i32::from(u16::from_le_bytes(chunk[4..6].try_into().unwrap())),
+                });
+            }
+            b"ANMF" => {
+                if chunk.len() < 16
+                    || layout.animation.is_none()
+                    || layout.durations.len() == 10_000
+                {
+                    return Err(invalid_webp("invalid WebP animation frame/count"));
+                }
+                let uint24 = |bytes: &[u8]| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]);
+                let x = uint24(&chunk[..3]) * 2;
+                let y = uint24(&chunk[3..6]) * 2;
+                let w = uint24(&chunk[6..9]) + 1;
+                let h = uint24(&chunk[9..12]) + 1;
+                if x.checked_add(w).is_none_or(|end| end > width)
+                    || y.checked_add(h).is_none_or(|end| end > height)
+                    || webp_features(&chunk[16..])? != (w, h)
+                {
+                    return Err(invalid_webp(
+                        "WebP frame exceeds canvas or bitstream dimensions",
+                    ));
+                }
+                let duration = uint24(&chunk[12..15]) as i32;
+                total_duration = total_duration
+                    .checked_add(duration)
+                    .ok_or_else(|| invalid_webp("WebP duration exceeds timestamp bounds"))?;
+                layout.durations.push(duration);
+                let frames = layout.durations.len() as u64;
+                if u64::from(width) * u64::from(height) * frames > MAX_DECODED_PIXELS
+                    || checked_image_bytes(width, height, 4)? * frames > MAX_ALLOC_BYTES
+                {
+                    return Err(invalid_webp(
+                        "WebP aggregate decoded frames exceed safety bounds",
+                    ));
+                }
+            }
+            b"ICCP" | b"EXIF" | b"XMP " => {
+                if layout.metadata.iter().any(|(existing, _)| existing == &id) {
+                    return Err(invalid_webp("duplicate WebP metadata chunk"));
+                }
+                layout.metadata.push((id, chunk));
+            }
+            _ => {}
+        }
+        offset = end
+            .checked_add(size & 1)
+            .filter(|end| *end <= data.len())
+            .ok_or_else(|| invalid_webp("missing WebP chunk padding"))?;
+    }
+    if layout.animation.is_some() != !layout.durations.is_empty() {
+        return Err(invalid_webp("WebP animation parameters/frame mismatch"));
+    }
+    Ok(layout)
+}
+
+struct WebpWriter<'a> {
+    bytes: Vec<u8>,
+    limit: usize,
+    cancellation: &'a CancellationToken,
+}
+
+// libwebp calls these synchronously while WebpWriter and the token are alive.
+// No callback may unwind through C; allocation failure is returned to the codec.
+unsafe extern "C" fn write_webp_bytes(
+    data: *const u8,
+    size: usize,
+    picture: *const libwebp_sys::WebPPicture,
+) -> i32 {
+    let writer = unsafe { &mut *((*picture).custom_ptr.cast::<WebpWriter<'_>>()) };
+    if writer.cancellation.is_cancelled()
+        || writer
+            .bytes
+            .len()
+            .checked_add(size)
+            .is_none_or(|end| end > writer.limit)
+        || writer.bytes.try_reserve(size).is_err()
+    {
+        return 0;
+    }
+    if size != 0 {
+        writer
+            .bytes
+            .extend_from_slice(unsafe { std::slice::from_raw_parts(data, size) });
+    }
+    1
+}
+
+unsafe extern "C" fn webp_progress(_percent: i32, picture: *const libwebp_sys::WebPPicture) -> i32 {
+    let token = unsafe { &*((*picture).user_data.cast::<CancellationToken>()) };
+    i32::from(!token.is_cancelled())
+}
+
+fn encode_webp_frame(
+    rgba: *const u8,
+    width: u32,
+    height: u32,
+    quality: Option<u8>,
+    limit: usize,
+    cancellation: &CancellationToken,
+) -> Result<Vec<u8>, JobError> {
+    check_cancelled(cancellation)?;
+    checked_image_bytes(width, height, 4)?;
+    let mut config = unsafe { std::mem::zeroed::<libwebp_sys::WebPConfig>() };
+    if unsafe {
+        libwebp_sys::WebPConfigInitInternal(
+            &mut config,
+            libwebp_sys::WebPPreset::WEBP_PRESET_DEFAULT,
+            f32::from(quality.unwrap_or(75)),
+            libwebp_sys::WEBP_ENCODER_ABI_VERSION as i32,
+        )
+    } == 0
+    {
+        return Err(invalid_webp("WebP encoder ABI initialization failed"));
+    }
+    config.lossless = i32::from(quality.is_none());
+    // Do not discard RGB under fully transparent pixels, even in lossless mode.
+    config.exact = 1;
+    config.alpha_quality = 100;
+    if unsafe { libwebp_sys::WebPValidateConfig(&config) } == 0 {
+        return Err(invalid_webp("invalid WebP encoding quality/configuration"));
+    }
+    let mut pic = unsafe { std::mem::zeroed::<libwebp_sys::WebPPicture>() };
+    if unsafe {
+        libwebp_sys::WebPPictureInitInternal(&mut pic, libwebp_sys::WEBP_ENCODER_ABI_VERSION as i32)
+    } == 0
+    {
+        return Err(invalid_webp("WebP picture ABI initialization failed"));
+    }
+    let mut pic = WebpPicture(pic);
+    pic.0.width = width as i32;
+    pic.0.height = height as i32;
+    // Import directly to ARGB: the default YUV420 import destroys lossless RGB.
+    pic.0.use_argb = 1;
+    let mut writer = WebpWriter {
+        bytes: Vec::new(),
+        limit,
+        cancellation,
+    };
+    pic.0.writer = Some(write_webp_bytes);
+    pic.0.custom_ptr = std::ptr::from_mut(&mut writer).cast();
+    pic.0.progress_hook = Some(webp_progress);
+    pic.0.user_data = std::ptr::from_ref(cancellation).cast_mut().cast();
+    if unsafe { libwebp_sys::WebPPictureImportRGBA(&mut pic.0, rgba, width as i32 * 4) } == 0 {
+        return Err(invalid_webp("failed to import WebP RGBA pixels"));
+    }
+    let encoded = unsafe { libwebp_sys::WebPEncode(&config, &mut pic.0) };
+    check_cancelled(cancellation)?;
+    if encoded == 0 {
+        return Err(JobError::EngineFailed {
+            message: format!("WebP frame encoding failed: {:?}", pic.0.error_code),
+        });
+    }
+    Ok(writer.bytes)
+}
+
+fn mux_ok(result: libwebp_sys::WebPMuxError) -> Result<(), JobError> {
+    if result == libwebp_sys::WebPMuxError::WEBP_MUX_OK {
+        Ok(())
+    } else {
+        Err(JobError::EngineFailed {
+            message: format!("WebP mux failed: {result:?}"),
+        })
+    }
+}
+
+fn recompress_webp(
+    input: &Path,
+    dest: &Path,
+    quality: Option<u8>,
+    strip_metadata: bool,
+    cancellation: &CancellationToken,
+) -> Result<(), JobError> {
+    check_cancelled(cancellation)?;
+    // Bound the read itself, not only a metadata check before a racing fs::read.
+    let mut data = Vec::new();
+    fs::File::open(input)
+        .and_then(|file| {
+            file.take(MAX_ENCODED_IMAGE_BYTES + 1)
+                .read_to_end(&mut data)
+        })
+        .map_err(|error| JobError::EngineFailed {
+            message: error.to_string(),
+        })?;
+    let layout = webp_layout(&data)?;
+    check_cancelled(cancellation)?;
+    let source = libwebp_sys::WebPData {
+        bytes: data.as_ptr(),
+        size: data.len(),
+    };
+    let mut options = unsafe { std::mem::zeroed::<libwebp_sys::WebPAnimDecoderOptions>() };
+    if unsafe {
+        libwebp_sys::WebPAnimDecoderOptionsInitInternal(
+            &mut options,
+            libwebp_sys::WEBP_DEMUX_ABI_VERSION as i32,
+        )
+    } == 0
+    {
+        return Err(invalid_webp("WebP decoder ABI initialization failed"));
+    }
+    options.color_mode = libwebp_sys::WEBP_CSP_MODE::MODE_RGBA;
+    let decoder = unsafe {
+        libwebp_sys::WebPAnimDecoderNewInternal(
+            &source,
+            &options,
+            libwebp_sys::WEBP_DEMUX_ABI_VERSION as i32,
+        )
+    };
+    if decoder.is_null() {
+        return Err(invalid_webp("failed to create WebP animation decoder"));
+    }
+    let decoder = WebpDecoder(decoder);
+    let mut info = unsafe { std::mem::zeroed::<libwebp_sys::WebPAnimInfo>() };
+    let frame_count = layout.durations.len().max(1);
+    if unsafe { libwebp_sys::WebPAnimDecoderGetInfo(decoder.0, &mut info) } == 0
+        || (info.canvas_width, info.canvas_height) != (layout.width, layout.height)
+        || info.frame_count as usize != frame_count
+    {
+        return Err(invalid_webp(
+            "WebP decoded canvas/frame count differs from preflight",
+        ));
+    }
+    let mux = unsafe { libwebp_sys::WebPNewInternal(libwebp_sys::WEBP_MUX_ABI_VERSION as i32) };
+    if mux.is_null() {
+        return Err(invalid_webp("failed to allocate WebP mux"));
+    }
+    let mux = WebpMux(mux);
+    mux_ok(unsafe {
+        libwebp_sys::WebPMuxSetCanvasSize(mux.0, layout.width as i32, layout.height as i32)
+    })?;
+    if let Some(animation) = &layout.animation {
+        mux_ok(unsafe { libwebp_sys::WebPMuxSetAnimationParams(mux.0, animation) })?;
+    }
+    let mut encoded_bytes = 0usize;
+    if !strip_metadata {
+        for (id, chunk) in &layout.metadata {
+            let chunk_data = libwebp_sys::WebPData {
+                bytes: chunk.as_ptr(),
+                size: chunk.len(),
+            };
+            mux_ok(unsafe {
+                libwebp_sys::WebPMuxSetChunk(mux.0, id.as_ptr().cast(), &chunk_data, 1)
+            })?;
+            encoded_bytes += chunk.len();
+        }
+    }
+    let mut previous_end = 0i32;
+    for frame in 0..frame_count {
+        check_cancelled(cancellation)?;
+        let mut rgba = std::ptr::null_mut();
+        let mut end = 0;
+        if unsafe { libwebp_sys::WebPAnimDecoderHasMoreFrames(decoder.0) } == 0
+            || unsafe { libwebp_sys::WebPAnimDecoderGetNext(decoder.0, &mut rgba, &mut end) } == 0
+            || rgba.is_null()
+        {
+            return Err(invalid_webp("WebP source frame decoding failed"));
+        }
+        if let Some(duration) = layout.durations.get(frame)
+            && end.checked_sub(previous_end) != Some(*duration)
+        {
+            return Err(invalid_webp(
+                "WebP decoded frame timing differs from source",
+            ));
+        }
+        // Reserve container overhead before encoding, and bound every write.
+        encoded_bytes = encoded_bytes
+            .checked_add(32)
+            .filter(|bytes| *bytes <= MAX_ENCODED_IMAGE_BYTES as usize - 64)
+            .ok_or_else(|| invalid_webp("WebP encoded animation exceeds size limit"))?;
+        let encoded = encode_webp_frame(
+            rgba,
+            layout.width,
+            layout.height,
+            quality,
+            MAX_ENCODED_IMAGE_BYTES as usize - 64 - encoded_bytes,
+            cancellation,
+        )?;
+        encoded_bytes += encoded.len();
+        let bitstream = libwebp_sys::WebPData {
+            bytes: encoded.as_ptr(),
+            size: encoded.len(),
+        };
+        if layout.animation.is_some() {
+            // Mux full composited frames explicitly. WebPAnimEncoder may merge
+            // identical frames or drop zero-duration frames; that is not an
+            // exact sequence-preserving recompression. Duration is end-start,
+            // with the first frame starting at zero and the actual final end.
+            let frame_info = libwebp_sys::WebPMuxFrameInfo {
+                bitstream,
+                x_offset: 0,
+                y_offset: 0,
+                duration: end - previous_end,
+                id: libwebp_sys::WebPChunkId::WEBP_CHUNK_ANMF,
+                dispose_method: libwebp_sys::WebPMuxAnimDispose::WEBP_MUX_DISPOSE_NONE,
+                blend_method: libwebp_sys::WebPMuxAnimBlend::WEBP_MUX_NO_BLEND,
+                pad: [0],
+            };
+            mux_ok(unsafe { libwebp_sys::WebPMuxPushFrame(mux.0, &frame_info, 1) })?;
+        } else {
+            mux_ok(unsafe { libwebp_sys::WebPMuxSetImage(mux.0, &bitstream, 1) })?;
+        }
+        previous_end = end;
+    }
+    if unsafe { libwebp_sys::WebPAnimDecoderHasMoreFrames(decoder.0) } != 0 {
+        return Err(invalid_webp(
+            "WebP decoder produced unexpected extra frames",
+        ));
+    }
+    check_cancelled(cancellation)?;
+    let mut assembled = WebpData(libwebp_sys::WebPData {
+        bytes: std::ptr::null(),
+        size: 0,
+    });
+    mux_ok(unsafe { libwebp_sys::WebPMuxAssemble(mux.0, &mut assembled.0) })?;
+    if assembled.0.bytes.is_null()
+        || assembled.0.size == 0
+        || assembled.0.size as u64 > MAX_ENCODED_IMAGE_BYTES
+    {
+        return Err(invalid_webp("invalid WebP mux output size"));
+    }
+    check_cancelled(cancellation)?;
+    let bytes = unsafe { std::slice::from_raw_parts(assembled.0.bytes, assembled.0.size) };
+    fs::write(dest, bytes).map_err(|error| JobError::EngineFailed {
+        message: format!("failed to write recompressed WebP: {error}"),
+    })?;
+    check_cancelled(cancellation)
 }
 
 // ---------------------------------------------------------------------------
 // Image Inspection
 // ---------------------------------------------------------------------------
 
-fn parse_avif_dimensions(data: &[u8]) -> Option<(u32, u32)> {
-    let ispe_tag = b"ispe";
-    let pos = data.windows(4).position(|w| w == ispe_tag)?;
-    if data.len() < pos + 16 {
-        return None;
-    }
-    let w_bytes: [u8; 4] = data[pos + 8..pos + 12].try_into().ok()?;
-    let h_bytes: [u8; 4] = data[pos + 12..pos + 16].try_into().ok()?;
-    let width = u32::from_be_bytes(w_bytes);
-    let height = u32::from_be_bytes(h_bytes);
-    if width > 0 && height > 0 {
-        Some((width, height))
+fn inspect_single_image(
+    path: &Path,
+    runner: Option<&ProcessRunner>,
+    cancellation: &CancellationToken,
+) -> Result<(u32, u32, String), JobError> {
+    let img = load_image_with_limits(path, runner, cancellation)?;
+    let format = if is_svg_file(path) {
+        "SVG".into()
     } else {
-        None
-    }
-}
-
-fn inspect_single_image(path: &Path) -> Result<(u32, u32, ImageFormat), JobError> {
-    if !path.exists() {
-        return Err(JobError::InputNotFound {
-            path: path.to_path_buf(),
-        });
-    }
-    let encoded_bytes = fs::metadata(path)
-        .map_err(|error| JobError::EngineFailed {
-            message: format!("failed to inspect {}: {error}", path.display()),
-        })?
-        .len();
-    if encoded_bytes > MAX_ENCODED_IMAGE_BYTES {
-        return Err(JobError::InvalidRequest {
-            message: format!(
-                "encoded image exceeds the {} MiB safety limit",
-                MAX_ENCODED_IMAGE_BYTES / (1024 * 1024)
-            ),
-        });
-    }
-
-    let mut reader = ImageReader::open(path).map_err(|e| JobError::EngineFailed {
-        message: format!("failed to open {}: {e}", path.display()),
-    })?;
-    reader = reader
-        .with_guessed_format()
-        .map_err(|e| JobError::EngineFailed {
-            message: format!("failed to detect format of {}: {e}", path.display()),
-        })?;
-
-    let format = reader.format().ok_or_else(|| JobError::EngineFailed {
-        message: format!("unknown format for {}", path.display()),
-    })?;
-
-    if format == ImageFormat::Avif {
-        let bytes = fs::read(path).map_err(|e| JobError::EngineFailed {
-            message: format!("failed to read AVIF file {}: {e}", path.display()),
-        })?;
-        let (w, h) = parse_avif_dimensions(&bytes).ok_or_else(|| JobError::EngineFailed {
-            message: format!("failed to parse AVIF dimensions for {}", path.display()),
-        })?;
-        return Ok((w, h, format));
-    }
-
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_ALLOC_BYTES);
-    reader.limits(limits);
-
-    let (w, h) = reader
-        .into_dimensions()
-        .map_err(|e| JobError::EngineFailed {
-            message: format!("failed to read dimensions of {}: {e}", path.display()),
-        })?;
-
-    if w == 0 || h == 0 {
-        return Err(JobError::ValidationFailed {
-            message: format!("image {} has zero dimensions: {}x{}", path.display(), w, h),
-        });
-    }
-
-    Ok((w, h, format))
+        format!("{:?}", detect_input_target(path)?)
+    };
+    Ok((img.width(), img.height(), format))
 }
 
 // ---------------------------------------------------------------------------
@@ -686,121 +1258,121 @@ fn is_heic_file(path: &Path) -> bool {
 pub fn load_image_with_limits(
     path: &Path,
     runner: Option<&ProcessRunner>,
+    cancellation: &CancellationToken,
 ) -> Result<DynamicImage, JobError> {
+    check_cancelled(cancellation)?;
+    let encoded_bytes = fs::metadata(path)
+        .map_err(|error| JobError::EngineFailed {
+            message: error.to_string(),
+        })?
+        .len();
+    if encoded_bytes > MAX_ENCODED_IMAGE_BYTES {
+        return Err(JobError::ValidationFailed {
+            message: "encoded image exceeds safety limit".into(),
+        });
+    }
     if is_svg_file(path) {
-        return load_svg_image(path, runner);
+        return load_svg_image(path);
     }
-
-    if is_heic_file(path) {
-        if let Ok(img) = crate::heif::decode_heic_file(path) {
-            return Ok(img);
-        }
-        if let Some(runner) = runner {
-            return load_image_via_ffmpeg(path, runner);
-        }
+    if is_heic_file(path) || detect_input_format(path).ok() == Some(ImageFormat::Avif) {
+        return crate::heif::decode_heic_file(require_runner(runner)?, path, cancellation);
     }
-
-    let mut reader = ImageReader::open(path).map_err(|e| JobError::EngineFailed {
-        message: format!("failed to open image {}: {e}", path.display()),
-    })?;
-    reader = reader
-        .with_guessed_format()
-        .map_err(|e| JobError::EngineFailed {
-            message: format!("failed to identify format of {}: {e}", path.display()),
+    let reader = ImageReader::open(path)
+        .and_then(|reader| reader.with_guessed_format())
+        .map_err(|error| JobError::EngineFailed {
+            message: format!("image open: {error}"),
         })?;
+    let image = decode_oriented(reader)?;
+    check_cancelled(cancellation)?;
+    Ok(image)
+}
 
+pub(crate) fn image_limits() -> Limits {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
     limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
     limits.max_alloc = Some(MAX_ALLOC_BYTES);
-    reader.limits(limits);
+    limits
+}
 
-    let img = reader.decode().map_err(|e| JobError::EngineFailed {
-        message: format!("failed to decode image {}: {e}", path.display()),
+fn decode_oriented<R: std::io::BufRead + std::io::Seek>(
+    mut reader: ImageReader<R>,
+) -> Result<DynamicImage, JobError> {
+    reader.limits(image_limits());
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|error| JobError::EngineFailed {
+            message: format!("image decoder: {error}"),
+        })?;
+    let (width, height) = decoder.dimensions();
+    checked_image_bytes(
+        width,
+        height,
+        u64::from(decoder.color_type().bytes_per_pixel()).max(4),
+    )?;
+    let orientation = decoder
+        .orientation()
+        .map_err(|error| JobError::EngineFailed {
+            message: format!("image orientation: {error}"),
+        })?;
+    let mut img = DynamicImage::from_decoder(decoder).map_err(|error| JobError::EngineFailed {
+        message: format!("image decode: {error}"),
     })?;
-
-    if img.width() == 0 || img.height() == 0 {
-        return Err(JobError::ValidationFailed {
-            message: format!(
-                "image {} has zero dimensions: {}x{}",
-                path.display(),
-                img.width(),
-                img.height()
-            ),
-        });
-    }
-
-    if (img.width() as u64) * (img.height() as u64) > MAX_DECODED_PIXELS {
-        return Err(JobError::ValidationFailed {
-            message: format!(
-                "image {} exceeds max decoded pixel count of {MAX_DECODED_PIXELS}: {}x{}",
-                path.display(),
-                img.width(),
-                img.height()
-            ),
-        });
-    }
-
+    img.apply_orientation(orientation);
     Ok(img)
 }
 
-fn load_svg_image(path: &Path, runner: Option<&ProcessRunner>) -> Result<DynamicImage, JobError> {
-    if let Some(runner) = runner {
-        load_image_via_ffmpeg(path, runner)
-    } else {
-        for candidate in [
-            "/home/taha/.local/share/entropy/app/usr/engines/ffmpeg",
-            "/tmp/entropy-native-engine-stage/ffmpeg",
-            "dist-native/io.entropy.Entropy.AppDir/usr/engines/ffmpeg",
-        ] {
-            if Path::new(candidate).is_file() {
-                return load_image_via_ffmpeg_path(path, Path::new(candidate));
-            }
-        }
-        Err(JobError::EngineFailed {
-            message: format!(
-                "SVG rasterization requires bundled ffmpeg engine (not available for {})",
-                path.display()
-            ),
-        })
-    }
-}
-
-fn load_image_via_ffmpeg(path: &Path, runner: &ProcessRunner) -> Result<DynamicImage, JobError> {
-    let ffmpeg_path =
-        runner
-            .bundle()
-            .path(EngineKind::Ffmpeg)
-            .map_err(|e| JobError::EngineFailed {
-                message: format!("failed to resolve bundled ffmpeg: {e}"),
-            })?;
-    load_image_via_ffmpeg_path(path, ffmpeg_path)
-}
-
-fn load_image_via_ffmpeg_path(path: &Path, ffmpeg_path: &Path) -> Result<DynamicImage, JobError> {
-    let mut cmd = std::process::Command::new(ffmpeg_path);
-    cmd.args(["-v", "error", "-i"])
-        .arg(path)
-        .args(["-f", "image2pipe", "-vcodec", "png", "-"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-
-    let output = cmd.output().map_err(|e| JobError::EngineFailed {
-        message: format!(
-            "failed to execute bundled ffmpeg for {}: {e}",
-            path.display()
-        ),
+fn load_svg_image(path: &Path) -> Result<DynamicImage, JobError> {
+    let bytes = fs::read(path).map_err(|error| JobError::EngineFailed {
+        message: error.to_string(),
     })?;
-
-    if !output.status.success() || output.stdout.is_empty() {
-        return Err(JobError::EngineFailed {
-            message: format!("ffmpeg image decode failed for {}", path.display()),
-        });
+    let mut options = resvg::usvg::Options::default();
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    // Embedded raster resources are preflighted before resvg can allocate them.
+    let default_data = resvg::usvg::ImageHrefResolver::default_data_resolver();
+    options.image_href_resolver.resolve_data = Box::new(move |mime, data, options| {
+        if mime != "image/svg+xml" {
+            let reader = ImageReader::new(Cursor::new(data.as_slice()))
+                .with_guessed_format()
+                .ok()?;
+            let decoder = reader.into_decoder().ok()?;
+            let (w, h) = decoder.dimensions();
+            checked_image_bytes(w, h, 4).ok()?;
+        }
+        default_data(mime, data, options)
+    });
+    let tree =
+        resvg::usvg::Tree::from_data(&bytes, &options).map_err(|error| JobError::EngineFailed {
+            message: format!("SVG parse: {error}"),
+        })?;
+    let size = tree.size().to_int_size();
+    checked_image_bytes(size.width(), size.height(), 4)?;
+    let mut pixmap =
+        resvg::tiny_skia::Pixmap::new(size.width(), size.height()).ok_or_else(|| {
+            JobError::EngineFailed {
+                message: "SVG raster allocation failed".into(),
+            }
+        })?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::identity(),
+        &mut pixmap.as_mut(),
+    );
+    // tiny-skia stores premultiplied RGBA; image-rs expects straight alpha.
+    for pixel in pixmap.data_mut().chunks_exact_mut(4) {
+        let alpha = u32::from(pixel[3]);
+        for channel in &mut pixel[..3] {
+            *channel = (u32::from(*channel) * 255 + alpha / 2)
+                .checked_div(alpha)
+                .unwrap_or(0)
+                .min(255) as u8;
+        }
     }
-
-    image::load_from_memory(&output.stdout).map_err(|e| JobError::EngineFailed {
-        message: format!("failed to decode rasterized image stream: {e}"),
-    })
+    RgbaImage::from_raw(size.width(), size.height(), pixmap.take())
+        .map(DynamicImage::ImageRgba8)
+        .ok_or_else(|| JobError::EngineFailed {
+            message: "SVG raster buffer mismatch".into(),
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -870,14 +1442,7 @@ fn compute_resize_dimensions(
         (None, None, _) => unreachable!(),
     };
 
-    if (target_w as u64) * (target_h as u64) > MAX_DECODED_PIXELS {
-        return Err(JobError::ValidationFailed {
-            message: format!(
-                "resized dimensions {}x{} exceed maximum pixel limit {MAX_DECODED_PIXELS}",
-                target_w, target_h
-            ),
-        });
-    }
+    checked_image_bytes(target_w, target_h, 4)?;
 
     Ok((target_w, target_h))
 }
@@ -890,6 +1455,11 @@ fn resize_image(
     target_w: u32,
     target_h: u32,
 ) -> Result<DynamicImage, JobError> {
+    checked_image_bytes(
+        target_w,
+        target_h,
+        u64::from(src.color().bytes_per_pixel()).max(4),
+    )?;
     if src.width() == target_w && src.height() == target_h {
         return Ok(src.clone());
     }
@@ -1031,40 +1601,15 @@ fn write_image_to_staging(
                 message: format!("failed to flush JPEG staging file: {e}"),
             })?;
         }
-        ImageFormat::Avif => {
-            let q = quality.unwrap_or(80).clamp(1, 100);
-            let file = fs::File::create(staging_path).map_err(|e| JobError::EngineFailed {
-                message: format!("failed to create staging file: {e}"),
-            })?;
-            let mut writer = BufWriter::new(file);
-            let encoder =
-                image::codecs::avif::AvifEncoder::new_with_speed_quality(&mut writer, 4, q);
-            let rgba = img.to_rgba8();
-            encoder
-                .write_image(
-                    rgba.as_raw(),
-                    rgba.width(),
-                    rgba.height(),
-                    image::ExtendedColorType::Rgba8,
-                )
-                .map_err(|e| JobError::EngineFailed {
-                    message: format!("AVIF encoding failed: {e}"),
-                })?;
-            writer.flush().map_err(|e| JobError::EngineFailed {
-                message: format!("failed to flush AVIF staging file: {e}"),
-            })?;
-        }
         ImageFormat::WebP => {
-            let file = fs::File::create(staging_path).map_err(|e| JobError::EngineFailed {
-                message: format!("failed to create staging file: {e}"),
-            })?;
-            let mut writer = BufWriter::new(file);
-            img.write_to(&mut writer, ImageFormat::WebP)
-                .map_err(|e| JobError::EngineFailed {
-                    message: format!("WebP encoding failed: {e}"),
-                })?;
-            writer.flush().map_err(|e| JobError::EngineFailed {
-                message: format!("failed to flush WebP staging file: {e}"),
+            let rgba = img.to_rgba8();
+            let encoder = webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height());
+            let encoded = match quality {
+                Some(q) => encoder.encode(f32::from(q)),
+                None => encoder.encode_lossless(),
+            };
+            fs::write(staging_path, &*encoded).map_err(|error| JobError::EngineFailed {
+                message: format!("WebP write: {error}"),
             })?;
         }
         ImageFormat::Tiff => {
@@ -1103,6 +1648,13 @@ fn write_image_to_staging(
 }
 
 fn optimize_png_data(data: &[u8], strip_metadata: bool) -> Result<Vec<u8>, JobError> {
+    let decoder = image::codecs::png::PngDecoder::with_limits(Cursor::new(data), image_limits())
+        .map_err(|error| JobError::ValidationFailed {
+            message: format!("PNG preflight: {error}"),
+        })?;
+    let (width, height) = decoder.dimensions();
+    // oxipng may retain both 16-bit filtered scanlines and decoded pixels.
+    checked_image_bytes(width, height, 16)?;
     let mut options = OxipngOptions::from_preset(2);
     if strip_metadata {
         options.strip = OxipngStripChunks::All;
@@ -1254,6 +1806,20 @@ fn convert_format_extension(format: ConvertFormat) -> &'static str {
     }
 }
 
+fn detect_input_target(path: &Path) -> Result<ImageTarget, JobError> {
+    if is_heic_file(path) {
+        return Ok(ImageTarget::Heic);
+    }
+    detect_input_format(path).map(ImageTarget::Raster)
+}
+
+fn image_target_extension(target: ImageTarget) -> &'static str {
+    match target {
+        ImageTarget::Heic => "heic",
+        ImageTarget::Raster(format) => image_format_extension(format),
+    }
+}
+
 fn detect_input_format(path: &Path) -> Result<ImageFormat, JobError> {
     if let Ok(reader) = ImageReader::open(path)
         && let Ok(guessed) = reader.with_guessed_format()
@@ -1295,111 +1861,32 @@ fn image_format_extension(format: ImageFormat) -> &'static str {
 // Image Validator (Reopen Staged Output)
 // ---------------------------------------------------------------------------
 
-struct ImageValidator {
+struct ImageValidator<'a> {
     expected_target: ImageTarget,
+    runner: Option<&'a ProcessRunner>,
+    cancellation: &'a CancellationToken,
 }
 
-impl OutputValidator for ImageValidator {
+impl OutputValidator for ImageValidator<'_> {
     fn validate(&self, staged_path: &Path) -> Result<(), EngineError> {
-        let meta = fs::symlink_metadata(staged_path).map_err(EngineError::Io)?;
-        if !meta.file_type().is_file() || meta.len() == 0 {
-            return Err(EngineError::ValidationFailed {
-                message: format!(
-                    "staged output is empty or not a regular file: {}",
-                    staged_path.display()
-                ),
-            });
-        }
-
-        match self.expected_target {
-            ImageTarget::Heic => {
-                let mut f = fs::File::open(staged_path).map_err(EngineError::Io)?;
-                let mut header = [0u8; 16];
-                let n = f.read(&mut header).map_err(EngineError::Io)?;
-                if n < 12 || &header[4..8] != b"ftyp" {
-                    return Err(EngineError::ValidationFailed {
-                        message: format!(
-                            "staged file {} is not a valid HEIC/ISOBMFF container",
-                            staged_path.display()
-                        ),
-                    });
-                }
-                Ok(())
+        let validate = || -> Result<(), JobError> {
+            check_cancelled(self.cancellation)?;
+            if detect_input_target(staged_path)? != self.expected_target {
+                return Err(JobError::ValidationFailed {
+                    message: "staged raster format mismatch".into(),
+                });
             }
-            ImageTarget::Raster(expected) => {
-                let mut reader = ImageReader::open(staged_path)
-                    .map_err(|e| EngineError::ValidationFailed {
-                        message: format!(
-                            "failed to open staged output {}: {}",
-                            staged_path.display(),
-                            e
-                        ),
-                    })?
-                    .with_guessed_format()
-                    .map_err(|e| EngineError::ValidationFailed {
-                        message: format!(
-                            "failed to detect format of staged output {}: {}",
-                            staged_path.display(),
-                            e
-                        ),
-                    })?;
-
-                let mut limits = Limits::default();
-                limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-                limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-                limits.max_alloc = Some(MAX_ALLOC_BYTES);
-                reader.limits(limits);
-
-                if let Some(detected) = reader.format()
-                    && detected != expected
-                {
-                    return Err(EngineError::ValidationFailed {
-                        message: format!(
-                            "staged output format mismatch for {}: expected {:?}, detected {:?}",
-                            staged_path.display(),
-                            expected,
-                            detected
-                        ),
-                    });
-                }
-                if expected == ImageFormat::Avif || reader.format() == Some(ImageFormat::Avif) {
-                    let bytes = fs::read(staged_path).map_err(EngineError::Io)?;
-                    let (w, h) = parse_avif_dimensions(&bytes).ok_or_else(|| {
-                        EngineError::ValidationFailed {
-                            message: format!(
-                                "failed to parse AVIF spatial extents for {}",
-                                staged_path.display()
-                            ),
-                        }
-                    })?;
-                    if w == 0 || h == 0 {
-                        return Err(EngineError::ValidationFailed {
-                            message: format!("staged AVIF output has zero dimensions: {w}x{h}"),
-                        });
-                    }
-                } else {
-                    let decoded = reader.decode().map_err(|e| EngineError::ValidationFailed {
-                        message: format!(
-                            "failed to decode staged output {}: {}",
-                            staged_path.display(),
-                            e
-                        ),
-                    })?;
-
-                    if decoded.width() == 0 || decoded.height() == 0 {
-                        return Err(EngineError::ValidationFailed {
-                            message: format!(
-                                "staged output {} has zero dimensions: {}x{}",
-                                staged_path.display(),
-                                decoded.width(),
-                                decoded.height()
-                            ),
-                        });
-                    }
-                }
-                Ok(())
-            }
-        }
+            let img = load_image_with_limits(staged_path, self.runner, self.cancellation)?;
+            checked_image_bytes(
+                img.width(),
+                img.height(),
+                u64::from(img.color().bytes_per_pixel()).max(4),
+            )?;
+            check_cancelled(self.cancellation)
+        };
+        validate().map_err(|error| EngineError::ValidationFailed {
+            message: format!("{error:?}"),
+        })
     }
 }
 
@@ -1501,7 +1988,6 @@ mod tests {
             (ConvertFormat::Png, ImageFormat::Png, "png"),
             (ConvertFormat::Jpeg, ImageFormat::Jpeg, "jpg"),
             (ConvertFormat::WebP, ImageFormat::WebP, "webp"),
-            (ConvertFormat::Avif, ImageFormat::Avif, "avif"),
             (ConvertFormat::Tiff, ImageFormat::Tiff, "tiff"),
             (ConvertFormat::Bmp, ImageFormat::Bmp, "bmp"),
         ];
@@ -1532,8 +2018,9 @@ mod tests {
             assert_eq!(
                 result.status,
                 JobStatus::Completed,
-                "failed converting to {:?}",
-                target_fmt
+                "failed converting to {:?}: {:?}",
+                target_fmt,
+                result.errors
             );
             assert_eq!(result.outputs.len(), 1);
             let out_file = &result.outputs[0];
@@ -1544,14 +2031,45 @@ mod tests {
                 .with_guessed_format()
                 .unwrap();
             assert_eq!(reader.format(), Some(expected_image_fmt));
-            let (w, h) = if expected_image_fmt == ImageFormat::Avif {
-                let bytes = fs::read(out_file).unwrap();
-                parse_avif_dimensions(&bytes).expect("valid AVIF dimensions")
-            } else {
-                reader.into_dimensions().unwrap()
-            };
+            let (w, h) = reader.into_dimensions().unwrap();
             assert_eq!((w, h), (12, 12));
         }
+    }
+
+    #[tokio::test]
+    async fn test_convert_to_avif_without_bundle_fails_with_engine_error() {
+        let temp = tempdir().unwrap();
+        let input = create_test_image(temp.path(), "source.png", ImageFormat::Png, 12, 12);
+        let out_dir = temp.path().join("out_avif");
+        fs::create_dir_all(&out_dir).unwrap();
+        let backend = ImageBackend::new();
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Convert,
+            inputs: vec![input],
+            output: OutputSpec {
+                location: OutputLocation::Directory(out_dir),
+                collision: CollisionPolicy::Fail,
+                naming: OutputNaming::default(),
+            },
+            options: OperationOptions::Convert(ConvertOptions {
+                format: ConvertFormat::Avif,
+                quality: Some(80),
+            }),
+        };
+        assert!(backend.supports(&req));
+        let (ctx, _rx) = make_test_context();
+        let result = backend.execute(req, ctx).await;
+        assert_eq!(result.status, JobStatus::Failed);
+        assert!(result.outputs.is_empty());
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| matches!(e, JobError::EngineFailed { .. })),
+            "expected EngineFailed, got {:?}",
+            result.errors
+        );
     }
 
     #[tokio::test]
@@ -2236,17 +2754,20 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires ENTROPY_IMAGE_TEST_BUNDLE pointing to a verified private bundle with heif-enc/heif-dec"]
     async fn test_convert_png_to_heic_and_heic_to_png() {
-        if !crate::heif::is_heif_supported() {
-            eprintln!("Skipping HEIC test: libheif not available on this platform");
-            return;
-        }
+        let root = std::env::var_os("ENTROPY_IMAGE_TEST_BUNDLE")
+            .expect("set ENTROPY_IMAGE_TEST_BUNDLE to the absolute verified bundle root");
+        let bundle = EngineBundle::open(root).expect("open verified engine bundle");
+        assert!(
+            crate::heif::is_heif_supported(&bundle),
+            "bundle must provide verified heif-enc and heif-dec"
+        );
+        let backend = ImageBackend::with_bundle(Arc::new(bundle));
         let temp = tempdir().unwrap();
         let input_png = create_test_image(temp.path(), "source.png", ImageFormat::Png, 16, 16);
         let out_dir = temp.path().join("out_heic");
         fs::create_dir_all(&out_dir).unwrap();
-
-        let backend = ImageBackend::new();
 
         // 1. PNG -> HEIC
         let req_heic = JobRequest {
@@ -2312,6 +2833,35 @@ mod tests {
         assert_eq!(reader.format(), Some(ImageFormat::Png));
         let (w, h) = reader.into_dimensions().unwrap();
         assert_eq!((w, h), (16, 16));
+
+        // 3. PNG -> AVIF via bundled heif-enc
+        let out_avif_dir = temp.path().join("out_avif");
+        fs::create_dir_all(&out_avif_dir).unwrap();
+        let req_avif = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Convert,
+            inputs: vec![input_png.clone()],
+            output: OutputSpec {
+                location: OutputLocation::Directory(out_avif_dir),
+                collision: CollisionPolicy::Fail,
+                naming: OutputNaming::default(),
+            },
+            options: OperationOptions::Convert(ConvertOptions {
+                format: ConvertFormat::Avif,
+                quality: Some(80),
+            }),
+        };
+        assert!(backend.supports(&req_avif));
+        let (ctx3, _rx3) = make_test_context();
+        let res3 = backend.execute(req_avif, ctx3).await;
+        assert_eq!(res3.status, JobStatus::Completed, "{:?}", res3.errors);
+        assert_eq!(res3.outputs.len(), 1);
+        let avif_file = &res3.outputs[0];
+        assert!(avif_file.to_string_lossy().ends_with(".avif"));
+        let bytes = fs::read(avif_file).unwrap();
+        assert!(bytes.len() >= 12);
+        assert_eq!(&bytes[4..8], b"ftyp");
+        assert_eq!(&bytes[8..12], b"avif");
     }
 
     #[tokio::test]

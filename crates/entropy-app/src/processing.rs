@@ -5,8 +5,8 @@
 //! # Architecture and Invariants
 //! - **Dedicated Worker Thread**: Owns a multi-threaded Tokio runtime running on
 //!   a named background thread (`entropy-processing-worker`).
-//! - **Non-Blocking UI Integration**: GTK polls a standard receiver on the main
-//!   thread via [`ProcessingService::try_recv`]. CPU usage remains zero while idle.
+//! - **Non-Blocking UI Integration**: GTK polls a bounded Tokio receiver on the
+//!   main thread via [`ProcessingService::try_recv`].
 //! - **Strict Thread Separation**: No GTK/GLib objects or handles cross thread
 //!   boundaries. The worker communicates purely via standard and Tokio channels.
 //! - **Verified Engine Bundle**: Engines are loaded strictly from an absolute
@@ -25,11 +25,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
+#[cfg(test)]
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use entropy_core::jobs::{JobError, JobId, JobProgress, JobRequest, JobResult, JobStatus};
 use entropy_engine::EngineError;
@@ -58,6 +59,8 @@ pub enum Command {
     Cancel(JobId),
     /// Cancel all currently active and pending jobs.
     CancelAll,
+    /// Apply a new execution limit without interrupting running jobs.
+    SetConcurrency(usize),
     /// Request snapshot of job execution history.
     RequestHistory,
     /// Clear all recorded job history.
@@ -119,9 +122,10 @@ impl std::error::Error for ProcessingError {}
 /// and an event receiver from which GTK can poll processing lifecycle events.
 pub struct ProcessingService {
     command_tx: tokio::sync::mpsc::Sender<Command>,
-    event_rx: Mutex<Receiver<Event>>,
+    event_rx: Mutex<tokio::sync::mpsc::Receiver<Event>>,
     worker_thread: Mutex<Option<JoinHandle<()>>>,
     initializing: Arc<AtomicBool>,
+    shutdown: CancellationToken,
 }
 
 impl ProcessingService {
@@ -146,6 +150,7 @@ impl ProcessingService {
         let install_root = install_root.to_path_buf();
         Ok(Self::spawn_worker_with(true, move || {
             let bundle = Arc::new(EngineBundle::open(&install_root)?);
+            BackendRegistry::require_engines(&bundle)?;
             let runner = Arc::new(ProcessRunner::new(Arc::clone(&bundle)));
             let mut registry = BackendRegistry::new();
             registry.register(ImageBackend::new_with_runner(Arc::clone(&runner)));
@@ -157,7 +162,7 @@ impl ProcessingService {
             );
             registry.register(entropy_engine::spreadsheet_backend::SpreadsheetBackend::new());
             registry.register(entropy_engine::subtitle_backend::SubtitleBackend::new());
-            registry.register(ArchiveBackend::new());
+            registry.register(ArchiveBackend::new_with_runner(Arc::clone(&runner)));
             registry.register(FileUtilitiesBackend::new());
             let scheduler = Arc::new(BoundedScheduler::new(concurrency, max_history));
             let backend: Arc<dyn Backend> = Arc::new(registry);
@@ -180,21 +185,44 @@ impl ProcessingService {
             + Send
             + 'static,
     {
+        Self::spawn_worker_with_event_capacity(initializing_now, factory, 1024)
+    }
+
+    fn spawn_worker_with_event_capacity<F>(
+        initializing_now: bool,
+        factory: F,
+        event_capacity: usize,
+    ) -> Self
+    where
+        F: FnOnce() -> Result<(Arc<BoundedScheduler>, Arc<dyn Backend>), EngineError>
+            + Send
+            + 'static,
+    {
         let (command_tx, mut command_rx) = tokio::sync::mpsc::channel::<Command>(256);
-        let (event_tx, event_rx) = mpsc::sync_channel::<Event>(1024);
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel::<Event>(event_capacity);
         let initializing = Arc::new(AtomicBool::new(initializing_now));
         let initializing_worker = Arc::clone(&initializing);
+        let shutdown = CancellationToken::new();
+        let shutdown_worker = shutdown.clone();
 
-        let event_tx_worker = event_tx.clone();
+        let event_tx_worker = event_tx;
         let worker_handle = thread::Builder::new()
             .name("entropy-processing-worker".to_string())
             .spawn(move || {
+                // Also clear initialization after a factory panic: receiver
+                // disconnection must never look like perpetual initialization.
+                struct InitializationGuard(Arc<AtomicBool>);
+                impl Drop for InitializationGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let initialization_guard = InitializationGuard(initializing_worker);
                 let initialized = factory();
-                initializing_worker.store(false, Ordering::Release);
                 let (scheduler, backend) = match initialized {
                     Ok(initialized) => initialized,
                     Err(error) => {
-                        let _ = event_tx_worker.send(Event::Fatal(error.to_string()));
+                        let _ = event_tx_worker.try_send(Event::Fatal(error.to_string()));
                         return;
                     }
                 };
@@ -204,15 +232,26 @@ impl ProcessingService {
                 {
                     Ok(rt) => rt,
                     Err(e) => {
-                        let _ = event_tx_worker.send(Event::Fatal(format!(
+                        let _ = event_tx_worker.try_send(Event::Fatal(format!(
                             "failed to initialize Tokio runtime: {e}"
                         )));
                         return;
                     }
                 };
+                drop(initialization_guard);
 
                 runtime.block_on(async move {
-                    while let Some(command) = command_rx.recv().await {
+                    let mut forwarding = tokio::task::JoinSet::new();
+                    loop {
+                        let command = tokio::select! {
+                            biased;
+                            _ = shutdown_worker.cancelled() => break,
+                            Some(_) = forwarding.join_next(), if !forwarding.is_empty() => continue,
+                            command = command_rx.recv() => match command {
+                                Some(command) => command,
+                                None => break,
+                            },
+                        };
                         match command {
                             Command::Submit(request) => {
                                 // Reject unsupported requests immediately as structured Finished failure
@@ -232,23 +271,26 @@ impl ProcessingService {
                                         duration_ms: 0,
                                         size_delta: None,
                                     };
-                                    let _ = event_tx_worker.send(Event::Finished(fail_result));
+                                    deliver_event(&event_tx_worker, &shutdown_worker, Event::Finished(fail_result)).await;
                                 } else {
                                     let job_id = request.id;
-                                    let _ = event_tx_worker.send(Event::Queued(job_id));
+                                    if !deliver_event(&event_tx_worker, &shutdown_worker, Event::Queued(job_id)).await {
+                                        break;
+                                    }
 
                                     let handle = scheduler.submit(request, Arc::clone(&backend));
                                     let evt_tx = event_tx_worker.clone();
+                                    let event_shutdown = shutdown_worker.clone();
                                     let mut progress_rx = handle.progress_rx;
                                     let mut join_handle = handle.join_handle;
 
-                                    tokio::spawn(async move {
+                                    forwarding.spawn(async move {
                                         let result = loop {
                                             tokio::select! {
                                                 prog = progress_rx.recv() => {
                                                     match prog {
                                                         Some(p) => {
-                                                            let _ = evt_tx.send(Event::Progress(job_id, p));
+                                                            deliver_event(&evt_tx, &event_shutdown, Event::Progress(job_id, p)).await;
                                                         }
                                                         None => {
                                                             break join_handle.await;
@@ -258,7 +300,7 @@ impl ProcessingService {
                                                 res = &mut join_handle => {
                                                     // Drain any pending progress items before finishing
                                                     while let Ok(p) = progress_rx.try_recv() {
-                                                        let _ = evt_tx.send(Event::Progress(job_id, p));
+                                                        deliver_event(&evt_tx, &event_shutdown, Event::Progress(job_id, p)).await;
                                                     }
                                                     break res;
                                                 }
@@ -267,7 +309,7 @@ impl ProcessingService {
 
                                         match result {
                                             Ok(res) => {
-                                                let _ = evt_tx.send(Event::Finished(res));
+                                                deliver_event(&evt_tx, &event_shutdown, Event::Finished(res)).await;
                                             }
                                             Err(e) => {
                                                 let fail_result = JobResult {
@@ -280,7 +322,7 @@ impl ProcessingService {
                                                     duration_ms: 0,
                                                     size_delta: None,
                                                 };
-                                                let _ = evt_tx.send(Event::Finished(fail_result));
+                                                deliver_event(&evt_tx, &event_shutdown, Event::Finished(fail_result)).await;
                                             }
                                         }
                                     });
@@ -292,23 +334,31 @@ impl ProcessingService {
                             Command::CancelAll => {
                                 scheduler.cancel_all();
                             }
+                            Command::SetConcurrency(concurrency) => {
+                                scheduler.set_concurrency(concurrency);
+                            }
                             Command::RequestHistory => {
                                 let history = scheduler.history();
-                                let _ = event_tx_worker.send(Event::History(history));
+                                deliver_event(&event_tx_worker, &shutdown_worker, Event::History(history)).await;
                             }
                             Command::ClearHistory => {
                                 scheduler.clear_history();
                             }
                             Command::Shutdown => {
-                                scheduler.cancel_all();
+                                shutdown_worker.cancel();
                                 break;
                             }
                         }
                     }
+                    // Event delivery cannot hold cancellation cleanup hostage.
+                    // Close admission, cancel work, then await every forwarding
+                    // task (each owns and awaits its scheduler job).
+                    command_rx.close();
+                    shutdown_worker.cancel();
+                    scheduler.cancel_all();
+                    while forwarding.join_next().await.is_some() {}
                 });
 
-                // Drain with a bounded timeout to prevent hanging on drop
-                runtime.shutdown_timeout(Duration::from_millis(250));
             })
             .expect("failed to spawn entropy-processing-worker thread");
 
@@ -317,6 +367,7 @@ impl ProcessingService {
             event_rx: Mutex::new(event_rx),
             worker_thread: Mutex::new(Some(worker_handle)),
             initializing,
+            shutdown,
         }
     }
 
@@ -325,11 +376,15 @@ impl ProcessingService {
     /// Call this from the GTK main loop (e.g. within a glib timeout or idle callback).
     pub fn try_recv(&self) -> Result<Event, TryRecvError> {
         match self.event_rx.lock() {
-            Ok(rx) => rx.try_recv(),
+            Ok(mut rx) => rx.try_recv().map_err(|error| match error {
+                tokio::sync::mpsc::error::TryRecvError::Empty => TryRecvError::Empty,
+                tokio::sync::mpsc::error::TryRecvError::Disconnected => TryRecvError::Disconnected,
+            }),
             Err(_) => Err(TryRecvError::Disconnected),
         }
     }
 
+    #[cfg(test)]
     /// Convenience method to poll an event, returning `None` if empty or disconnected.
     pub fn poll_event(&self) -> Option<Event> {
         self.try_recv().ok()
@@ -342,9 +397,18 @@ impl ProcessingService {
     #[cfg(test)]
     /// Receive the next event with a timeout.
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Event, RecvTimeoutError> {
-        match self.event_rx.lock() {
-            Ok(rx) => rx.recv_timeout(timeout),
-            Err(_) => Err(RecvTimeoutError::Disconnected),
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match self.try_recv() {
+                Ok(event) => return Ok(event),
+                Err(TryRecvError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
+                Err(TryRecvError::Empty) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(RecvTimeoutError::Timeout);
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
         }
     }
 
@@ -363,6 +427,11 @@ impl ProcessingService {
     /// Cancel all currently pending and running jobs.
     pub fn cancel_all(&self) -> Result<(), ProcessingError> {
         self.send_command(Command::CancelAll)
+    }
+
+    /// Apply the concurrency setting to subsequent execution permits.
+    pub fn set_concurrency(&self, concurrency: usize) -> Result<(), ProcessingError> {
+        self.send_command(Command::SetConcurrency(concurrency))
     }
 
     /// Asynchronously request recorded job history. Emits [`Event::History`].
@@ -388,7 +457,11 @@ impl ProcessingService {
 
     /// Cancel all active work, close channels, and join the worker thread without hanging.
     pub fn shutdown(&self) {
-        let _ = self.command_tx.blocking_send(Command::Shutdown);
+        // Out-of-band cancellation works even with saturated command/event queues.
+        self.shutdown.cancel();
+        if let Ok(mut receiver) = self.event_rx.lock() {
+            receiver.close();
+        }
         if let Ok(mut lock) = self.worker_thread.lock()
             && let Some(handle) = lock.take()
         {
@@ -398,7 +471,7 @@ impl ProcessingService {
 
     /// Returns `true` if the service command channel is open and able to receive commands.
     pub fn is_running(&self) -> bool {
-        !self.command_tx.is_closed()
+        !self.shutdown.is_cancelled() && !self.command_tx.is_closed()
     }
 }
 
@@ -413,6 +486,20 @@ impl std::fmt::Debug for ProcessingService {
         f.debug_struct("ProcessingService")
             .field("is_running", &self.is_running())
             .finish()
+    }
+}
+
+/// Bounded delivery yields the runtime thread and can always be interrupted by
+/// shutdown, including when the UI has stopped polling its event queue.
+async fn deliver_event(
+    sender: &tokio::sync::mpsc::Sender<Event>,
+    shutdown: &CancellationToken,
+    event: Event,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => false,
+        result = sender.send(event) => result.is_ok(),
     }
 }
 
@@ -772,6 +859,103 @@ mod tests {
             if let Event::Finished(res) = service.recv_timeout(Duration::from_secs(3)).unwrap() {
                 assert_eq!(res.status, JobStatus::Cancelled);
                 cancelled += 1;
+            }
+        }
+    }
+
+    struct CancellationCleanupBackend {
+        started: std::sync::mpsc::Sender<()>,
+        cleaned: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Backend for CancellationCleanupBackend {
+        fn supports(&self, _: &JobRequest) -> bool {
+            true
+        }
+
+        async fn execute(&self, request: JobRequest, context: JobContext) -> JobResult {
+            self.started.send(()).unwrap();
+            context.send_progress(JobProgress {
+                completed_items: 0,
+                total_items: 1,
+                fraction: 0.5,
+                current_item: Some("waiting for cancellation".into()),
+            });
+            context.cancellation.cancelled().await;
+            // Model asynchronous process-group termination and staging cleanup.
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            self.cleaned.store(true, Ordering::Release);
+            JobResult {
+                id: request.id,
+                status: JobStatus::Cancelled,
+                outputs: Vec::new(),
+                errors: vec![JobError::Cancelled],
+                duration_ms: 350,
+                size_delta: None,
+            }
+        }
+    }
+
+    #[test]
+    fn shutdown_drains_cancellation_with_a_full_event_queue() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let backend: Arc<dyn Backend> = Arc::new(CancellationCleanupBackend {
+            started: started_tx,
+            cleaned: Arc::clone(&cleaned),
+        });
+        let service = ProcessingService::spawn_worker_with_event_capacity(
+            false,
+            move || Ok((Arc::new(BoundedScheduler::new(1, 4)), backend)),
+            1,
+        );
+        service
+            .submit(make_test_request(OperationId::Inspect))
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        // Queued occupies the only event slot; no UI receiver drains progress.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            service.shutdown();
+            done_tx.send(()).unwrap();
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("shutdown must unblock event forwarding and await cancellation cleanup");
+        worker.join().unwrap();
+        assert!(cleaned.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn concurrency_changes_reach_the_running_service() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let backend = Arc::new(CancellationCleanupBackend {
+            started: started_tx,
+            cleaned: Arc::new(AtomicBool::new(false)),
+        });
+        let service = ProcessingService::with_backend(backend, 1, 4);
+        service
+            .submit(make_test_request(OperationId::Inspect))
+            .unwrap();
+        service
+            .submit(make_test_request(OperationId::Inspect))
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+        );
+        service.set_concurrency(2).unwrap();
+        started_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("increasing concurrency must start the queued job before the first finishes");
+        service.cancel_all().unwrap();
+        let mut finished = 0;
+        while finished < 2 {
+            if let Event::Finished(result) = service.recv_timeout(Duration::from_secs(3)).unwrap() {
+                assert_eq!(result.status, JobStatus::Cancelled);
+                finished += 1;
             }
         }
     }

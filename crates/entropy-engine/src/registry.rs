@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use entropy_core::jobs::{JobError, JobRequest, JobResult, JobStatus};
 
+use crate::EngineError;
+use crate::bundle::{EngineBundle, EngineKind};
 use crate::scheduler::{Backend, JobContext};
 
 /// Ordered backend collection presented to the scheduler as one backend.
@@ -16,6 +18,29 @@ pub struct BackendRegistry {
 }
 
 impl BackendRegistry {
+    /// Private engines needed to provide the complete advertised format inventory.
+    /// QPDF is optional because structural PDF optimization has a real in-process
+    /// implementation; PDFium is not used by a runtime backend.
+    pub const REQUIRED_ENGINES: &[EngineKind] = &[
+        EngineKind::Ffmpeg,
+        EngineKind::Ffprobe,
+        EngineKind::Ghostscript,
+        EngineKind::Jpegtran,
+        EngineKind::LibreOffice,
+        EngineKind::HeifDecoder,
+        EngineKind::HeifEncoder,
+        EngineKind::Bsdtar,
+    ];
+
+    /// Fail initialization rather than offering operations with missing engines.
+    /// Resolution only consults paths already verified by `EngineBundle`.
+    pub fn require_engines(bundle: &EngineBundle) -> Result<(), EngineError> {
+        for &kind in Self::REQUIRED_ENGINES {
+            bundle.path(kind)?;
+        }
+        Ok(())
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -131,5 +156,15 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn missing_required_engine_fails_initialization() {
+        let fixture = crate::bundle::test_fixture::NativeBundle::new(
+            EngineKind::Ffmpeg,
+            std::path::Path::new("/usr/bin/true"),
+        );
+        let bundle = fixture.open();
+        assert!(BackendRegistry::require_engines(&bundle).is_err());
     }
 }

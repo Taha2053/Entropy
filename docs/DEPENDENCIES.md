@@ -51,6 +51,16 @@ The implemented artifact is a standalone AppDir/AppImage built by `scripts/packa
 
 The application relies on documented Ubuntu 24.04 desktop infrastructure: glibc, GTK 4.14, libadwaita 1.5, and D-Bus. It does not search host `PATH` for processing utilities.
 
+File actions use local desktop services, not processing-engine fallbacks:
+Bluetooth sharing invokes `/usr/bin/bluetooth-sendto`, and Terminal selects an
+installed Konsole, GNOME Terminal, Xfce Terminal, or xterm from explicit absolute
+paths. These applications and Bluetooth hardware are optional host integrations;
+the corresponding wheel entries are omitted when their application is absent.
+Their child environments exclude bundle-specific library/module overrides.
+Folders selected for Bluetooth sharing are packed into a private temporary ZIP by
+the bundled in-process archive backend; the ZIP remains until the sender exits.
+Clipboard file Copy and the floating shelf require no external helper.
+
 ## Reproducibility and updates
 
 - Source URLs, checksums, and observed artifact metadata live under `packaging/engines/`.

@@ -30,14 +30,13 @@ export ENTROPY_INSTALL_ROOT="${APPDIR}/usr"
 # $APPDIR/usr/lib. Do not inherit LD_LIBRARY_PATH: processing engines and
 # desktop libraries must not be replaced through the launch environment.
 # The dynamic loader still resolves the documented host glibc/loader baseline.
-PRIVATE_LIB="${APPDIR}/usr/lib"
+PRIVATE_LIB="${APPDIR}/usr/lib/engine-libraries:${APPDIR}/usr/lib"
 if [ -d "${APPDIR}/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders" ]; then
     PRIVATE_LIB="${PRIVATE_LIB}:${APPDIR}/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders"
 fi
-if [ -d "${PRIVATE_LIB}/engine-libraries" ]; then
-    PRIVATE_LIB="${PRIVATE_LIB}:${APPDIR}/usr/lib/engine-libraries"
-fi
 export LD_LIBRARY_PATH="${PRIVATE_LIB}"
+# Codec discovery is confined to the manifest-verified private plugin inventory.
+export LIBHEIF_PLUGIN_PATH="${APPDIR}/usr/lib/heif/plugins"
 
 # ---------- GDK-Pixbuf loaders ----------
 if [ -d "${APPDIR}/usr/lib/gdk-pixbuf-2.0" ]; then

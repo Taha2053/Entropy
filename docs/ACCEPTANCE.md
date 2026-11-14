@@ -32,6 +32,9 @@
 - On X11, dragging local files from Dolphin maps a cursor-centered active XDND destination; modifier taps switch category; dropping on a valid wedge executes through the normal action path.
 - The destination negotiates Copy only, rejects unsafe/non-local payloads, preserves source hashes, and unmaps on drop, leave, Escape, source cancel, rejection, or daemon failure.
 - Desktop actions open the preselected overlay with explicit local paths on supported GNOME and KDE installations; Wayland does not advertise a global trigger.
+- File actions: Copy publishes local file references (URI list and GNOME copied-files MIME), Copy Path publishes newline-separated paths, Move requests a destination without mutating sources on cancellation, and the floating shelf supports bounded Copy-only drag-out without deleting originals.
+- Bluetooth sharing uses the local recipient picker and sends folders as a validated temporary ZIP. A successful transfer requires real Bluetooth hardware and a recipient; picker startup alone is not transfer proof. Terminal opens the selected directory or containing directory.
+- The shelf's X11 edge-placement control is unavailable on Wayland. Missing optional desktop applications must not appear as usable wheel actions.
 - Wheel placement, scaling, hit zones, and bundled symbolic icon resolution are covered by geometry and nested-session tests.
 - The AppDir/AppImage packages with its private engine manifest; the per-user installer validates and publishes it without root or silent overwrite. No Debian artifact is produced.
 - Network-denied processing succeeds. Static review finds no telemetry or account path.

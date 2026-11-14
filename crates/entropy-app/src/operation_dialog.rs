@@ -10,8 +10,8 @@ use entropy_core::detection::{DetectedFile, FileKind};
 use entropy_core::jobs::{
     ArchiveFormat, ChangeBitrateOptions, CollisionPolicy, CompressOptions, CompressionMode,
     ConvertFormat, ConvertOptions, CreateArchiveOptions, CropOptions, ExtractArchiveOptions,
-    ExtractFramesOptions, ExtractPagesOptions, JobId, JobRequest, MediaCompressOptions,
-    MediaConvertOptions, MediaEncodingOptions, MediaPreset, OperationOptions, OutputLocation,
+    ExtractFramesOptions, ExtractPagesOptions, JobId, JobRequest, MAX_SELECTED_PAGES,
+    MediaCompressOptions, MediaConvertOptions, MediaEncodingOptions, MediaPreset, OperationOptions,
     OutputNaming, OutputSpec, PageRange, RenameOptions, ResizeOptions, RotateAngle, RotateOptions,
     SplitOptions, TrimOptions, validate_request,
 };
@@ -284,6 +284,45 @@ fn positive(spin: &gtk::SpinButton, name: &str) -> Result<u32, String> {
     }
 }
 
+fn expand_page_ranges(value: &str) -> Result<Vec<u32>, String> {
+    let ranges = parse_page_ranges(value)?;
+    let count = ranges
+        .iter()
+        .try_fold(0u64, |total, range| {
+            total.checked_add(u64::from(range.end) - u64::from(range.start) + 1)
+        })
+        .ok_or("Page selection is too large")?;
+    if count > MAX_SELECTED_PAGES {
+        return Err(format!("Select at most {MAX_SELECTED_PAGES} pages"));
+    }
+    let mut pages = Vec::with_capacity(count as usize);
+    for range in ranges {
+        pages.extend(range.start..=range.end);
+    }
+    Ok(pages)
+}
+
+fn custom_bitrates(kind: FileKind, video: u32, audio: u32) -> MediaEncodingOptions {
+    MediaEncodingOptions {
+        video_bitrate_kbps: (kind == FileKind::Video && video > 0).then_some(video),
+        audio_bitrate_kbps: (audio > 0).then_some(audio),
+        width: None,
+        height: None,
+    }
+}
+
+fn selection_supports_lossy(files: &[DetectedFile]) -> bool {
+    !files.is_empty()
+        && files.iter().all(|file| {
+            file.kind == FileKind::Pdf
+                || (file.kind == FileKind::Image
+                    && matches!(
+                        file.mime.as_str(),
+                        "image/jpeg" | "image/webp" | "image/avif" | "image/heic" | "image/heif"
+                    ))
+        })
+}
+
 fn parse_page_ranges(value: &str) -> Result<Vec<PageRange>, String> {
     let mut ranges = Vec::new();
     for part in value.split(',').map(str::trim).filter(|p| !p.is_empty()) {
@@ -323,12 +362,8 @@ fn build_options(
             let format = selected_format(&c.format)?;
             if matches!(kind, FileKind::Video | FileKind::Audio) {
                 let preset = selected_preset(&c.preset);
-                let custom = (preset == MediaPreset::Custom).then(|| MediaEncodingOptions {
-                    video_bitrate_kbps: (a() > 0).then(a),
-                    audio_bitrate_kbps: (b() > 0).then(b),
-                    width: None,
-                    height: None,
-                });
+                let custom =
+                    (preset == MediaPreset::Custom).then(|| custom_bitrates(kind, a(), b()));
                 OperationOptions::MediaConvert(MediaConvertOptions {
                     format,
                     preset,
@@ -343,9 +378,11 @@ fn build_options(
         }
         OperationId::Compress => {
             if matches!(kind, FileKind::Video | FileKind::Audio) {
+                let preset = selected_preset(&c.preset);
                 OperationOptions::MediaCompress(MediaCompressOptions {
-                    preset: selected_preset(&c.preset),
-                    custom: None,
+                    preset,
+                    custom: (preset == MediaPreset::Custom)
+                        .then(|| custom_bitrates(kind, a(), b())),
                 })
             } else {
                 let mode = if c.lossy.is_active() {
@@ -396,12 +433,11 @@ fn build_options(
         OperationId::Split => OperationOptions::Split(SplitOptions {
             ranges: parse_page_ranges(c.text.text().as_str())?,
         }),
-        OperationId::OrganizePdf => OperationOptions::OrganizePdf,
+        OperationId::OrganizePdf => {
+            return Err("Organize PDF opens in the organizer workspace".into());
+        }
         OperationId::ExtractPages => OperationOptions::ExtractPages(ExtractPagesOptions {
-            pages: parse_page_ranges(c.text.text().as_str())?
-                .into_iter()
-                .flat_map(|r| r.start..=r.end)
-                .collect(),
+            pages: expand_page_ranges(c.text.text().as_str())?,
         }),
         OperationId::CreateArchive => OperationOptions::CreateArchive(CreateArchiveOptions {
             format: match c.choice.active_id().as_deref() {
@@ -430,17 +466,50 @@ fn build_options(
     })
 }
 
+fn append_media_bitrates(
+    body: &gtk::Box,
+    kind: FileKind,
+    preset: &Choice,
+    video: &gtk::SpinButton,
+    audio: &gtk::SpinButton,
+) {
+    if kind == FileKind::Video {
+        append_row(body, "Video bitrate (kbps)", video);
+    }
+    append_row(body, "Audio bitrate (kbps)", audio);
+    video.set_sensitive(false);
+    audio.set_sensitive(false);
+    let video = video.clone();
+    let audio = audio.clone();
+    let choice = preset.clone();
+    preset.widget.connect_selected_notify(move |_| {
+        let custom = selected_preset(&choice) == MediaPreset::Custom;
+        video.set_sensitive(custom);
+        audio.set_sensitive(custom);
+    });
+}
+
 /// Present an operation-specific modal. The callback runs only for a valid typed request.
 pub fn present_operation_dialog(
     parent: &adw::ApplicationWindow,
     op: OperationId,
     files: &[DetectedFile],
+    output_defaults: OutputSpec,
     on_submit: impl FnOnce(JobRequest) + 'static,
     on_close: impl FnOnce() + 'static,
 ) {
     let Some(first) = files.first().cloned() else {
         return;
     };
+    if op == OperationId::OrganizePdf {
+        // Organizing is an interactive workspace, not a one-shot request.
+        crate::pdf_organizer::present_pdf_organizer(
+            Some(parent),
+            files.iter().map(|f| f.path.clone()).collect(),
+        );
+        on_close();
+        return;
+    }
     let paths = files.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
     let kind = first.kind;
 
@@ -499,12 +568,21 @@ pub fn present_operation_dialog(
     let value_b = spin(1_000_000.0, 0.0);
     let value_c = spin(100_000.0, 512.0);
     let value_d = spin(100_000.0, 512.0);
+    if matches!(op, OperationId::Convert | OperationId::Compress)
+        && matches!(kind, FileKind::Video | FileKind::Audio)
+    {
+        value_a.set_range(0.0, 1_000_000.0);
+        value_a.set_value(4000.0);
+        value_b.set_range(0.0, 10_000.0);
+        value_b.set_value(192.0);
+    }
 
     match op {
         OperationId::Convert => {
             append_row(&body, "Output format", &format.widget);
             if matches!(kind, FileKind::Video | FileKind::Audio) {
                 append_row(&body, "Encoding preset", &preset.widget);
+                append_media_bitrates(&body, kind, &preset, &value_a, &value_b);
             } else {
                 body.append(&lossy);
                 append_row(&body, "Quality", &value_a);
@@ -513,9 +591,17 @@ pub fn present_operation_dialog(
         OperationId::Compress => {
             if matches!(kind, FileKind::Video | FileKind::Audio) {
                 append_row(&body, "Encoding preset", &preset.widget);
+                append_media_bitrates(&body, kind, &preset, &value_a, &value_b);
             } else {
-                body.append(&lossy);
-                append_row(&body, "Lossy quality", &value_a);
+                lossy.set_label(Some("Lossy compression"));
+                if selection_supports_lossy(files) {
+                    body.append(&lossy);
+                    append_row(&body, "Lossy quality", &value_a);
+                } else {
+                    body.append(&gtk::Label::new(Some(
+                        "Lossless compression preserves every selected file.",
+                    )));
+                }
             }
         }
         OperationId::ChangeBitrate => {
@@ -598,13 +684,19 @@ pub fn present_operation_dialog(
         ),
     }
 
-    let suffix = gtk::Entry::builder().text("_entropy").build();
+    let suffix = gtk::Entry::builder()
+        .text(&output_defaults.naming.suffix)
+        .build();
     append_row(&body, "Filename suffix", &suffix);
     let collision = Choice::new();
     collision.append("rename", "Auto-rename safely");
     collision.append("skip", "Skip existing");
     collision.append("fail", "Fail on collision");
-    collision.set_active_id("rename");
+    collision.set_active_id(match output_defaults.collision {
+        CollisionPolicy::Skip => "skip",
+        CollisionPolicy::Fail => "fail",
+        _ => "rename",
+    });
     append_row(&body, "Existing output", &collision.widget);
     let error = gtk::Label::builder()
         .xalign(0.0)
@@ -650,14 +742,14 @@ pub fn present_operation_dialog(
             operation: op,
             inputs: paths.clone(),
             output: OutputSpec {
-                location: OutputLocation::SameDirectory,
+                location: output_defaults.location.clone(),
                 collision: match controls.collision.active_id().as_deref() {
                     Some("skip") => CollisionPolicy::Skip,
                     Some("fail") => CollisionPolicy::Fail,
                     _ => CollisionPolicy::AutoRename,
                 },
                 naming: OutputNaming {
-                    prefix: String::new(),
+                    prefix: output_defaults.naming.prefix.clone(),
                     suffix: controls.suffix.text().to_string(),
                     use_new_extension: true,
                 },

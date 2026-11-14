@@ -7,9 +7,10 @@ Self-contained packaging pipeline for Ubuntu 24.04:
 - Gathers GTK4 / Libadwaita shared library closure while excluding glibc and the loader.
 - Bundles required GSettings schemas, GDK-Pixbuf loaders, and GIO modules.
 - Rewrites absolute cache paths (e.g. gdk-pixbuf loaders.cache).
+- Rejects staged links and special entries before copying any engine content.
 - Validates symlink-free and permission safety, manifest integrity, rpaths/closure,
   and executes an offline smoke test with PATH empty.
-- Reproducibly creates and validates AppImage if appimagetool is supplied.
+- Reproducibly creates and validates AppImage, then publishes without clobbering.
 - Never downloads or discovers processing engines from host PATH.
 """
 
@@ -39,6 +40,28 @@ DEFAULT_SOURCE_DATE_EPOCH = int(os.environ.get("SOURCE_DATE_EPOCH", 1700000000))
 
 # Required engine kinds in manifest
 REQUIRED_ENGINE_KINDS = ("ffmpeg", "ffprobe", "qpdf", "ghostscript", "pdfium")
+MAX_MANIFEST_BYTES = 8 * 1024 * 1024
+RESOURCE_PREFIXES = ("share/ghostscript/", "engines/libreoffice/", "share/entropy/fonts/")
+PRIVATE_RUNTIME_TREES = (
+    "lib/engine-libraries", "lib/heif/plugins", "share/ghostscript",
+    "engines/libreoffice", "share/entropy/fonts",
+)
+OFFICE_REQUIRED_RESOURCES = tuple(
+    f"engines/libreoffice/program/{name}"
+    for name in ("fundamentalrc", "unorc", "bootstraprc", "sofficerc", "services.rdb", "types.rdb")
+)
+FONT_SUFFIXES = {".ttf", ".ttc", ".otf", ".otc", ".woff", ".woff2", ".pfa", ".pfb"}
+ENGINE_SMOKE_ARGUMENTS = {
+    "ffmpeg": ["-version"],
+    "ffprobe": ["-version"],
+    "qpdf": ["--version"],
+    "ghostscript": ["--version"],
+    "jpegtran": ["-version"],
+    "heif-dec": ["-v"],
+    "heif-enc": ["-v"],
+    "bsdtar": ["--version"],
+    "libreoffice": ["--version"],
+}
 
 # Documented Ubuntu requirements: glibc, dynamic loader, and kernel runtime libraries.
 # These must NOT be collected or bundled into private library paths.
@@ -490,8 +513,46 @@ def collect_service_menus_and_scripts(
 
 
 
+def manifest_executable_paths(manifest_path: Path) -> Set[str]:
+    """Read executable declarations without guessing from filename extensions."""
+    if not manifest_path.exists():
+        return set()
+    try:
+        if manifest_path.stat().st_size > MAX_MANIFEST_BYTES:
+            raise ValueError("manifest exceeds 8 MiB")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        engines = manifest["engines"]
+        if not isinstance(engines, dict):
+            raise ValueError("engines must be an object")
+        paths = set()
+        for info in engines.values():
+            if not isinstance(info, dict):
+                raise ValueError("engine entry must be an object")
+            if info.get("executable") is True:
+                relative = info.get("path")
+                if not isinstance(relative, str) or not relative or Path(relative).is_absolute() or ".." in Path(relative).parts:
+                    raise ValueError("unsafe executable path")
+                paths.add(relative)
+        return paths
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError) as error:
+        raise PackagingError(f"Invalid engine manifest '{manifest_path}': {error}") from error
+
+
+def is_packaged_executable(path: Path, appdir: Path, engine_executables: Set[str]) -> bool:
+    relative = path.relative_to(appdir).as_posix()
+    return (
+        relative == "AppRun"
+        or relative.startswith("usr/bin/")
+        or relative.startswith("usr/share/nautilus/scripts/")
+        or relative.startswith("usr/share/nautilus-scripts/")
+        or relative.removeprefix("usr/") in engine_executables
+        or (is_elf_file(path) and bool(path.stat().st_mode & 0o111))
+    )
+
+
 def normalize_permissions_and_timestamps(appdir: Path, source_date_epoch: int) -> None:
     """Normalize file modes and timestamps deterministically across AppDir."""
+    engine_executables = manifest_executable_paths(appdir / "usr/share/entropy/engine-manifest.json")
     for root, dirs, files in os.walk(appdir):
         for d in dirs:
             dp = Path(root) / d
@@ -500,12 +561,7 @@ def normalize_permissions_and_timestamps(appdir: Path, source_date_epoch: int) -
 
         for f in files:
             fp = Path(root) / f
-            is_exec = (
-                f == "AppRun"
-                or f.endswith(".so")
-                or (".so." in f)
-                or (fp.parent.name in ("bin", "engines", "scripts", "nautilus-scripts"))
-            )
+            is_exec = is_packaged_executable(fp, appdir, engine_executables)
             mode = 0o755 if is_exec else 0o644
             os.chmod(fp, mode)
             os.utime(fp, (source_date_epoch, source_date_epoch))
@@ -514,8 +570,35 @@ def normalize_permissions_and_timestamps(appdir: Path, source_date_epoch: int) -
     os.utime(appdir, (source_date_epoch, source_date_epoch))
 
 
+def validate_staged_source(staged_root: Path) -> None:
+    """Reject links and special entries before any staged file is copied."""
+    try:
+        root_mode = staged_root.lstat().st_mode
+    except OSError as error:
+        raise PackagingError(f"Staged engines directory '{staged_root}' does not exist or is unreadable") from error
+    if not stat.S_ISDIR(root_mode):
+        raise PackagingError(f"Staged engines root is not a regular directory: '{staged_root}'")
+
+    def walk_error(error: OSError) -> None:
+        raise PackagingError(f"Staged engines traversal failed: {error}") from error
+
+    for root, directories, files in os.walk(staged_root, onerror=walk_error):
+        for names, is_directory in ((directories, True), (files, False)):
+            for name in names:
+                candidate = Path(root) / name
+                mode = candidate.lstat().st_mode
+                expected_type = stat.S_ISDIR if is_directory else stat.S_ISREG
+                if not expected_type(mode):
+                    raise PackagingError(f"Staged engines contains a symlink or non-regular entry: '{candidate}'")
+    for name in ("engines", "lib", "share"):
+        candidate = staged_root / name
+        if os.path.lexists(candidate) and not stat.S_ISDIR(candidate.lstat().st_mode):
+            raise PackagingError(f"Staged engines top-level entry is not a directory: '{candidate}'")
+
+
 def validate_no_symlinks_and_safety(appdir: Path) -> None:
     """Verify that AppDir contains zero symlinks, no world/group writable files, and safe permissions."""
+    engine_executables = manifest_executable_paths(appdir / "usr/share/entropy/engine-manifest.json")
     for root, dirs, files in os.walk(appdir):
         for d in dirs:
             dp = Path(root) / d
@@ -535,12 +618,7 @@ def validate_no_symlinks_and_safety(appdir: Path) -> None:
             if (st.st_mode & 0o022) != 0:
                 raise PackagingError(f"File '{fp}' is writable by group/world ({oct(st.st_mode)})")
 
-            is_exec = (
-                f == "AppRun"
-                or f.endswith(".so")
-                or (".so." in f)
-                or (fp.parent.name in ("bin", "engines", "scripts", "nautilus-scripts"))
-            )
+            is_exec = is_packaged_executable(fp, appdir, engine_executables)
             expected_mode = 0o755 if is_exec else 0o644
             if (st.st_mode & 0o777) != expected_mode:
                 raise PackagingError(
@@ -549,19 +627,25 @@ def validate_no_symlinks_and_safety(appdir: Path) -> None:
 
 
 def validate_manifest_and_engines(appdir: Path) -> Dict:
-    """Validate runtime manifest integrity, engine presence, checksums, and execution bits."""
+    """Verify engines, companion libraries, and the complete private resource inventory."""
     manifest_path = appdir / "usr" / "share" / "entropy" / "engine-manifest.json"
     if not manifest_path.is_file():
         raise PackagingError(f"Missing required engine manifest at '{manifest_path}'")
 
+    if manifest_path.stat().st_size > MAX_MANIFEST_BYTES:
+        raise PackagingError("Engine manifest exceeds the 8 MiB package limit")
     try:
         with open(manifest_path, "r", encoding="utf-8") as f:
             manifest = json.load(f)
     except Exception as exc:
         raise PackagingError(f"Failed to parse engine manifest '{manifest_path}': {exc}")
 
-    if manifest.get("schema_version") != 1:
-        raise PackagingError(f"Unsupported manifest schema_version: {manifest.get('schema_version')}")
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
+        raise PackagingError("Engine manifest schema_version must be 1")
+    for section in ("engines", "libraries", "resources"):
+        entries = manifest.get(section, {})
+        if not isinstance(entries, dict) or any(not isinstance(info, dict) for info in entries.values()):
+            raise PackagingError(f"Manifest {section} must contain object entries")
 
     engines = manifest.get("engines", {})
     for kind in REQUIRED_ENGINE_KINDS:
@@ -569,47 +653,111 @@ def validate_manifest_and_engines(appdir: Path) -> Dict:
             raise PackagingError(f"Required engine '{kind}' missing from manifest '{manifest_path}'")
 
     usr_dir = appdir / "usr"
+    def manifest_file(relative: str) -> Path:
+        if not isinstance(relative, str) or not relative or "\0" in relative:
+            raise PackagingError(f"Unsafe manifest path: {relative!r}")
+        path = Path(relative)
+        if path.is_absolute() or ".." in path.parts or path.as_posix() != relative or relative == ".":
+            raise PackagingError(f"Unsafe manifest path: {relative!r}")
+        candidate = usr_dir
+        for part in ("", *path.parts):
+            candidate /= part
+            try:
+                mode = candidate.lstat().st_mode
+            except OSError as error:
+                raise PackagingError(f"Manifest file does not exist on disk: {relative!r}") from error
+            if stat.S_ISLNK(mode):
+                raise PackagingError(f"Symlink in manifest path: {relative!r}")
+            if mode & 0o022:
+                raise PackagingError(f"Manifest path is writable by group/world: {relative!r}")
+            if candidate != usr_dir / path and not stat.S_ISDIR(mode):
+                raise PackagingError(f"Unsafe manifest ancestor: {relative!r}")
+        if not stat.S_ISREG(mode):
+            raise PackagingError(f"Manifest file is not regular: {relative!r}")
+        return candidate
+
     for kind, info in engines.items():
         rel_path = info.get("path")
         if not rel_path:
             raise PackagingError(f"Manifest engine '{kind}' has missing 'path'")
 
-        engine_file = usr_dir / rel_path
+        engine_file = manifest_file(rel_path)
         if not engine_file.is_file():
             raise PackagingError(f"Engine binary '{rel_path}' for kind '{kind}' does not exist on disk")
 
         expected_hash = info.get("sha256")
-        if not expected_hash:
-            raise PackagingError(f"Manifest engine '{kind}' missing sha256 checksum")
+        if not isinstance(expected_hash, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", expected_hash):
+            raise PackagingError(f"Manifest engine '{kind}' missing valid sha256 checksum")
 
         actual_hash = compute_sha256(engine_file)
-        if actual_hash != expected_hash:
+        if actual_hash != expected_hash.lower():
             raise PackagingError(
                 f"SHA-256 mismatch for engine '{kind}' ('{engine_file}'): expected {expected_hash}, got {actual_hash}"
             )
 
+        if "executable" in info and not isinstance(info["executable"], bool):
+            raise PackagingError(f"Manifest engine '{kind}' executable must be a boolean")
+        if not isinstance(info.get("libraries", []), list) or any(
+            not isinstance(relative, str) for relative in info.get("libraries", [])
+        ):
+            raise PackagingError(f"Manifest engine '{kind}' libraries must be a string array")
         if info.get("executable"):
             st = engine_file.stat()
             if (st.st_mode & 0o111) == 0:
                 raise PackagingError(f"Engine '{kind}' is marked executable but lacks executable bits")
 
         for companion_rel in info.get("libraries", []):
-            comp_file = usr_dir / companion_rel
+            if companion_rel not in manifest.get("libraries", {}):
+                raise PackagingError(f"Companion library has no checksum entry: '{companion_rel}'")
+            comp_file = manifest_file(companion_rel)
             if not comp_file.is_file():
                 raise PackagingError(f"Companion library '{companion_rel}' for engine '{kind}' does not exist")
 
     libraries = manifest.get("libraries", {})
-    for lib_rel, lib_info in libraries.items():
-        lib_file = usr_dir / lib_rel
-        if not lib_file.is_file():
-            raise PackagingError(f"Manifest library '{lib_rel}' does not exist on disk")
-        expected_hash = lib_info.get("sha256")
-        if expected_hash:
-            actual_hash = compute_sha256(lib_file)
-            if actual_hash != expected_hash:
-                raise PackagingError(
-                    f"SHA-256 mismatch for manifest library '{lib_rel}': expected {expected_hash}, got {actual_hash}"
-                )
+    resources = manifest.get("resources", {})
+    for section, entries in (("library", libraries), ("resource", resources)):
+        for relative, info in entries.items():
+            if section == "resource" and not relative.startswith(RESOURCE_PREFIXES):
+                raise PackagingError(f"Unexpected runtime resource path: {relative!r}")
+            file = manifest_file(relative)
+            if section == "resource" and (
+                relative in libraries
+                or any(info["path"] == relative for info in engines.values())
+                or is_elf_file(file)
+            ):
+                raise PackagingError(f"Binary/resource inventory overlap: {relative!r}")
+            expected_hash = info.get("sha256")
+            if not isinstance(expected_hash, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", expected_hash):
+                raise PackagingError(f"Manifest {section} '{relative}' missing valid sha256 checksum")
+            actual_hash = compute_sha256(file)
+            if actual_hash != expected_hash.lower():
+                raise PackagingError(f"SHA-256 mismatch for manifest {section} '{relative}'")
+    protected = libraries.keys() | resources.keys() | {info["path"] for info in engines.values()}
+    for relative in PRIVATE_RUNTIME_TREES:
+        directory = usr_dir / relative
+        if directory.exists():
+            for candidate in directory.rglob("*"):
+                if not candidate.is_dir() and not stat.S_ISREG(candidate.lstat().st_mode):
+                    raise PackagingError(f"Unlisted or unsafe private runtime file: '{candidate}'")
+                if candidate.is_symlink() or (
+                    candidate.is_file() and candidate.relative_to(usr_dir).as_posix() not in protected
+                ):
+                    raise PackagingError(f"Unlisted or unsafe private runtime file: '{candidate}'")
+    if "ghostscript" in engines and (
+        "share/ghostscript/Resource/Init/gs_init.ps" not in resources
+        or not any(path.startswith("share/ghostscript/Resource/Font/") for path in resources)
+        or not any(path.startswith("share/ghostscript/iccprofiles/") for path in resources)
+    ):
+        raise PackagingError("Ghostscript runtime resource inventory is incomplete")
+    if "libreoffice" in engines and (
+        any(path not in resources for path in OFFICE_REQUIRED_RESOURCES)
+        or not any(path.startswith("engines/libreoffice/share/registry/")
+                   and Path(path).suffix in {".xcu", ".xcd"} for path in resources)
+        or "share/entropy/fonts/fonts.conf" not in resources
+        or not any(path.startswith("share/entropy/fonts/")
+                   and Path(path).suffix.lower() in FONT_SUFFIXES for path in resources)
+    ):
+        raise PackagingError("LibreOffice runtime resource inventory is incomplete")
 
     return manifest
 
@@ -636,16 +784,25 @@ def validate_rpaths_and_closure(appdir: Path, exclusions: Set[str]) -> None:
                     f"ELF file '{elf_file}' contains unsafe hardcoded external RPATH: '{rpath}'"
                 )
 
+        # Private $ORIGIN search directories that stay inside the AppDir (e.g. office program/).
+        origin_dirs = []
+        for rpath in rpaths:
+            if rpath == "$ORIGIN" or rpath.startswith("$ORIGIN/"):
+                directory = Path(os.path.normpath(elf_file.parent / rpath.removeprefix("$ORIGIN").lstrip("/")))
+                if directory.is_relative_to(appdir):
+                    origin_dirs.append(directory)
+
         # Check DT_NEEDED closure
         for dep in needed:
             if is_system_runtime(dep, exclusions=exclusions):
                 continue
 
-            # Dep must exist in usr/lib, usr/lib/engine-libraries, or same directory
+            # Dep must exist in usr/lib, usr/lib/engine-libraries, the same directory, or a private $ORIGIN path
             found = (
                 (usr_lib / dep).exists()
                 or (engine_libs / dep).exists()
                 or (elf_file.parent / dep).exists()
+                or any((directory / dep).is_file() for directory in origin_dirs)
             )
             if not found:
                 raise PackagingError(
@@ -711,22 +868,60 @@ def validate_offline_smoke(appdir: Path, smoke_engines: bool = True) -> None:
                 with open(manifest_file, "r", encoding="utf-8") as f:
                     manifest_data = json.load(f)
 
-                engine_env = {
+                # Mirror ProcessRunner's cleared environment so the smoke exercises the shipped policy.
+                usr = appdir.resolve() / "usr"
+                base_env = {
                     "PATH": "",
-                    "LD_LIBRARY_PATH": f"{appdir}/usr/lib:{appdir}/usr/lib/engine-libraries",
+                    "LC_ALL": "C.UTF-8",
+                    "LANG": "C.UTF-8",
+                    "TZ": "UTC",
+                    "LIBHEIF_PLUGIN_PATH": str(usr / "lib/heif/plugins"),
+                    "TMPDIR": str(tmp_home),
                     "HOME": str(tmp_home),
-                    "LC_ALL": "C",
+                    "XDG_CACHE_HOME": str(tmp_home / "cache"),
+                    "XDG_CONFIG_HOME": str(tmp_home / "config"),
+                    "XDG_DATA_HOME": str(tmp_home / "data"),
+                    "OMP_NUM_THREADS": "2",
+                    "OPENBLAS_NUM_THREADS": "2",
+                    "RAYON_NUM_THREADS": "2",
+                }
+                library_dirs = sorted({str((usr / relative).parent) for relative in manifest_data.get("libraries", {})})
+                if library_dirs:
+                    base_env["LD_LIBRARY_PATH"] = os.pathsep.join(library_dirs)
+                ghostscript_share = usr / "share/ghostscript"
+                office_program = usr / "engines/libreoffice/program"
+                office_fonts = usr / "share/entropy/fonts"
+                engine_specific_env = {
+                    "ghostscript": {
+                        "GS_LIB": os.pathsep.join(str(path) for path in (
+                            ghostscript_share / "Resource/Init",
+                            ghostscript_share / "Resource",
+                            ghostscript_share / "Resource/Font",
+                            ghostscript_share / "iccprofiles",
+                        )),
+                        "GS_FONTPATH": str(ghostscript_share / "Resource/Font"),
+                    },
+                    "libreoffice": {
+                        "URE_BOOTSTRAP": f"vnd.sun.star.pathname:{office_program / 'fundamentalrc'}",
+                        "SAL_USE_VCLPLUGIN": "svp",
+                        "SAL_DISABLE_OPENCL": "1",
+                        "FONTCONFIG_FILE": str(office_fonts / "fonts.conf"),
+                        "FONTCONFIG_PATH": str(office_fonts),
+                    },
                 }
 
                 for kind, info in manifest_data.get("engines", {}).items():
                     if info.get("executable"):
                         engine_path = appdir / "usr" / info["path"]
-                        if not engine_path.exists():
-                            continue
-                        flag = "-version" if "ff" in kind else "--version"
+                        if not engine_path.is_file():
+                            raise PackagingError(f"Smoke engine is missing: '{engine_path}'")
+                        arguments = ENGINE_SMOKE_ARGUMENTS.get(kind)
+                        if arguments is None:
+                            raise PackagingError(f"No offline smoke arguments for engine '{kind}'")
                         eproc = subprocess.run(
-                            [str(engine_path), flag],
-                            env=engine_env,
+                            [str(engine_path), *arguments],
+                            env={**base_env, **engine_specific_env.get(kind, {})},
+                            cwd=tmp_home,
                             capture_output=True,
                             text=True,
                             check=False,
@@ -744,15 +939,15 @@ def create_appimage(
     appimagetool: Path,
     source_date_epoch: int,
 ) -> Path:
-    """Generate and validate an AppImage before atomically publishing it."""
+    """Validate an AppImage, then atomically publish it without replacing any entry."""
     if not appimagetool.is_file() or not os.access(appimagetool, os.X_OK):
         raise PackagingError(f"appimagetool '{appimagetool}' is not an executable file")
-    if output_appimage.exists():
+    if os.path.lexists(output_appimage):
         raise PackagingError(f"AppImage output already exists: '{output_appimage}'")
 
     output_appimage.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
     temporary_output = output_appimage.with_name(f".{output_appimage.name}.tmp-{os.getpid()}")
-    if temporary_output.exists():
+    if os.path.lexists(temporary_output):
         raise PackagingError(f"temporary AppImage output already exists: '{temporary_output}'")
 
     tool_env = os.environ.copy()
@@ -804,7 +999,12 @@ def create_appimage(
                 f"{smoke_proc.stderr}"
             )
 
-    os.replace(temporary_output, output_appimage)
+    try:
+        os.link(temporary_output, output_appimage, follow_symlinks=False)
+    except FileExistsError as error:
+        raise PackagingError(f"AppImage output already exists: '{output_appimage}'") from error
+    finally:
+        temporary_output.unlink(missing_ok=True)
     return output_appimage
 
 
@@ -830,12 +1030,12 @@ def build_appdir(
     if not os.access(binary_path, os.X_OK):
         raise PackagingError(f"Release binary '{binary_path}' is not executable")
 
-    if not staged_engines_dir.is_dir():
-        raise PackagingError(f"Staged engines directory '{staged_engines_dir}' does not exist or is not a directory")
+    validate_staged_source(staged_engines_dir)
 
     staged_manifest = staged_engines_dir / "share" / "entropy" / "engine-manifest.json"
     if not staged_manifest.is_file():
         raise PackagingError(f"Staged engines directory missing required manifest: '{staged_manifest}'")
+    staged_executables = manifest_executable_paths(staged_manifest)
 
     repo_root = Path(__file__).resolve().parents[1]
     apprun_path = apprun_src or repo_root / "packaging" / "appimage" / "AppRun"
@@ -939,8 +1139,12 @@ def build_appdir(
                     for f in files:
                         sf = Path(root) / f
                         df = target_dir / f
-                        shutil.copyfile(sf.resolve(), df)
-                        os.chmod(df, 0o755 if (df.name.endswith(".so") or ".so." in df.name or target_dir.name == "engines") else 0o644)
+                        shutil.copyfile(sf, df)
+                        is_exec = (
+                            sf.relative_to(staged_engines_dir).as_posix() in staged_executables
+                            or (is_elf_file(sf) and bool(sf.stat().st_mode & 0o111))
+                        )
+                        os.chmod(df, 0o755 if is_exec else 0o644)
 
         # 4. GTK4 / Libadwaita runtime closure
         dest_lib_dir = tmp_appdir / "usr" / "lib"

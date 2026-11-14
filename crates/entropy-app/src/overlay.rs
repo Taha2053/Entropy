@@ -8,17 +8,14 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use entropy_core::capabilities::{WheelAction, WheelCategory, wheel_items_for_category};
-use entropy_core::config::{CollisionPolicy as ConfigCollisionPolicy, ConfigStore, Settings};
+use entropy_core::config::{CollisionPolicy as ConfigCollisionPolicy, Settings};
 use gtk::{gdk, glib};
 
-use crate::app::{
-    StatusModel, apply_theme, detect_files_helper, engine_install_root, execute_wheel_action,
-};
+use crate::app::{StatusModel, detect_files_helper, execute_wheel_action};
 use crate::desktop_trigger::trigger::wheel_local_point_with_offset;
 use crate::desktop_trigger::xdnd::validate_local_paths;
 use crate::platform::NotificationController;
 use crate::processing::ProcessingService;
-use crate::selection::SelectionModel;
 use crate::wheel::RadialWheel;
 
 /// Reusable non-focus-stealing radial wheel session controlled by pointer polling or drag.
@@ -29,11 +26,11 @@ pub struct OverlaySession {
     detected_files: RefCell<Vec<entropy_core::detection::DetectedFile>>,
     selected_paths: RefCell<Vec<PathBuf>>,
     anchor: Cell<(i32, i32)>,
+    pointer: Cell<(i32, i32)>,
     drag_active: Cell<bool>,
     paths_ready: Cell<bool>,
-    wheel_size: i32,
+    wheel_size: Cell<i32>,
     status: StatusModel,
-    selection: SelectionModel,
     processing: Option<Rc<ProcessingService>>,
     poll_active: Rc<Cell<bool>>,
     notifications: NotificationController,
@@ -71,6 +68,7 @@ impl OverlaySession {
             .default_height(h)
             .resizable(false)
             .decorated(false)
+            .hide_on_close(true)
             .can_focus(false)
             .focusable(false)
             .focus_on_click(false)
@@ -78,7 +76,6 @@ impl OverlaySession {
             .build();
 
         let status = StatusModel::new();
-        let selection = SelectionModel::new();
         let wheel = Rc::new(RadialWheel::new());
         {
             let current = settings.borrow();
@@ -98,7 +95,7 @@ impl OverlaySession {
             .build();
 
         let wheel_widget = wheel.widget();
-        wheel_widget.set_size_request(wheel_size, wheel_size);
+        wheel_widget.set_size_request(w, h);
         container.append(wheel_widget);
 
         window.set_content(Some(&container));
@@ -112,11 +109,11 @@ impl OverlaySession {
             detected_files: RefCell::new(Vec::new()),
             selected_paths: RefCell::new(Vec::new()),
             anchor: Cell::new((0, 0)),
-            wheel_size,
+            wheel_size: Cell::new(wheel_size),
+            pointer: Cell::new((0, 0)),
             status,
             drag_active: Cell::new(false),
             paths_ready: Cell::new(false),
-            selection,
             processing,
             poll_active,
             notifications,
@@ -136,6 +133,8 @@ impl OverlaySession {
     ) {
         self.drag_active.set(false);
         self.paths_ready.set(true);
+        self.window.set_focusable(false);
+        self.pointer.set((root_x, root_y));
         self.anchor.set((root_x, root_y));
         self.selected_paths.borrow_mut().clear();
         self.selected_paths.borrow_mut().extend_from_slice(paths);
@@ -166,6 +165,8 @@ impl OverlaySession {
         self.drag_active.set(true);
         self.paths_ready.set(false);
         self.anchor.set((root_x, root_y));
+        self.window.set_focusable(false);
+        self.pointer.set((root_x, root_y));
         self.selected_paths.borrow_mut().clear();
         self.detected_files.borrow_mut().clear();
         self.current_category.set(category);
@@ -202,13 +203,8 @@ impl OverlaySession {
 
     /// Update highlighted wedge from current root coordinates.
     pub fn update_root_pointer(&self, root_x: i32, root_y: i32) {
-        let (ax, ay) = self.anchor.get();
-        let (rel_x, rel_y) = wheel_local_point_with_offset(
-            crate::desktop_trigger::state_machine::Point::new(ax, ay),
-            crate::desktop_trigger::state_machine::Point::new(root_x, root_y),
-            self.wheel_size as u32,
-            crate::wheel::WHEEL_TOP_PADDING,
-        );
+        self.pointer.set((root_x, root_y));
+        let (rel_x, rel_y) = self.local_point(root_x, root_y);
         self.wheel.update_drag_hover(rel_x, rel_y);
     }
 
@@ -228,15 +224,16 @@ impl OverlaySession {
 
     /// Release modifier over wedge to execute, or cancel if center/outside.
     pub fn release(&self, root_x: i32, root_y: i32) -> Option<WheelAction> {
-        let (ax, ay) = self.anchor.get();
-        let half = (self.wheel_size as f64) / 2.0;
-        let rel_x = half + (root_x - ax) as f64;
-        let rel_y = half + (root_y - ay) as f64;
+        let (rel_x, rel_y) = self.local_point(root_x, root_y);
         let action = self.wheel.get_action_at(rel_x, rel_y);
         if let Some(action) = action {
             self.finish_gesture_for_action(&action);
-            self.execute(action);
-            Some(action)
+            if self.execute(action) {
+                Some(action)
+            } else {
+                self.hide();
+                None
+            }
         } else {
             self.hide();
             None
@@ -244,32 +241,31 @@ impl OverlaySession {
     }
 
     /// Execute dropped paths at given release point.
-    pub fn drop_paths(&self, root_x: i32, root_y: i32, paths: Vec<PathBuf>) {
+    pub fn drop_paths(&self, root_x: i32, root_y: i32, paths: Vec<PathBuf>) -> bool {
         if !self.drag_active.get() || !self.paths_ready.get() {
             self.hide();
-            return;
+            return false;
         }
         let Ok(paths) = validate_local_paths(&paths) else {
             self.hide();
-            return;
+            return false;
         };
         if paths != *self.selected_paths.borrow() {
             self.hide();
-            return;
+            return false;
         }
-        let (ax, ay) = self.anchor.get();
-        let (rel_x, rel_y) = wheel_local_point_with_offset(
-            crate::desktop_trigger::state_machine::Point::new(ax, ay),
-            crate::desktop_trigger::state_machine::Point::new(root_x, root_y),
-            self.wheel_size as u32,
-            crate::wheel::WHEEL_TOP_PADDING,
-        );
+        let (rel_x, rel_y) = self.local_point(root_x, root_y);
         let action = self.wheel.get_action_at(rel_x, rel_y);
         if let Some(action) = action {
             self.finish_gesture_for_action(&action);
-            self.execute(action);
+            let accepted = self.execute(action);
+            if !accepted {
+                self.hide();
+            }
+            accepted
         } else {
             self.hide();
+            false
         }
     }
 
@@ -294,15 +290,11 @@ impl OverlaySession {
         self.drag_active.set(false);
         self.paths_ready.set(false);
         self.wheel.close();
+        self.window.set_focusable(false);
         self.window.set_visible(false);
     }
 
-    #[allow(dead_code)]
-    pub fn is_visible(&self) -> bool {
-        self.window.is_visible()
-    }
-
-    fn execute(&self, action: WheelAction) {
+    fn execute(&self, action: WheelAction) -> bool {
         let paths = self.selected_paths.borrow().clone();
         let detected = self.detected_files.borrow().clone();
         let mut drag_settings = self.settings.borrow().clone();
@@ -314,21 +306,39 @@ impl OverlaySession {
             Some(&detected),
             Some(&self.window),
             &self.status,
-            &self.selection,
             self.processing.as_ref(),
             &self.poll_active,
             &self.notifications,
             &drag_settings,
-        );
+        )
     }
 
     pub fn update_visual_settings(&self, new_settings: &Settings) {
+        self.wheel_size.set(new_settings.wheel_size as i32);
+        self.window.set_default_size(
+            self.wheel_size.get(),
+            self.wheel_size.get() + crate::wheel::WHEEL_EXTRA_HEIGHT as i32,
+        );
+        self.wheel.widget().set_size_request(
+            self.wheel_size.get(),
+            self.wheel_size.get() + crate::wheel::WHEEL_EXTRA_HEIGHT as i32,
+        );
         self.wheel.set_visual_options(
             new_settings.wheel_size,
             new_settings.wheel_opacity,
             new_settings.animations_enabled,
             &new_settings.accent_color,
         );
+        if self.window.is_visible() {
+            let (x, y) = self.anchor.get();
+            self.reposition_x11(x, y);
+            let (x, y) = self.pointer.get();
+            self.update_root_pointer(x, y);
+        }
+    }
+
+    pub fn set_notifications_enabled(&self, enabled: bool) {
+        self.notifications.set_enabled(enabled);
     }
 
     pub fn status(&self) -> StatusModel {
@@ -339,11 +349,30 @@ impl OverlaySession {
         self.processing.clone()
     }
 
+    fn local_point(&self, root_x: i32, root_y: i32) -> (f64, f64) {
+        let (ax, ay) = self.anchor.get();
+        wheel_local_point_with_offset(
+            crate::desktop_trigger::state_machine::Point::new(ax, ay),
+            crate::desktop_trigger::state_machine::Point::new(root_x, root_y),
+            self.wheel_size.get() as u32,
+            crate::wheel::WHEEL_TOP_PADDING,
+        )
+    }
+
+    pub fn drag_action_ready(&self) -> bool {
+        if !self.drag_active.get() || !self.paths_ready.get() {
+            return false;
+        }
+        let (x, y) = self.pointer.get();
+        let (x, y) = self.local_point(x, y);
+        self.wheel.get_action_at(x, y).is_some()
+    }
+
     fn reposition_x11(&self, root_x: i32, root_y: i32) {
-        let w = self.wheel_size;
-        let h = self.wheel_size + crate::wheel::WHEEL_EXTRA_HEIGHT as i32;
-        let cx = self.wheel_size / 2;
-        let cy = crate::wheel::WHEEL_TOP_PADDING as i32 + self.wheel_size / 2;
+        let w = self.wheel_size.get();
+        let h = w + crate::wheel::WHEEL_EXTRA_HEIGHT as i32;
+        let cx = w / 2;
+        let cy = crate::wheel::WHEEL_TOP_PADDING as i32 + w / 2;
         let x = root_x - cx;
         let y = root_y - cy;
         let size_w = w as u32;
@@ -383,34 +412,24 @@ pub fn build_overlay_window(
     initial_category: WheelCategory,
     paths: &[PathBuf],
 ) {
+    let daemon = crate::app::daemon_overlay(app);
+    let settings = daemon.settings.clone();
+    let status = daemon.status();
     let detected = detect_files_helper(paths);
-    let config_store = Rc::new(ConfigStore::default_location());
-    let initial_settings = config_store.load().unwrap_or_default();
-    let settings = Rc::new(RefCell::new(initial_settings));
-
-    apply_theme(&settings.borrow());
-
-    let status = StatusModel::new();
-    let selection = SelectionModel::new();
-    selection.set_paths(paths.to_vec());
-
-    let processing = match engine_install_root().and_then(|root| {
-        ProcessingService::new(
-            root,
-            settings.borrow().concurrency as usize,
-            settings.borrow().history_limit as usize,
-        )
-        .map_err(|error| error.to_string())
-    }) {
-        Ok(service) => Some(Rc::new(service)),
-        Err(msg) => {
-            status.set_fatal(format!("Processing engines unavailable: {msg}"));
-            None
-        }
-    };
-
-    let processing_poll_active = Rc::new(Cell::new(false));
-    let notifications = NotificationController::new(app, settings.borrow().notifications_enabled);
+    if detected.len() != paths.len() || paths.is_empty() {
+        status
+            .set_fatal("The complete file selection is no longer readable; select the files again");
+        let dialog = adw::AlertDialog::builder()
+            .heading("Cannot open selection")
+            .body("One or more selected files could not be read. Select the files again.")
+            .build();
+        dialog.add_response("close", "Close");
+        dialog.present(None::<&gtk::Window>);
+        return;
+    }
+    let processing = daemon.processing();
+    let processing_poll_active = daemon.poll_active.clone();
+    let notifications = daemon.notifications.clone();
 
     let wheel_size = settings.borrow().wheel_size as i32;
     let w = wheel_size;
@@ -461,33 +480,35 @@ pub fn build_overlay_window(
 
     let paths_clone = paths.to_vec();
     let status_clone = status.clone();
-    let selection_clone = selection.clone();
     let proc_clone = processing.clone();
     let poll_clone = processing_poll_active.clone();
     let notif_clone = notifications.clone();
     let sett_clone = settings.clone();
-    let action_parent = window.clone();
+    let action_parent = window.downgrade();
     let activated = Rc::new(Cell::new(false));
+    let action_activated = activated.clone();
 
     wheel.connect_action_activate(move |action| {
-        if activated.replace(true) {
+        if action_activated.replace(true) {
             return;
         }
+        let Some(action_parent) = action_parent.upgrade() else {
+            return;
+        };
 
         let requires_dialog = crate::app::wheel_action_requires_dialog(&action);
-        execute_wheel_action(
+        let accepted = execute_wheel_action(
             action,
             &paths_clone,
             None,
             Some(&action_parent),
             &status_clone,
-            &selection_clone,
             proc_clone.as_ref(),
             &poll_clone,
             &notif_clone,
             &sett_clone,
         );
-        if !requires_dialog {
+        if !requires_dialog || !accepted {
             action_parent.close();
         }
     });
@@ -555,10 +576,12 @@ pub fn build_overlay_window(
     let win_deact = window.downgrade();
     let was_active = Rc::new(Cell::new(false));
     let was_active_c = was_active.clone();
+    let action_started = activated.clone();
     window.connect_is_active_notify(move |win| {
         if win.is_active() {
             was_active_c.set(true);
         } else if was_active_c.get()
+            && !action_started.get()
             && let Some(w) = win_deact.upgrade()
         {
             w.close();

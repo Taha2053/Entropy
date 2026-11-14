@@ -1,24 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Application shell: window, workspace, drag-and-drop, file picker,
-//! radial wheel composition, status surface, theme, settings, and actions.
+//! Windowless daemon shell, explicit-file overlays, settings, onboarding,
+//! processing history, and byte-preserving local file actions.
 
 use std::cell::{Cell, RefCell};
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
 use adw::prelude::*;
-use entropy_core::capabilities::{
-    FileManagementAction, LossClass, OperationId, WheelAction, WheelCategory, common_capabilities,
-    wheel_items_for_category,
-};
-use entropy_core::config::{ConfigStore, ModifierKey, Settings, ThemeMode, WheelMode};
+use entropy_core::capabilities::{FileManagementAction, OperationId, WheelAction, WheelCategory};
+use entropy_core::config::{ConfigStore, Settings, ThemeMode};
 use entropy_core::jobs::{
     ArchiveFormat, CollisionPolicy, CompressOptions, CompressionMode, ConvertFormat,
     ConvertOptions, CreateArchiveOptions, ExtractArchiveOptions, JobError, JobId, JobProgress,
@@ -30,15 +27,12 @@ use gtk::glib;
 
 use crate::platform::NotificationController;
 use crate::processing::{Event as ProcessingEvent, ProcessingService};
-use crate::selection::{SelectionModel, build_selection_strip};
-use crate::wheel::RadialWheel;
 
 // ── Job status surface state ───────────────────────────────
 
 #[derive(Debug, Clone)]
 pub struct JobView {
     pub id: JobId,
-    pub operation: OperationId,
     pub label: String,
     pub input_count: usize,
     pub status: JobStatus,
@@ -56,19 +50,14 @@ pub struct StatusState {
     pub info_message: Option<String>,
 }
 
-type StatusListener = Box<dyn Fn(&StatusState)>;
+type StatusListener = Rc<dyn Fn(&StatusState)>;
+type WeakStatusListener = Weak<dyn Fn(&StatusState)>;
 
 #[derive(Clone)]
 pub struct StatusModel {
     state: Rc<RefCell<StatusState>>,
-    listeners: Rc<RefCell<Vec<StatusListener>>>,
-}
-
-#[derive(Clone)]
-struct ProcessingUi {
-    service: Option<Rc<ProcessingService>>,
-    poll_active: Rc<Cell<bool>>,
-    notifications: NotificationController,
+    listeners: Rc<RefCell<Vec<WeakStatusListener>>>,
+    history_limit: Rc<Cell<usize>>,
 }
 
 impl StatusModel {
@@ -76,13 +65,13 @@ impl StatusModel {
         Self {
             state: Rc::new(RefCell::new(StatusState::default())),
             listeners: Rc::new(RefCell::new(Vec::new())),
+            history_limit: Rc::new(Cell::new(Settings::default().history_limit as usize)),
         }
     }
 
     pub fn enqueue(&self, request: &JobRequest) {
         self.state.borrow_mut().jobs.push(JobView {
             id: request.id,
-            operation: request.operation,
             label: operation_label(request.operation).to_string(),
             input_count: request.inputs.len(),
             status: JobStatus::Pending,
@@ -115,7 +104,17 @@ impl StatusModel {
                     Self::apply_result(&mut state, result);
                 }
             }
-            ProcessingEvent::Fatal(message) => state.fatal_error = Some(message),
+            ProcessingEvent::Fatal(message) => {
+                for job in &mut state.jobs {
+                    if matches!(job.status, JobStatus::Pending | JobStatus::Running) {
+                        job.status = JobStatus::Failed;
+                        job.errors.push(JobError::EngineFailed {
+                            message: message.clone(),
+                        });
+                    }
+                }
+                state.fatal_error = Some(message);
+            }
         }
         drop(state);
         self.notify();
@@ -145,7 +144,10 @@ impl StatusModel {
     }
 
     pub fn clear_history(&self) {
-        self.state.borrow_mut().jobs.clear();
+        self.state
+            .borrow_mut()
+            .jobs
+            .retain(|job| matches!(job.status, JobStatus::Pending | JobStatus::Running));
         self.notify();
     }
 
@@ -153,14 +155,48 @@ impl StatusModel {
         self.state.borrow().clone()
     }
 
-    pub fn connect_changed<F: Fn(&StatusState) + 'static>(&self, callback: F) {
-        callback(&self.state.borrow());
-        self.listeners.borrow_mut().push(Box::new(callback));
+    pub fn set_history_limit(&self, limit: usize) {
+        self.history_limit.set(limit);
+        self.notify();
+    }
+
+    /// The view owns its subscription; dropping it disconnects the callback.
+    pub fn connect_changed<F: Fn(&StatusState) + 'static>(&self, callback: F) -> StatusListener {
+        let callback: StatusListener = Rc::new(callback);
+        callback(&self.snapshot());
+        self.listeners.borrow_mut().push(Rc::downgrade(&callback));
+        callback
     }
 
     fn notify(&self) {
-        let state = self.state.borrow();
-        for callback in self.listeners.borrow().iter() {
+        let limit = self.history_limit.get();
+        let mut state = self.state.borrow_mut();
+        let mut discard = state
+            .jobs
+            .iter()
+            .filter(|job| !matches!(job.status, JobStatus::Pending | JobStatus::Running))
+            .count()
+            .saturating_sub(limit);
+        state.jobs.retain(|job| {
+            if discard > 0 && !matches!(job.status, JobStatus::Pending | JobStatus::Running) {
+                discard -= 1;
+                false
+            } else {
+                true
+            }
+        });
+        drop(state);
+        let state = self.snapshot();
+        let mut callbacks = Vec::new();
+        self.listeners.borrow_mut().retain(|listener| {
+            if let Some(listener) = listener.upgrade() {
+                callbacks.push(listener);
+                true
+            } else {
+                false
+            }
+        });
+        for callback in callbacks {
             callback(&state);
         }
     }
@@ -201,7 +237,7 @@ fn parse_wheel_category(s: &str) -> Result<WheelCategory, String> {
     }
 }
 
-pub fn parse_launch_command(args: &[String]) -> Result<LaunchCommand, String> {
+pub fn parse_launch_command<S: AsRef<OsStr>>(args: &[S]) -> Result<LaunchCommand, String> {
     let mut is_daemon = false;
     let mut is_overlay = false;
     let mut show_settings = false;
@@ -213,6 +249,7 @@ pub fn parse_launch_command(args: &[String]) -> Result<LaunchCommand, String> {
 
     let mut iter = args.iter().skip(1);
     while let Some(arg) = iter.next() {
+        let arg = arg.as_ref();
         if after_dash_dash {
             paths.push(PathBuf::from(arg));
         } else if arg == "--" {
@@ -232,14 +269,19 @@ pub fn parse_launch_command(args: &[String]) -> Result<LaunchCommand, String> {
             let cat_str = iter.next().ok_or_else(|| {
                 "missing argument for --wheel: expected conversion, tools, or actions".to_string()
             })?;
-            category = Some(parse_wheel_category(cat_str)?);
-        } else if let Some(cat_str) = arg.strip_prefix("--wheel=") {
+            category = Some(parse_wheel_category(
+                cat_str
+                    .as_ref()
+                    .to_str()
+                    .ok_or_else(|| "wheel category must be UTF-8".to_string())?,
+            )?);
+        } else if let Some(cat_str) = arg.to_str().and_then(|arg| arg.strip_prefix("--wheel=")) {
             is_overlay = true;
             category = Some(parse_wheel_category(cat_str)?);
-        } else if !arg.starts_with('-') {
+        } else if !arg.as_bytes().starts_with(b"-") {
             paths.push(PathBuf::from(arg));
         } else {
-            return Err(format!("unknown option '{arg}'"));
+            return Err(format!("unknown option '{}'", arg.to_string_lossy()));
         }
     }
 
@@ -288,6 +330,19 @@ pub fn build_app() -> adw::Application {
     app.connect_activate(on_activate);
     app.connect_open(on_open);
     app.connect_command_line(on_command_line);
+    app.connect_shutdown(|_| {
+        DAEMON_HOLDER.with(|cell| {
+            if let Some(mut holder) = cell.borrow_mut().take() {
+                if let Some(mut handle) = holder.handle.take() {
+                    handle.stop();
+                }
+                holder.overlay.cancel();
+                if let Some(processing) = holder.overlay.processing() {
+                    processing.shutdown();
+                }
+            }
+        });
+    });
 
     app
 }
@@ -302,7 +357,11 @@ fn on_activate(app: &adw::Application) {
 
 fn on_open(app: &adw::Application, files: &[gio::File], _hint: &str) {
     let paths: Vec<PathBuf> = files.iter().filter_map(|f| f.path()).collect();
-    build_window(app, &paths);
+    if paths.is_empty() {
+        open_main_ui(app);
+    } else {
+        crate::overlay::build_overlay_window(app, WheelCategory::Conversion, &paths);
+    }
 }
 
 // ── Command line handler (D-Bus / CLI / ServiceMenus) ─────
@@ -313,12 +372,8 @@ fn on_command_line(
 ) -> glib::ExitCode {
     let raw_args = cmdline.arguments();
     let cwd = cmdline.cwd();
-    let args: Vec<String> = raw_args
-        .into_iter()
-        .map(|s| s.to_string_lossy().to_string())
-        .collect();
 
-    let mut cmd = match parse_launch_command(&args) {
+    let mut cmd = match parse_launch_command(&raw_args) {
         Ok(cmd) => cmd,
         Err(err) => {
             eprintln!("entropy: {err}");
@@ -402,6 +457,17 @@ struct DaemonHolder {
     settings: Rc<RefCell<Settings>>,
 }
 
+pub(crate) fn daemon_overlay(app: &adw::Application) -> Rc<crate::overlay::OverlaySession> {
+    ensure_daemon_running(app);
+    DAEMON_HOLDER.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .expect("daemon initialized")
+            .overlay
+            .clone()
+    })
+}
+
 fn ensure_daemon_running(app: &adw::Application) {
     DAEMON_HOLDER.with(|cell| {
         let mut holder = cell.borrow_mut();
@@ -420,17 +486,19 @@ fn ensure_daemon_running(app: &adw::Application) {
         if let Err(error) = crate::tray::install(app) {
             eprintln!("StatusNotifier unavailable: {error}");
         }
-        let processing = engine_install_root()
-            .and_then(|root| {
-                ProcessingService::new(
-                    root,
-                    settings.borrow().concurrency as usize,
-                    settings.borrow().history_limit as usize,
-                )
-                .map_err(|error| error.to_string())
-            })
-            .ok()
-            .map(Rc::new);
+        let processing_result = engine_install_root().and_then(|root| {
+            ProcessingService::new(
+                root,
+                settings.borrow().concurrency as usize,
+                settings.borrow().history_limit as usize,
+            )
+            .map(Rc::new)
+            .map_err(|error| error.to_string())
+        });
+        let (processing, startup_error) = match processing_result {
+            Ok(processing) => (Some(processing), None),
+            Err(error) => (None, Some(error)),
+        };
 
         let processing_poll_active = Rc::new(Cell::new(false));
         let notifications =
@@ -439,10 +507,26 @@ fn ensure_daemon_running(app: &adw::Application) {
         let overlay_session = crate::overlay::OverlaySession::new(
             app,
             settings.clone(),
-            processing,
-            processing_poll_active,
-            notifications,
+            processing.clone(),
+            processing_poll_active.clone(),
+            notifications.clone(),
         );
+        overlay_session
+            .status()
+            .set_history_limit(settings.borrow().history_limit as usize);
+        if let Some(error) = startup_error {
+            overlay_session
+                .status()
+                .set_fatal(format!("Processing engines unavailable: {error}"));
+        }
+        if let Some(processing) = processing {
+            start_processing_poll(
+                processing,
+                overlay_session.status(),
+                processing_poll_active,
+                notifications,
+            );
+        }
 
         let handle = crate::desktop_trigger::daemon::start_trigger_daemon(
             overlay_session.clone(),
@@ -464,6 +548,21 @@ pub(crate) fn update_daemon_settings(new_settings: &Settings) {
         if let Some(holder) = holder.as_mut() {
             *holder.settings.borrow_mut() = new_settings.clone();
             holder.overlay.update_visual_settings(new_settings);
+            holder
+                .overlay
+                .set_notifications_enabled(new_settings.notifications_enabled);
+            holder
+                .overlay
+                .status()
+                .set_history_limit(new_settings.history_limit as usize);
+            if let Some(service) = holder.overlay.processing()
+                && let Err(error) = service.set_concurrency(new_settings.concurrency as usize)
+            {
+                holder
+                    .overlay
+                    .status()
+                    .set_fatal(format!("Could not apply processing concurrency: {error}"));
+            }
             crate::tray::set_triggers_paused(new_settings.triggers_paused);
             if let Some(mut handle) = holder.handle.take() {
                 handle.stop();
@@ -477,6 +576,13 @@ pub(crate) fn update_daemon_settings(new_settings: &Settings) {
 }
 
 pub fn open_history_window(app: &adw::Application) {
+    ensure_daemon_running(app);
+    for window in app.windows() {
+        if window.title().as_deref() == Some("Entropy History") {
+            window.present();
+            return;
+        }
+    }
     DAEMON_HOLDER.with(|cell| {
         let holder = cell.borrow();
         if let Some(holder) = holder.as_ref() {
@@ -486,13 +592,12 @@ pub fn open_history_window(app: &adw::Application) {
                 .default_width(620)
                 .default_height(520)
                 .build();
-            let parent_c = parent.clone();
             present_history(
                 &parent,
                 &holder.overlay.status(),
                 holder.overlay.processing().as_ref(),
             );
-            parent_c.present();
+            parent.present();
         }
     });
 }
@@ -657,29 +762,49 @@ fn present_standalone_onboarding(
         let store = store.clone();
         let status = status.clone();
         let completed = completed.clone();
+        let parent = window.downgrade();
         Rc::new(move || {
-            if completed.replace(true) {
-                return;
+            if completed.get() {
+                return true;
             }
-            settings.borrow_mut().onboarding_completed = true;
-            if let Err(error) = store.save(&settings.borrow()) {
-                status.set_fatal(format!("Could not save onboarding state: {error}"));
+            let mut updated = settings.borrow().clone();
+            updated.onboarding_completed = true;
+            if let Err(error) = store.save(&updated) {
+                let message = format!("Could not save onboarding state: {error}");
+                status.set_fatal(&message);
+                let dialog = adw::AlertDialog::builder()
+                    .heading("Could not save onboarding")
+                    .body(message)
+                    .build();
+                dialog.add_response("close", "Close");
+                dialog.present(parent.upgrade().as_ref());
+                return false;
             }
+            *settings.borrow_mut() = updated.clone();
+            update_daemon_settings(&updated);
+            completed.set(true);
+            true
         })
     };
     {
         let finish = finish.clone();
-        let window = window.clone();
+        let window = window.downgrade();
         done.connect_clicked(move |_| {
-            finish();
-            window.close();
+            if finish()
+                && let Some(window) = window.upgrade()
+            {
+                window.close();
+            }
         });
     }
     {
         let finish = finish.clone();
         window.connect_close_request(move |_| {
-            finish();
-            glib::Propagation::Proceed
+            if finish() {
+                glib::Propagation::Proceed
+            } else {
+                glib::Propagation::Stop
+            }
         });
     }
 
@@ -701,375 +826,73 @@ fn present_standalone_settings(app: &adw::Application, current: Settings, store:
         .build();
     let dummy_clone = dummy_parent.clone();
     crate::settings::present_settings(&dummy_parent, current, move |new_settings| {
+        let report_error = |message: String| {
+            DAEMON_HOLDER.with(|cell| {
+                if let Some(holder) = cell.borrow().as_ref() {
+                    holder.overlay.status().set_fatal(message.clone());
+                }
+            });
+            let dialog = adw::AlertDialog::builder()
+                .heading("Could not save settings")
+                .body(&message)
+                .build();
+            dialog.add_response("close", "Close");
+            dialog.present(None::<&gtk::Window>);
+        };
+        if let Err(error) = store.save(&new_settings) {
+            report_error(format!("Could not persist settings: {error}"));
+            dummy_clone.close();
+            return;
+        }
         apply_theme(&new_settings);
         if let Err(error) = crate::platform::set_autostart_enabled(new_settings.autostart_enabled) {
-            eprintln!("Could not update autostart: {error}");
+            report_error(format!("Could not update autostart: {error}"));
         }
-        let _ = store.save(&new_settings);
         update_daemon_settings(&new_settings);
         dummy_clone.close();
     });
-}
-// ── Window construction ────────────────────────────────────
-
-fn build_window(app: &adw::Application, initial_paths: &[PathBuf]) {
-    // If a window already exists, feed paths into the existing selection.
-    if let Some(existing) = app.active_window() {
-        if !initial_paths.is_empty() {
-            let variant = initial_paths
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let _ = existing.activate_action("win.add-files", Some(&variant.to_variant()));
+    for widget in gtk::Window::list_toplevels() {
+        if let Ok(preferences) = widget.downcast::<adw::PreferencesWindow>()
+            && preferences.transient_for().as_ref() == Some(dummy_parent.upcast_ref())
+        {
+            preferences.set_application(Some(app));
+            let parent = dummy_parent.downgrade();
+            preferences.connect_close_request(move |_| {
+                if let Some(parent) = parent.upgrade() {
+                    parent.close();
+                }
+                glib::Propagation::Proceed
+            });
         }
-        existing.present();
-        return;
-    }
-
-    // ── Load settings ──────────────────────────────────────
-    let config_store = Rc::new(ConfigStore::default_location());
-    let mut initial_settings = config_store.load().unwrap_or_default();
-    initial_settings.autostart_enabled = crate::platform::autostart_is_enabled();
-    let settings = Rc::new(RefCell::new(initial_settings));
-
-    // ── Apply theme ────────────────────────────────────────
-    apply_theme(&settings.borrow());
-
-    // ── Shared models ──────────────────────────────────────
-    let selection = SelectionModel::new();
-    let status = StatusModel::new();
-    let wheel = Rc::new(RadialWheel::new());
-    {
-        let current = settings.borrow();
-        wheel.set_visual_options(
-            current.wheel_size,
-            current.wheel_opacity,
-            current.animations_enabled,
-            &current.accent_color,
-        );
-    }
-    let processing = match engine_install_root().and_then(|root| {
-        ProcessingService::new(
-            root,
-            settings.borrow().concurrency as usize,
-            settings.borrow().history_limit as usize,
-        )
-        .map_err(|error| error.to_string())
-    }) {
-        Ok(service) => Some(Rc::new(service)),
-        Err(message) => {
-            status.set_fatal(format!("Processing engines unavailable: {message}"));
-            None
-        }
-    };
-    let processing_poll_active = Rc::new(Cell::new(false));
-    let notifications = NotificationController::new(app, settings.borrow().notifications_enabled);
-
-    // ── Main window ────────────────────────────────────────
-    let window = adw::ApplicationWindow::builder()
-        .application(app)
-        .title("Entropy")
-        .default_width(960)
-        .default_height(680)
-        .css_classes(["entropy-window"])
-        .build();
-
-    // ── Header bar ─────────────────────────────────────────
-    let header = adw::HeaderBar::builder().build();
-
-    let settings_button = gtk::Button::builder()
-        .icon_name("entropy-settings-symbolic")
-        .tooltip_text("Settings")
-        .action_name("win.open-settings")
-        .build();
-
-    let history_button = gtk::Button::builder()
-        .icon_name("entropy-history-symbolic")
-        .tooltip_text("History")
-        .action_name("win.open-history")
-        .build();
-    header.pack_end(&settings_button);
-    header.pack_end(&history_button);
-
-    // ── Workspace layout ───────────────────────────────────
-    let workspace = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(12)
-        .css_classes(["workspace"])
-        .vexpand(true)
-        .build();
-
-    // ── Empty state / drop target ──────────────────────────
-    let empty_state = build_empty_state();
-    let drop_area = build_drop_target(&selection, &empty_state);
-    workspace.append(&drop_area);
-
-    // ── Wheel area & secondary controls ────────────────────
-    let wheel_container = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(8)
-        .css_classes(["wheel-area"])
-        .halign(gtk::Align::Center)
-        .valign(gtk::Align::Center)
-        .vexpand(true)
-        .build();
-    wheel_container.append(wheel.widget());
-
-    // Secondary operation controls container
-    let secondary_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .halign(gtk::Align::Center)
-        .spacing(4)
-        .css_classes(["secondary-controls"])
-        .build();
-
-    let secondary_actions_row = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .halign(gtk::Align::Center)
-        .build();
-    secondary_box.append(&secondary_actions_row);
-    wheel_container.append(&secondary_box);
-
-    workspace.append(&wheel_container);
-
-    // ── Selection strip (scrolled) ─────────────────────────
-    let strip = build_selection_strip(&selection);
-    let scrolled_strip = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .vscrollbar_policy(gtk::PolicyType::Automatic)
-        .max_content_height(180)
-        .propagate_natural_height(true)
-        .child(&strip)
-        .build();
-    workspace.append(&scrolled_strip);
-
-    // ── Status / jobs surface ──────────────────────────────
-    let status_bar = build_status_bar(&status, processing.as_ref());
-    workspace.append(&status_bar);
-
-    // ── Assemble toolbar view ──────────────────────────────
-    let toolbar_view = adw::ToolbarView::builder().build();
-    toolbar_view.add_top_bar(&header);
-    toolbar_view.set_content(Some(&workspace));
-
-    window.set_content(Some(&toolbar_view));
-
-    // ── Wire selection → wheel & secondary controls ────────
-    {
-        let wheel_c = wheel.clone();
-        let drop_area_c = drop_area.clone();
-        let wheel_cont = wheel_container.clone();
-        let secondary_row_c = secondary_actions_row.clone();
-        let window_c = window.clone();
-        let status_c = status.clone();
-        let processing_c = processing.clone();
-        let poll_active_c = processing_poll_active.clone();
-        let notifications_c = notifications.clone();
-
-        selection.connect_changed(move |state| {
-            let first_name = state
-                .files
-                .first()
-                .and_then(|file| file.path.file_name())
-                .and_then(|name| name.to_str());
-            let total_bytes: u64 = state.files.iter().map(|f| f.size).sum();
-            let size_str = if total_bytes > 0 {
-                Some(crate::wheel::format_file_size(total_bytes))
-            } else {
-                None
-            };
-            wheel_c.set_selection_context(first_name, state.files.len(), size_str.as_deref());
-            if state.files.is_empty() {
-                drop_area_c.set_visible(true);
-                wheel_cont.set_visible(false);
-                wheel_c.set_actions(Vec::new());
-
-                while let Some(child) = secondary_row_c.first_child() {
-                    secondary_row_c.remove(&child);
-                }
-            } else {
-                drop_area_c.set_visible(false);
-                wheel_cont.set_visible(true);
-
-                let caps = common_capabilities(&state.files);
-                wheel_c.set_actions(caps.clone());
-
-                // Rebuild secondary controls for current capabilities
-                while let Some(child) = secondary_row_c.first_child() {
-                    secondary_row_c.remove(&child);
-                }
-
-                for cap in &caps {
-                    let btn_content = gtk::Box::builder()
-                        .orientation(gtk::Orientation::Horizontal)
-                        .spacing(6)
-                        .build();
-
-                    let icon = gtk::Image::from_icon_name(cap.icon);
-                    btn_content.append(&icon);
-
-                    let label = gtk::Label::new(Some(cap.label));
-                    btn_content.append(&label);
-
-                    let (loss_text, loss_class) = match cap.loss {
-                        LossClass::Lossless => ("Lossless", "loss-badge-lossless"),
-                        LossClass::Lossy => ("Lossy", "loss-badge-lossy"),
-                        LossClass::Configurable => ("Configurable", "loss-badge-configurable"),
-                    };
-                    let loss_badge = gtk::Label::builder()
-                        .label(loss_text)
-                        .css_classes(["loss-badge", loss_class])
-                        .build();
-                    btn_content.append(&loss_badge);
-
-                    let btn = gtk::Button::builder()
-                        .child(&btn_content)
-                        .tooltip_text(format!("{} ({})", cap.label, loss_text))
-                        .css_classes(["secondary-action-button"])
-                        .build();
-
-                    let op_id = cap.operation;
-                    let win_for_act = window_c.clone();
-                    let status_for_act = status_c.clone();
-                    let processing_for_act = processing_c.clone();
-                    let poll_for_act = poll_active_c.clone();
-                    let notifications_for_act = notifications_c.clone();
-                    let files_snapshot = state.files.clone();
-
-                    btn.connect_clicked(move |_| {
-                        dispatch_operation(
-                            op_id,
-                            &files_snapshot,
-                            Some(&win_for_act),
-                            &status_for_act,
-                            processing_for_act.as_ref(),
-                            &poll_for_act,
-                            &notifications_for_act,
-                        );
-                    });
-
-                    secondary_row_c.append(&btn);
-                }
-
-                // Append Clear Selection button
-                let clear_btn = gtk::Button::builder()
-                    .label("Clear")
-                    .tooltip_text("Clear current selection")
-                    .action_name("win.clear-selection")
-                    .css_classes(["flat"])
-                    .build();
-                secondary_row_c.append(&clear_btn);
-            }
-        });
-    }
-
-    let held_modifiers = Rc::new(Cell::new(gtk::gdk::ModifierType::empty()));
-
-    // ── Wire wheel activation → queued request / action ────
-    {
-        let status_c = status.clone();
-        let selection_c = selection.clone();
-        let window_c = window.clone();
-        let processing_c = processing.clone();
-        let poll_active_c = processing_poll_active.clone();
-        let notifications_c = notifications.clone();
-        let settings_c = settings.clone();
-
-        wheel.connect_action_activate(move |action| {
-            let snap = selection_c.snapshot();
-            let paths: Vec<PathBuf> = snap.files.iter().map(|f| f.path.clone()).collect();
-            execute_wheel_action(
-                action,
-                &paths,
-                Some(&snap.files),
-                Some(&window_c),
-                &status_c,
-                &selection_c,
-                processing_c.as_ref(),
-                &poll_active_c,
-                &notifications_c,
-                &settings_c,
-            );
-        });
-    }
-
-    // ── Window actions ─────────────────────────────────────
-    install_actions(
-        &window,
-        &selection,
-        &status,
-        &wheel,
-        &settings,
-        &config_store,
-        ProcessingUi {
-            service: processing.clone(),
-            poll_active: processing_poll_active.clone(),
-            notifications: notifications.clone(),
-        },
-    );
-
-    // ── Keyboard shortcuts ─────────────────────────────────
-    install_shortcuts(&window, &settings.borrow());
-
-    // ── Key controller for hold/toggle wheel activation ───
-    install_key_controller(&window, &wheel, &settings, &selection, &held_modifiers);
-
-    // ── Drag-and-drop for files ────────────────────────────
-    install_dnd(
-        &window,
-        &selection,
-        &wheel,
-        &wheel_container,
-        &drop_area,
-        &status,
-        processing.clone(),
-        &processing_poll_active,
-        &notifications,
-        &settings,
-        &held_modifiers,
-    );
-
-    // ── Feed initial paths ─────────────────────────────────
-    if !initial_paths.is_empty() {
-        selection.set_paths(initial_paths.to_vec());
-    }
-
-    // Initial visibility state
-    if selection.is_empty() {
-        wheel_container.set_visible(false);
-    } else {
-        drop_area.set_visible(false);
-    }
-
-    window.present();
-    if !settings.borrow().onboarding_completed {
-        present_onboarding(
-            &window,
-            settings.clone(),
-            config_store.clone(),
-            status.clone(),
-        );
-    }
-    if let Some(service) = processing {
-        start_processing_poll(service, status, processing_poll_active, notifications);
     }
 }
 
 // ── Operation dispatcher ───────────────────────────────────
 
+/// Shared daemon handles needed to submit and track a dialog-configured job.
+struct DispatchHandles<'a> {
+    status: &'a StatusModel,
+    processing: Option<&'a Rc<ProcessingService>>,
+    poll_active: &'a Rc<Cell<bool>>,
+    notifications: &'a NotificationController,
+    settings: &'a Rc<RefCell<Settings>>,
+}
+
 fn dispatch_operation(
     op: OperationId,
     files: &[entropy_core::detection::DetectedFile],
     window: Option<&adw::ApplicationWindow>,
-    status: &StatusModel,
-    processing: Option<&Rc<ProcessingService>>,
-    poll_active: &Rc<Cell<bool>>,
-    notifications: &NotificationController,
-) {
+    handles: DispatchHandles<'_>,
+) -> bool {
+    let DispatchHandles {
+        status,
+        processing,
+        poll_active,
+        notifications,
+        settings,
+    } = handles;
     if files.is_empty() {
-        return;
+        return false;
     }
 
     let overlay_parent =
@@ -1083,7 +906,7 @@ fn dispatch_operation(
             window.set_focusable(false);
             window.set_visible(false);
         }
-        return;
+        return false;
     };
     let status = status.clone();
     let poll_active = poll_active.clone();
@@ -1094,10 +917,13 @@ fn dispatch_operation(
         }
         let dialog_parent = window.clone();
         let cancel_parent = window.clone();
+        let use_new_ext = op == OperationId::Convert;
+        let output_defaults = settings_output_spec(&settings.borrow(), use_new_ext);
         crate::operation_dialog::present_operation_dialog(
             window,
             op,
             files,
+            output_defaults,
             move |request| {
                 if overlay_parent {
                     dialog_parent.set_focusable(false);
@@ -1123,6 +949,9 @@ fn dispatch_operation(
                 }
             },
         );
+        true
+    } else {
+        false
     }
 }
 
@@ -1138,11 +967,31 @@ fn start_processing_poll(
     let app = notifications.application().clone();
     let mut hold_guard = Some(app.hold());
     glib::timeout_add_local(Duration::from_millis(50), move || {
-        while let Some(event) = processing.poll_event() {
-            if let ProcessingEvent::Finished(result) = &event {
-                notifications.notify_result(result);
+        loop {
+            match processing.try_recv() {
+                Ok(event) => {
+                    if let ProcessingEvent::Finished(result) = &event {
+                        notifications.notify_result(result);
+                    }
+                    status.apply_event(event);
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if status
+                        .snapshot()
+                        .jobs
+                        .iter()
+                        .any(|job| matches!(job.status, JobStatus::Pending | JobStatus::Running))
+                    {
+                        status.apply_event(ProcessingEvent::Fatal(
+                            "Processing worker stopped before completing its jobs".into(),
+                        ));
+                    }
+                    poll_active.set(false);
+                    drop(hold_guard.take());
+                    return glib::ControlFlow::Break;
+                }
             }
-            status.apply_event(event);
         }
         let has_active_jobs = status
             .snapshot()
@@ -1159,161 +1008,12 @@ fn start_processing_poll(
     });
 }
 
-// ── Empty state widget ─────────────────────────────────────
-
-fn build_empty_state() -> gtk::Box {
-    let container = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(10)
-        .halign(gtk::Align::Center)
-        .valign(gtk::Align::Center)
-        .css_classes(["empty-state"])
-        .vexpand(true)
-        .build();
-    container.append(
-        &gtk::Image::builder()
-            .icon_name("io.entropy.Entropy")
-            .pixel_size(64)
-            .css_classes(["empty-state-icon"])
-            .build(),
-    );
-    container.append(
-        &gtk::Label::builder()
-            .label("Drop files to open the action wheel")
-            .css_classes(["empty-state-title"])
-            .build(),
-    );
-    container.append(
-        &gtk::Label::builder()
-            .label("Choose files, or drag them here and hold a modifier while dropping")
-            .wrap(true)
-            .max_width_chars(48)
-            .justify(gtk::Justification::Center)
-            .css_classes(["empty-state-subtitle"])
-            .build(),
-    );
-    let gestures = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .halign(gtk::Align::Center)
-        .build();
-    for (key, label) in [("Shift", "Convert"), ("Ctrl", "Tools"), ("Alt", "Actions")] {
-        let item = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(5)
-            .build();
-        item.append(
-            &gtk::Label::builder()
-                .label(key)
-                .css_classes(["wheel-keycap", "active"])
-                .build(),
-        );
-        item.append(&gtk::Label::new(Some(label)));
-        gestures.append(&item);
-    }
-    container.append(&gestures);
-    container.append(
-        &gtk::Button::builder()
-            .label("Choose files…")
-            .action_name("win.open-files")
-            .css_classes(["suggested-action", "pill"])
-            .build(),
-    );
-    container
-}
-
-fn present_onboarding(
-    parent: &adw::ApplicationWindow,
-    settings: Rc<RefCell<Settings>>,
-    store: Rc<ConfigStore>,
-    status: StatusModel,
-) {
-    let window = adw::Window::builder()
-        .transient_for(parent)
-        .modal(true)
-        .title("Welcome to Entropy")
-        .default_width(540)
-        .default_height(470)
-        .build();
-    let (content, done, keycaps) = build_onboarding_content_box(
-        "Drop files into Entropy. Hold a category key while dropping, move toward an action, then release.",
-        "Dolphin right-click actions remain available when dragging is not convenient.",
-    );
-    window.set_content(Some(&content));
-
-    let completed = Rc::new(Cell::new(false));
-    let finish = {
-        let settings = settings.clone();
-        let store = store.clone();
-        let status = status.clone();
-        let completed = completed.clone();
-        Rc::new(move || {
-            if completed.replace(true) {
-                return;
-            }
-            settings.borrow_mut().onboarding_completed = true;
-            if let Err(error) = store.save(&settings.borrow()) {
-                status.set_fatal(format!("Could not save onboarding state: {error}"));
-            }
-        })
-    };
-    {
-        let finish = finish.clone();
-        let window = window.clone();
-        done.connect_clicked(move |_| {
-            finish();
-            window.close();
-        });
-    }
-    {
-        let finish = finish.clone();
-        window.connect_close_request(move |_| {
-            finish();
-            glib::Propagation::Proceed
-        });
-    }
-
-    let animate = settings.borrow().animations_enabled
-        && gtk::Settings::default().is_none_or(|value| value.is_gtk_enable_animations());
-    if animate {
-        let weak_window = window.downgrade();
-        let keycaps = keycaps.clone();
-        let index = Cell::new(0usize);
-        glib::timeout_add_local(Duration::from_millis(650), move || {
-            let Some(window) = weak_window.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            if !window.is_visible() {
-                return glib::ControlFlow::Break;
-            }
-            for (position, keycap) in keycaps.iter().enumerate() {
-                if position == index.get() {
-                    keycap.add_css_class("active");
-                } else {
-                    keycap.remove_css_class("active");
-                }
-            }
-            index.set((index.get() + 1) % keycaps.len());
-            glib::ControlFlow::Continue
-        });
-    }
-    window.present();
-}
-
-// ── Drop target overlay ────────────────────────────────────
-
-fn build_drop_target(_selection: &SelectionModel, empty_state: &gtk::Box) -> gtk::Box {
-    let drop_area = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .css_classes(["drop-target"])
-        .build();
-    drop_area.append(empty_state);
-    drop_area
-}
-
 // ── Status bar ─────────────────────────────────────────────
 
-fn build_status_bar(status: &StatusModel, processing: Option<&Rc<ProcessingService>>) -> gtk::Box {
+fn build_status_bar(
+    status: &StatusModel,
+    processing: Option<&Rc<ProcessingService>>,
+) -> (gtk::Box, StatusListener) {
     let container = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(4)
@@ -1334,8 +1034,11 @@ fn build_status_bar(status: &StatusModel, processing: Option<&Rc<ProcessingServi
             .label("Cancel all")
             .css_classes(["flat"])
             .build();
+        let status = status.clone();
         cancel_all.connect_clicked(move |_| {
-            let _ = service.cancel_all();
+            if let Err(error) = service.cancel_all() {
+                status.set_fatal(format!("Could not cancel operations: {error}"));
+            }
         });
         summary_row.append(&cancel_all);
     }
@@ -1346,10 +1049,14 @@ fn build_status_bar(status: &StatusModel, processing: Option<&Rc<ProcessingServi
         .spacing(4)
         .build();
     container.append(&jobs_box);
-    let label_c = label.clone();
-    let jobs_c = jobs_box.clone();
+    let label_c = label.downgrade();
+    let jobs_c = jobs_box.downgrade();
     let service = processing.cloned();
-    status.connect_changed(move |state| {
+    let status_c = status.clone();
+    let listener = status.connect_changed(move |state| {
+        let (Some(label_c), Some(jobs_c)) = (label_c.upgrade(), jobs_c.upgrade()) else {
+            return;
+        };
         let active = state
             .jobs
             .iter()
@@ -1376,7 +1083,7 @@ fn build_status_bar(status: &StatusModel, processing: Option<&Rc<ProcessingServi
         while let Some(child) = jobs_c.first_child() {
             jobs_c.remove(&child);
         }
-        for job in state.jobs.iter().rev().take(8) {
+        for job in state.jobs.iter().rev() {
             let row = gtk::Box::builder()
                 .orientation(gtk::Orientation::Horizontal)
                 .spacing(8)
@@ -1393,6 +1100,13 @@ fn build_status_bar(status: &StatusModel, processing: Option<&Rc<ProcessingServi
                     job.status
                 )
             };
+            let details = format!(
+                "{details} · {} ms{}",
+                job.duration_ms,
+                job.size_delta
+                    .map(|delta| format!(" · {delta:+} bytes"))
+                    .unwrap_or_default()
+            );
             row.append(
                 &gtk::Label::builder()
                     .label(details)
@@ -1418,8 +1132,11 @@ fn build_status_bar(status: &StatusModel, processing: Option<&Rc<ProcessingServi
                     .tooltip_text("Cancel operation")
                     .css_classes(["flat"])
                     .build();
+                let status = status_c.clone();
                 cancel.connect_clicked(move |_| {
-                    let _ = service.cancel(id);
+                    if let Err(error) = service.cancel(id) {
+                        status.set_fatal(format!("Could not cancel operation: {error}"));
+                    }
                 });
                 row.append(&cancel);
             } else if let Some(output) = job.outputs.first() {
@@ -1429,18 +1146,21 @@ fn build_status_bar(status: &StatusModel, processing: Option<&Rc<ProcessingServi
                     .tooltip_text("Open output")
                     .css_classes(["flat"])
                     .build();
+                let status = status_c.clone();
                 open.connect_clicked(move |_| {
-                    let _ = gio::AppInfo::launch_default_for_uri(
+                    if let Err(error) = gio::AppInfo::launch_default_for_uri(
                         &file.uri(),
                         None::<&gio::AppLaunchContext>,
-                    );
+                    ) {
+                        status.set_fatal(format!("Could not open output: {error}"));
+                    }
                 });
                 row.append(&open);
             }
             jobs_c.append(&row);
         }
     });
-    container
+    (container, listener)
 }
 
 fn present_history(
@@ -1448,566 +1168,39 @@ fn present_history(
     status: &StatusModel,
     processing: Option<&Rc<ProcessingService>>,
 ) {
-    let dialog = adw::Dialog::builder()
-        .title("Processing History")
-        .content_width(620)
-        .content_height(520)
-        .build();
+    let (status_bar, listener) = build_status_bar(status, processing);
     let toolbar = adw::ToolbarView::new();
     let header = adw::HeaderBar::new();
     if let Some(service) = processing.cloned() {
         let clear = gtk::Button::with_label("Clear");
         let status = status.clone();
-        clear.connect_clicked(move |_| {
-            if service.clear_history().is_ok() {
-                status.clear_history();
-            }
+        clear.connect_clicked(move |_| match service.clear_history() {
+            Ok(()) => status.clear_history(),
+            Err(error) => status.set_fatal(format!("Could not clear history: {error}")),
         });
         header.pack_end(&clear);
     }
+    if let Some(service) = processing
+        && let Err(error) = service.request_history()
+    {
+        status.set_fatal(format!("Could not load history: {error}"));
+    }
     toolbar.add_top_bar(&header);
-    let list = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .css_classes(["boxed-list"])
-        .build();
-    let snapshot = status.snapshot();
-    if snapshot.jobs.is_empty() {
-        list.append(
-            &gtk::Label::builder()
-                .label("No processing history yet")
-                .margin_top(24)
-                .margin_bottom(24)
-                .build(),
-        );
-    } else {
-        for job in snapshot.jobs.iter().rev() {
-            let size = job
-                .size_delta
-                .map(|delta| format!(" · {delta:+} bytes"))
-                .unwrap_or_default();
-            let detail = job
-                .errors
-                .first()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| {
-                    format!(
-                        "{} output{}",
-                        job.outputs.len(),
-                        if job.outputs.len() == 1 { "" } else { "s" }
-                    )
-                });
-            let row = adw::ActionRow::builder()
-                .title(format!("{} — {:?}", job.label, job.status))
-                .subtitle(format!("{detail} · {} ms{size}", job.duration_ms))
-                .build();
-            list.append(&row);
-        }
-    }
-    let scroller = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .child(&list)
-        .build();
-    toolbar.set_content(Some(&scroller));
-    dialog.set_child(Some(&toolbar));
-    dialog.present(Some(parent));
-}
-
-// ── Window actions ─────────────────────────────────────────
-
-fn install_actions(
-    window: &adw::ApplicationWindow,
-    selection: &SelectionModel,
-    status: &StatusModel,
-    wheel: &Rc<RadialWheel>,
-    settings: &Rc<RefCell<Settings>>,
-    config_store: &Rc<ConfigStore>,
-    processing: ProcessingUi,
-) {
-    let action_group = gio::SimpleActionGroup::new();
-
-    // win.open-files — file picker
-    {
-        let sel = selection.clone();
-        let win = window.clone();
-        let action = gio::SimpleAction::new("open-files", None);
-        action.connect_activate(move |_, _| {
-            open_file_dialog(&win, &sel);
-        });
-        action_group.add_action(&action);
-    }
-
-    // win.add-files — programmatic add (from open/dnd)
-    {
-        let sel = selection.clone();
-        let action = gio::SimpleAction::new("add-files", Some(glib::VariantTy::STRING));
-        action.connect_activate(move |_, param| {
-            if let Some(v) = param.and_then(|p| p.get::<String>()) {
-                let paths: Vec<PathBuf> = v.lines().map(PathBuf::from).collect();
-                sel.add_paths(paths);
-            }
-        });
-        action_group.add_action(&action);
-    }
-
-    // win.clear-selection
-    {
-        let sel = selection.clone();
-        let action = gio::SimpleAction::new("clear-selection", None);
-        action.connect_activate(move |_, _| {
-            sel.clear();
-        });
-        action_group.add_action(&action);
-    }
-
-    // win.open-settings — present settings dialog
-    {
-        let win = window.clone();
-        let settings_c = settings.clone();
-        let store = config_store.clone();
-        let notifications_c = processing.notifications.clone();
-        let wheel_c = wheel.clone();
-        let status_c = status.clone();
-        let action = gio::SimpleAction::new("open-settings", None);
-        action.connect_activate(move |_, _| {
-            let current = settings_c.borrow().clone();
-            let settings_c2 = settings_c.clone();
-            let store_c = store.clone();
-            let win_c = win.clone();
-            let notifications_c2 = notifications_c.clone();
-            let wheel_c2 = wheel_c.clone();
-            let status_c2 = status_c.clone();
-            crate::settings::present_settings(&win, current, move |mut new_settings| {
-                apply_theme(&new_settings);
-                notifications_c2.set_enabled(new_settings.notifications_enabled);
-                if let Err(error) =
-                    crate::platform::set_autostart_enabled(new_settings.autostart_enabled)
-                {
-                    new_settings.autostart_enabled = false;
-                    status_c2.set_fatal(format!("Could not update autostart: {error}"));
-                }
-                wheel_c2.set_visual_options(
-                    new_settings.wheel_size,
-                    new_settings.wheel_opacity,
-                    new_settings.animations_enabled,
-                    &new_settings.accent_color,
-                );
-                if let Err(error) = store_c.save(&new_settings) {
-                    status_c2.set_fatal(format!("Could not save settings: {error}"));
-                    return;
-                }
-                *settings_c2.borrow_mut() = new_settings;
-                install_shortcuts_on_window(&win_c, &settings_c2.borrow());
-            });
-        });
-        action_group.add_action(&action);
-    }
-
-    // win.open-history — open history dialog
-    {
-        let win = window.clone();
-        let status_c = status.clone();
-        let processing_c = processing.service.clone();
-        let poll_active_c = processing.poll_active.clone();
-        let notifications_c = processing.notifications.clone();
-        let action = gio::SimpleAction::new("open-history", None);
-        action.connect_activate(move |_, _| {
-            if let Some(service) = &processing_c {
-                let _ = service.request_history();
-                start_processing_poll(
-                    service.clone(),
-                    status_c.clone(),
-                    poll_active_c.clone(),
-                    notifications_c.clone(),
-                );
-            }
-            present_history(&win, &status_c, processing_c.as_ref());
-        });
-        action_group.add_action(&action);
-    }
-
-    // win.toggle-wheel — toggle or open wheel based on configured mode
-    {
-        let wh = wheel.clone();
-        let settings_c = settings.clone();
-        let sel = selection.clone();
-        let action = gio::SimpleAction::new("toggle-wheel", None);
-        action.connect_activate(move |_, _| {
-            if sel.is_empty() {
-                return;
-            }
-            if wh.is_open() {
-                wh.close();
-            } else {
-                let settings = settings_c.borrow();
-                let mode = if settings.sticky_keys_mode {
-                    WheelMode::Toggle
-                } else {
-                    settings.wheel_mode
-                };
-                wh.open(mode);
-                wh.widget().grab_focus();
-            }
-        });
-        action_group.add_action(&action);
-    }
-
-    // win.open-wheel — explicit open
-    {
-        let wh = wheel.clone();
-        let settings_c = settings.clone();
-        let sel = selection.clone();
-        let action = gio::SimpleAction::new("open-wheel", None);
-        action.connect_activate(move |_, _| {
-            if sel.is_empty() {
-                return;
-            }
-            let settings = settings_c.borrow();
-            let mode = if settings.sticky_keys_mode {
-                WheelMode::Toggle
-            } else {
-                settings.wheel_mode
-            };
-            wh.open(mode);
-            wh.widget().grab_focus();
-        });
-        action_group.add_action(&action);
-    }
-
-    // win.close-wheel — explicit close / cancel
-    {
-        let wh = wheel.clone();
-        let action = gio::SimpleAction::new("close-wheel", None);
-        action.connect_activate(move |_, _| {
-            wh.close();
-        });
-        action_group.add_action(&action);
-    }
-
-    // win.cancel — cancels the wheel first, otherwise active jobs
-    {
-        let wh = wheel.clone();
-        let processing_c = processing.service.clone();
-        let action = gio::SimpleAction::new("cancel", None);
-        action.connect_activate(move |_, _| {
-            if wh.is_open() {
-                wh.close();
-            } else if let Some(service) = &processing_c {
-                let _ = service.cancel_all();
-            }
-        });
-        action_group.add_action(&action);
-    }
-
-    // win.organize-pdf — open the dedicated structural page workspace.
-    {
-        let win = window.clone();
-        let action = gio::SimpleAction::new("organize-pdf", Some(glib::VariantTy::STRING));
-        action.connect_activate(move |_, parameter| {
-            let paths = parameter
-                .and_then(|value| value.get::<String>())
-                .map(|value| {
-                    value
-                        .lines()
-                        .filter(|line| !line.is_empty())
-                        .map(PathBuf::from)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            if !paths.is_empty() {
-                crate::pdf_organizer::present_pdf_organizer(&win, paths);
-            }
-        });
-        action_group.add_action(&action);
-    }
-
-    // win.repeat-last — repeat the last dispatched operation
-    {
-        let status_c = status.clone();
-        let sel = selection.clone();
-        let win = window.clone();
-        let processing_c = processing.service.clone();
-        let poll_active_c = processing.poll_active.clone();
-        let notifications_c = processing.notifications.clone();
-        let action = gio::SimpleAction::new("repeat-last", None);
-        action.connect_activate(move |_, _| {
-            let snap = status_c.snapshot();
-            if let Some(last_job) = snap.jobs.last() {
-                let files = sel.snapshot().files;
-                if !files.is_empty() {
-                    dispatch_operation(
-                        last_job.operation,
-                        &files,
-                        Some(&win),
-                        &status_c,
-                        processing_c.as_ref(),
-                        &poll_active_c,
-                        &notifications_c,
-                    );
-                }
-            }
-        });
-        action_group.add_action(&action);
-    }
-
-    window.insert_action_group("win", Some(&action_group));
-}
-
-// ── Keyboard shortcut installation ─────────────────────────
-
-fn install_shortcuts(window: &adw::ApplicationWindow, settings: &Settings) {
-    install_shortcuts_on_window(window, settings);
-}
-
-fn install_shortcuts_on_window(window: &adw::ApplicationWindow, settings: &Settings) {
-    let app = window
-        .application()
-        .expect("window must belong to an application");
-
-    let open_accel = settings
-        .shortcuts
-        .get("open_files")
-        .map(|s| s.as_str())
-        .unwrap_or("<Control>o");
-    let settings_accel = settings
-        .shortcuts
-        .get("settings")
-        .map(|s| s.as_str())
-        .unwrap_or("<Control>comma");
-    let wheel_accel = settings
-        .shortcuts
-        .get("wheel_toggle")
-        .map(|s| s.as_str())
-        .unwrap_or("space");
-    let history_accel = settings
-        .shortcuts
-        .get("history")
-        .map(|s| s.as_str())
-        .unwrap_or("<Control>h");
-    let repeat_accel = settings
-        .shortcuts
-        .get("repeat")
-        .map(|s| s.as_str())
-        .unwrap_or("<Control>r");
-    let cancel_accel = settings
-        .shortcuts
-        .get("cancel")
-        .map(|s| s.as_str())
-        .unwrap_or("Escape");
-
-    app.set_accels_for_action("win.open-files", &[open_accel]);
-    app.set_accels_for_action("win.open-settings", &[settings_accel]);
-    app.set_accels_for_action("win.toggle-wheel", &[wheel_accel]);
-    app.set_accels_for_action("win.open-history", &[history_accel]);
-    app.set_accels_for_action("win.repeat-last", &[repeat_accel]);
-    app.set_accels_for_action("win.cancel", &[cancel_accel]);
-    app.set_accels_for_action(
-        "win.clear-selection",
-        &["<Control>Delete", "<Control>BackSpace"],
-    );
-}
-
-// ── Key controller for hold/toggle wheel activation ────────
-
-fn wheel_accelerator_matches(
-    settings: &Settings,
-    keyval: gtk::gdk::Key,
-    modifiers: gtk::gdk::ModifierType,
-) -> bool {
-    let accelerator = settings
-        .shortcuts
-        .get("wheel")
-        .map(String::as_str)
-        .unwrap_or("space");
-    let Some((configured_key, configured_modifiers)) = gtk::accelerator_parse(accelerator) else {
-        return false;
-    };
-    let relevant = gtk::gdk::ModifierType::SHIFT_MASK
-        | gtk::gdk::ModifierType::CONTROL_MASK
-        | gtk::gdk::ModifierType::ALT_MASK
-        | gtk::gdk::ModifierType::SUPER_MASK;
-    keyval == configured_key && (modifiers & relevant) == (configured_modifiers & relevant)
-}
-
-fn install_key_controller(
-    window: &adw::ApplicationWindow,
-    wheel: &Rc<RadialWheel>,
-    settings: &Rc<RefCell<Settings>>,
-    selection: &SelectionModel,
-    held_modifiers: &Rc<Cell<gtk::gdk::ModifierType>>,
-) {
-    let key_ctrl = gtk::EventControllerKey::new();
-    let wh = wheel.clone();
-    let settings_c = settings.clone();
-    let sel = selection.clone();
-    let held_c1 = held_modifiers.clone();
-
-    key_ctrl.connect_key_pressed(move |_ctrl, keyval, _code, modifiers| {
-        held_c1.set(modifiers);
-        if wheel_accelerator_matches(&settings_c.borrow(), keyval, modifiers) {
-            if sel.is_empty() {
-                return glib::Propagation::Proceed;
-            }
-            let settings = settings_c.borrow();
-            let mode = if settings.sticky_keys_mode {
-                WheelMode::Toggle
-            } else {
-                settings.wheel_mode
-            };
-            match mode {
-                WheelMode::Hold => {
-                    if !wh.is_open() {
-                        wh.open(WheelMode::Hold);
-                        wh.widget().grab_focus();
-                    }
-                    glib::Propagation::Stop
-                }
-                WheelMode::Toggle => {
-                    if wh.is_open() {
-                        wh.close();
-                    } else {
-                        wh.open(WheelMode::Toggle);
-                        wh.widget().grab_focus();
-                    }
-                    glib::Propagation::Stop
-                }
-            }
-        } else if keyval == gtk::gdk::Key::Escape {
-            if wh.is_open() {
-                wh.close();
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
-            }
-        } else {
-            glib::Propagation::Proceed
-        }
-    });
-
-    let wh2 = wheel.clone();
-    let settings_c2 = settings.clone();
-    let held_c2 = held_modifiers.clone();
-    key_ctrl.connect_key_released(move |_ctrl, keyval, _code, modifiers| {
-        held_c2.set(modifiers);
-        if wheel_accelerator_matches(&settings_c2.borrow(), keyval, modifiers) {
-            let settings = settings_c2.borrow();
-            let mode = if settings.sticky_keys_mode {
-                WheelMode::Toggle
-            } else {
-                settings.wheel_mode
-            };
-            if mode == WheelMode::Hold && wh2.is_open() {
-                wh2.release_hold();
-            }
-        }
-    });
-
-    let held_c3 = held_modifiers.clone();
-    key_ctrl.connect_modifiers(move |_ctrl, modifiers| {
-        held_c3.set(modifiers);
+    let listener = RefCell::new(Some(listener));
+    parent.connect_close_request(move |_| {
+        listener.borrow_mut().take();
         glib::Propagation::Proceed
     });
-
-    window.add_controller(key_ctrl);
-}
-
-// ── File dialog ────────────────────────────────────────────
-
-fn open_file_dialog(window: &adw::ApplicationWindow, selection: &SelectionModel) {
-    let dialog = gtk::FileDialog::builder()
-        .title("Choose Files")
-        .modal(true)
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&status_bar)
         .build();
-
-    let sel = selection.clone();
-    dialog.open_multiple(Some(window), None::<&gio::Cancellable>, move |result| {
-        if let Ok(list_model) = result {
-            let mut paths = Vec::new();
-            for i in 0..list_model.n_items() {
-                if let Some(file) = list_model
-                    .item(i)
-                    .and_then(|o| o.downcast::<gio::File>().ok())
-                    && let Some(p) = file.path()
-                {
-                    paths.push(p);
-                }
-            }
-            if !paths.is_empty() {
-                sel.add_paths(paths);
-            }
-        }
-    });
+    toolbar.set_content(Some(&scroller));
+    parent.set_content(Some(&toolbar));
 }
 
-// ── Drag-and-drop ──────────────────────────────────────────
-
-fn modifier_mask(modifier: ModifierKey) -> gtk::gdk::ModifierType {
-    match modifier {
-        ModifierKey::Shift => gtk::gdk::ModifierType::SHIFT_MASK,
-        ModifierKey::Control => gtk::gdk::ModifierType::CONTROL_MASK,
-        ModifierKey::Alt => gtk::gdk::ModifierType::ALT_MASK,
-    }
-}
-
-fn determine_wheel_category_with_settings(
-    drop_modifiers: gtk::gdk::ModifierType,
-    key_modifiers: gtk::gdk::ModifierType,
-    drop_actions: gtk::gdk::DragAction,
-    settings: &Settings,
-) -> WheelCategory {
-    let modifiers = drop_modifiers | key_modifiers;
-    let mappings = [
-        (
-            settings.conversion_modifier,
-            settings.conversion_enabled,
-            WheelCategory::Conversion,
-        ),
-        (
-            settings.tools_modifier,
-            settings.tools_enabled,
-            WheelCategory::ProcessingTools,
-        ),
-        (
-            settings.actions_modifier,
-            settings.actions_enabled,
-            WheelCategory::FileActions,
-        ),
-    ];
-    for (modifier, enabled, category) in mappings {
-        if enabled && modifiers.contains(modifier_mask(modifier)) {
-            return category;
-        }
-    }
-    if drop_actions.contains(gtk::gdk::DragAction::MOVE) && settings.conversion_enabled {
-        WheelCategory::Conversion
-    } else if drop_actions.contains(gtk::gdk::DragAction::ASK) && settings.actions_enabled {
-        WheelCategory::FileActions
-    } else if settings.tools_enabled {
-        WheelCategory::ProcessingTools
-    } else if settings.conversion_enabled {
-        WheelCategory::Conversion
-    } else {
-        WheelCategory::FileActions
-    }
-}
-
-#[cfg(test)]
-fn determine_wheel_category(
-    drop_modifiers: gtk::gdk::ModifierType,
-    key_modifiers: gtk::gdk::ModifierType,
-    drop_actions: gtk::gdk::DragAction,
-) -> WheelCategory {
-    determine_wheel_category_with_settings(
-        drop_modifiers,
-        key_modifiers,
-        drop_actions,
-        &Settings::default(),
-    )
-}
 pub(crate) fn detect_files_helper(paths: &[PathBuf]) -> Vec<entropy_core::detection::DetectedFile> {
-    paths
-        .iter()
-        .filter_map(|p| entropy_core::detection::detect_file(p).ok())
-        .collect()
+    crate::selection::detect_selection(paths).unwrap_or_default()
 }
 
 fn settings_output_spec(settings: &Settings, use_new_ext: bool) -> OutputSpec {
@@ -2037,22 +1230,13 @@ fn settings_output_spec(settings: &Settings, use_new_ext: bool) -> OutputSpec {
         },
     }
 }
-#[allow(deprecated)]
-fn translate_point_to_widget(
-    window: &adw::ApplicationWindow,
-    widget: &gtk::Widget,
-    x: f64,
-    y: f64,
-) -> (f64, f64) {
-    window.translate_coordinates(widget, x, y).unwrap_or((x, y))
-}
 fn submit_direct_request(
     request: JobRequest,
     status: &StatusModel,
     processing: Option<&Rc<ProcessingService>>,
     poll_active: &Rc<Cell<bool>>,
     notifications: &NotificationController,
-) {
+) -> bool {
     if let Some(service) = processing {
         match service.submit(request.clone()) {
             Ok(_) => {
@@ -2063,15 +1247,18 @@ fn submit_direct_request(
                     poll_active.clone(),
                     notifications.clone(),
                 );
+                true
             }
             Err(error) => {
                 status.set_fatal(error.to_string());
+                false
             }
         }
     } else {
         status.set_fatal(
             "Processing engines are unavailable; reinstall the complete Entropy package",
         );
+        false
     }
 }
 
@@ -2088,7 +1275,7 @@ pub(crate) fn wheel_action_requires_dialog(action: &WheelAction) -> bool {
                 | OperationId::CreateArchive
                 | OperationId::Merge
         ),
-        WheelAction::FileAction(FileManagementAction::Rename) => true,
+        WheelAction::FileAction(FileManagementAction::Rename | FileManagementAction::Move) => true,
         _ => false,
     }
 }
@@ -2100,14 +1287,13 @@ pub(crate) fn execute_wheel_action(
     pre_detected: Option<&[entropy_core::detection::DetectedFile]>,
     window: Option<&adw::ApplicationWindow>,
     status: &StatusModel,
-    selection: &SelectionModel,
     processing: Option<&Rc<ProcessingService>>,
     poll_active: &Rc<Cell<bool>>,
     notifications: &NotificationController,
     settings: &Rc<RefCell<Settings>>,
-) {
+) -> bool {
     if paths.is_empty() {
-        return;
+        return false;
     }
 
     let detected_storage;
@@ -2118,7 +1304,16 @@ pub(crate) fn execute_wheel_action(
             &detected_storage
         }
     };
-    selection.set_paths(paths.to_vec());
+    if detected.len() != paths.len()
+        || detected
+            .iter()
+            .zip(paths)
+            .any(|(file, path)| &file.path != path)
+    {
+        status
+            .set_fatal("The complete file selection is no longer readable; select the files again");
+        return false;
+    }
 
     match action {
         WheelAction::Convert(format) => {
@@ -2153,12 +1348,13 @@ pub(crate) fn execute_wheel_action(
                 output: out_spec,
                 options,
             };
-            submit_direct_request(request, status, processing, poll_active, notifications);
+            let ok = submit_direct_request(request, status, processing, poll_active, notifications);
             status.set_info(format!(
                 "Converting {} file(s) to {:?}",
                 paths.len(),
                 format
             ));
+            ok
         }
         WheelAction::Tool(OperationId::Compress) => {
             let is_media = !detected.is_empty()
@@ -2187,19 +1383,13 @@ pub(crate) fn execute_wheel_action(
                 output: out_spec,
                 options,
             };
-            submit_direct_request(request, status, processing, poll_active, notifications);
+            let ok = submit_direct_request(request, status, processing, poll_active, notifications);
             status.set_info(format!("Compressing {} file(s)", paths.len()));
+            ok
         }
         WheelAction::Tool(OperationId::OrganizePdf) => {
-            dispatch_operation(
-                OperationId::OrganizePdf,
-                detected,
-                window,
-                status,
-                processing,
-                poll_active,
-                notifications,
-            );
+            crate::pdf_organizer::present_pdf_organizer(window, paths.to_vec());
+            true
         }
         WheelAction::Tool(OperationId::Rotate) => {
             let out_spec = settings_output_spec(&settings.borrow(), false);
@@ -2212,8 +1402,9 @@ pub(crate) fn execute_wheel_action(
                     angle: RotateAngle::Cw90,
                 }),
             };
-            submit_direct_request(request, status, processing, poll_active, notifications);
+            let ok = submit_direct_request(request, status, processing, poll_active, notifications);
             status.set_info(format!("Rotating {} file(s)", paths.len()));
+            ok
         }
         WheelAction::Tool(OperationId::RemoveMetadata) => {
             let out_spec = settings_output_spec(&settings.borrow(), false);
@@ -2224,8 +1415,9 @@ pub(crate) fn execute_wheel_action(
                 output: out_spec,
                 options: OperationOptions::RemoveMetadata,
             };
-            submit_direct_request(request, status, processing, poll_active, notifications);
+            let ok = submit_direct_request(request, status, processing, poll_active, notifications);
             status.set_info(format!("Stripping metadata from {} file(s)", paths.len()));
+            ok
         }
         WheelAction::Tool(OperationId::ExtractAudio) => {
             let mut out_spec = settings_output_spec(&settings.borrow(), true);
@@ -2237,8 +1429,9 @@ pub(crate) fn execute_wheel_action(
                 output: out_spec,
                 options: OperationOptions::ExtractAudio,
             };
-            submit_direct_request(request, status, processing, poll_active, notifications);
+            let ok = submit_direct_request(request, status, processing, poll_active, notifications);
             status.set_info(format!("Extracting audio from {} file(s)", paths.len()));
+            ok
         }
         WheelAction::Tool(OperationId::RemoveAudio) => {
             let mut out_spec = settings_output_spec(&settings.borrow(), false);
@@ -2250,8 +1443,9 @@ pub(crate) fn execute_wheel_action(
                 output: out_spec,
                 options: OperationOptions::RemoveAudio,
             };
-            submit_direct_request(request, status, processing, poll_active, notifications);
+            let ok = submit_direct_request(request, status, processing, poll_active, notifications);
             status.set_info(format!("Removing audio from {} file(s)", paths.len()));
+            ok
         }
         WheelAction::Tool(OperationId::ExtractArchive) => {
             let out_spec = settings_output_spec(&settings.borrow(), false);
@@ -2269,8 +1463,9 @@ pub(crate) fn execute_wheel_action(
                     destination: dest_dir,
                 }),
             };
-            submit_direct_request(request, status, processing, poll_active, notifications);
+            let ok = submit_direct_request(request, status, processing, poll_active, notifications);
             status.set_info(format!("Extracting {} archive(s)", paths.len()));
+            ok
         }
         WheelAction::Tool(OperationId::CreateArchive) => {
             let out_spec = settings_output_spec(&settings.borrow(), false);
@@ -2284,8 +1479,9 @@ pub(crate) fn execute_wheel_action(
                     compression_level: Some(6),
                 }),
             };
-            submit_direct_request(request, status, processing, poll_active, notifications);
+            let ok = submit_direct_request(request, status, processing, poll_active, notifications);
             status.set_info(format!("Creating archive for {} item(s)", paths.len()));
+            ok
         }
         WheelAction::Tool(OperationId::Merge) => {
             let out_spec = settings_output_spec(&settings.borrow(), false);
@@ -2296,20 +1492,22 @@ pub(crate) fn execute_wheel_action(
                 output: out_spec,
                 options: OperationOptions::Merge,
             };
-            submit_direct_request(request, status, processing, poll_active, notifications);
+            let ok = submit_direct_request(request, status, processing, poll_active, notifications);
             status.set_info(format!("Merging {} file(s)", paths.len()));
+            ok
         }
-        WheelAction::Tool(op) => {
-            dispatch_operation(
-                op,
-                detected,
-                window,
+        WheelAction::Tool(op) => dispatch_operation(
+            op,
+            detected,
+            window,
+            DispatchHandles {
                 status,
                 processing,
                 poll_active,
                 notifications,
-            );
-        }
+                settings,
+            },
+        ),
         WheelAction::FileAction(FileManagementAction::Inspect) => {
             let request = JobRequest {
                 id: JobId::new(),
@@ -2322,8 +1520,9 @@ pub(crate) fn execute_wheel_action(
                 },
                 options: OperationOptions::Inspect,
             };
-            submit_direct_request(request, status, processing, poll_active, notifications);
+            let ok = submit_direct_request(request, status, processing, poll_active, notifications);
             status.set_info(format!("Inspecting {} item(s)", paths.len()));
+            ok
         }
         WheelAction::FileAction(FileManagementAction::FindDuplicates) => {
             let request = JobRequest {
@@ -2337,30 +1536,35 @@ pub(crate) fn execute_wheel_action(
                 },
                 options: OperationOptions::FindDuplicates,
             };
-            submit_direct_request(request, status, processing, poll_active, notifications);
+            let ok = submit_direct_request(request, status, processing, poll_active, notifications);
             status.set_info(format!("Finding duplicates among {} item(s)", paths.len()));
+            ok
         }
-        WheelAction::FileAction(FileManagementAction::Rename) => {
-            dispatch_operation(
-                OperationId::Rename,
-                detected,
-                window,
+        WheelAction::FileAction(FileManagementAction::Rename) => dispatch_operation(
+            OperationId::Rename,
+            detected,
+            window,
+            DispatchHandles {
                 status,
                 processing,
                 poll_active,
                 notifications,
-            );
+                settings,
+            },
+        ),
+        WheelAction::FileAction(FileManagementAction::Move) => {
+            dispatch_move_with_picker(paths, window, status)
         }
         WheelAction::FileAction(action) => {
-            execute_file_action(action, paths, status, &settings.borrow());
+            execute_file_action(action, paths, status, &settings.borrow())
         }
-        WheelAction::More => {}
+        WheelAction::More => false,
     }
 }
 struct FileActionTask {
     action: FileManagementAction,
     paths: Vec<PathBuf>,
-    output_directory: String,
+    output_directory: PathBuf,
     sender: mpsc::SyncSender<Result<String, String>>,
 }
 
@@ -2395,32 +1599,84 @@ pub(crate) fn execute_file_action(
     paths: &[PathBuf],
     status: &StatusModel,
     settings: &Settings,
-) {
-    if action == FileManagementAction::CopyPath {
-        let paths = paths
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if let Some(display) = gtk::gdk::Display::default() {
-            display.clipboard().set_text(&paths);
+) -> bool {
+    if action == FileManagementAction::Share {
+        match crate::file_actions::share(paths) {
+            Err(error) => {
+                status.set_fatal(error);
+                return false;
+            }
+            Ok(receiver) => {
+                status.set_info("Preparing Bluetooth share; folders are sent as ZIP");
+                let status = status.clone();
+                let hold = gio::Application::default().map(|application| application.hold());
+                glib::timeout_add_local(Duration::from_millis(100), move || {
+                    let _keep_application_alive = &hold;
+                    match receiver.try_recv() {
+                        Ok(Ok(())) => status.set_info("Bluetooth recipient picker finished"),
+                        Ok(Err(error)) => status.set_fatal(error),
+                        Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            status.set_fatal("Bluetooth share worker stopped")
+                        }
+                    }
+                    glib::ControlFlow::Break
+                });
+                return true;
+            }
         }
-        status.set_info(format!(
-            "Copied {} path(s) to clipboard",
-            paths.lines().count()
-        ));
-        return;
+    }
+    let desktop_result = match action {
+        FileManagementAction::Float => Some(crate::floating_shelf::show(paths)),
+        FileManagementAction::Terminal => Some(crate::file_actions::terminal(paths)),
+        FileManagementAction::Copy => Some(crate::file_actions::copy(paths)),
+        _ => None,
+    };
+    if let Some(result) = desktop_result {
+        match result {
+            Ok(()) => {
+                status.set_info("File action handed to the desktop");
+                return true;
+            }
+            Err(error) => {
+                status.set_fatal(error);
+                return false;
+            }
+        }
+    }
+    if action == FileManagementAction::Move {
+        return dispatch_move_with_picker(paths, None, status);
+    }
+    if action == FileManagementAction::CopyPath {
+        match crate::file_actions::copy_paths(paths) {
+            Ok(()) => {
+                status.set_info(format!("Copied {} path(s) to clipboard", paths.len()));
+                return true;
+            }
+            Err(error) => {
+                status.set_fatal(error);
+                return false;
+            }
+        }
     }
 
     if !matches!(
         action,
         FileManagementAction::Duplicate | FileManagementAction::Copy | FileManagementAction::Move
     ) {
-        return;
+        return false;
     }
+    enqueue_file_action(action, paths, status, Path::new(&settings.output_directory))
+}
 
+fn enqueue_file_action(
+    action: FileManagementAction,
+    paths: &[PathBuf],
+    status: &StatusModel,
+    output_directory: &Path,
+) -> bool {
     let paths = paths.to_vec();
-    let output_directory = settings.output_directory.trim().to_owned();
+    let output_directory = output_directory.to_path_buf();
     let status = status.clone();
     let (sender, receiver) = mpsc::sync_channel(1);
     if let Err(error) = FILE_ACTION_QUEUE.try_send(FileActionTask {
@@ -2436,10 +1692,12 @@ pub(crate) fn execute_file_action(
             mpsc::TrySendError::Disconnected(_) => "File action worker is unavailable".to_string(),
         };
         status.set_fatal(message);
-        return;
+        return false;
     }
 
+    let hold = gio::Application::default().map(|application| application.hold());
     glib::timeout_add_local(Duration::from_millis(16), move || {
+        let _keep_application_alive = &hold;
         match receiver.try_recv() {
             Ok(Ok(message)) => {
                 status.set_info(message);
@@ -2456,13 +1714,15 @@ pub(crate) fn execute_file_action(
             }
         }
     });
+    true
 }
 
 fn perform_file_action(
     action: FileManagementAction,
     paths: &[PathBuf],
-    output_directory: &str,
+    output_directory: impl AsRef<Path>,
 ) -> Result<String, String> {
+    let output_directory = output_directory.as_ref();
     if paths.is_empty() {
         return Err("No files were supplied".to_owned());
     }
@@ -2470,10 +1730,10 @@ fn perform_file_action(
         validate_file_action_source(path)?;
     }
 
-    let output = if output_directory.is_empty() {
+    let output = if output_directory.as_os_str().is_empty() {
         None
     } else {
-        let output = PathBuf::from(output_directory);
+        let output = output_directory.to_path_buf();
         let metadata = std::fs::symlink_metadata(&output)
             .map_err(|error| format!("Output directory is unavailable: {error}"))?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -2766,250 +2026,62 @@ fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn install_dnd(
-    window: &adw::ApplicationWindow,
-    selection: &SelectionModel,
-    wheel: &Rc<RadialWheel>,
-    wheel_container: &gtk::Box,
-    drop_area: &gtk::Box,
+// ── Move (folder picker → bounded worker) ──────────────────
+
+fn dispatch_move_with_picker(
+    paths: &[PathBuf],
+    window: Option<&adw::ApplicationWindow>,
     status: &StatusModel,
-    processing: Option<Rc<ProcessingService>>,
-    poll_active: &Rc<Cell<bool>>,
-    notifications: &NotificationController,
-    settings: &Rc<RefCell<Settings>>,
-    held_modifiers: &Rc<Cell<gtk::gdk::ModifierType>>,
-) {
-    let drop_target = gtk::DropTarget::builder()
-        .actions(
-            gtk::gdk::DragAction::COPY | gtk::gdk::DragAction::MOVE | gtk::gdk::DragAction::ASK,
-        )
+) -> bool {
+    let dialog = gtk::FileDialog::builder()
+        .title("Choose move destination")
+        .modal(true)
         .build();
-    drop_target.set_types(&[gtk::gdk::FileList::static_type()]);
-    drop_target.set_preload(true);
 
-    let active_drag_category = Rc::new(Cell::new(WheelCategory::ProcessingTools));
+    // Set initial folder to the first file's parent, if available.
+    if let Some(parent) = paths.first().and_then(|p| p.parent()) {
+        dialog.set_initial_folder(Some(&gio::File::for_path(parent)));
+    }
 
-    // Connect enter
-    {
-        let window = window.clone();
-        let wheel = wheel.clone();
-        let wheel_container = wheel_container.clone();
-        let drop_area = drop_area.clone();
-        let selection = selection.clone();
-        let held_modifiers = held_modifiers.clone();
-        let active_drag_category = active_drag_category.clone();
-        let settings = settings.clone();
+    let paths = paths.to_vec();
+    let status = status.clone();
 
-        drop_target.connect_enter(move |target, x, y| {
-            drop_area.add_css_class("drop-active");
-            if crate::tray::triggers_paused() {
-                drop_area.remove_css_class("drop-active");
-                return gtk::gdk::DragAction::empty();
-            }
+    let overlay_parent = window
+        .filter(|window| window.title().as_deref() == Some("Entropy Radial Overlay"))
+        .cloned();
+    let hold = gio::Application::default().map(|application| application.hold());
 
-            let drop_mods = target
-                .current_drop()
-                .map(|d| d.device().modifier_state())
-                .unwrap_or_else(gtk::gdk::ModifierType::empty);
-            let key_mods = held_modifiers.get();
-            let actions = target
-                .current_drop()
-                .map(|d| d.actions())
-                .unwrap_or_else(gtk::gdk::DragAction::empty);
-
-            let category = determine_wheel_category_with_settings(
-                drop_mods,
-                key_mods,
-                actions,
-                &settings.borrow(),
-            );
-            active_drag_category.set(category);
-
-            let paths = if let Some(val) = target.value() {
-                if let Ok(file_list) = val.get::<gtk::gdk::FileList>() {
-                    file_list
-                        .files()
-                        .iter()
-                        .filter_map(|f| f.path())
-                        .collect::<Vec<_>>()
+    dialog.select_folder(window, None::<&gio::Cancellable>, move |result| {
+        let _keep_application_alive = &hold;
+        if let Some(window) = overlay_parent {
+            window.set_focusable(false);
+            window.close();
+        }
+        let folder = match result {
+            Ok(folder) => folder,
+            Err(error) => {
+                if error.matches(gtk::DialogError::Dismissed)
+                    || error.matches(gtk::DialogError::Cancelled)
+                    || error.matches(gio::IOErrorEnum::Cancelled)
+                {
+                    status.set_info("Move cancelled");
                 } else {
-                    Vec::new()
+                    status.set_fatal(format!("Could not choose move destination: {error}"));
                 }
-            } else {
-                Vec::new()
-            };
-
-            let detected = if !paths.is_empty() {
-                detect_files_helper(&paths)
-            } else {
-                selection.snapshot().files
-            };
-
-            let items = wheel_items_for_category(category, &detected);
-            wheel.set_wheel_items(category, items);
-
-            drop_area.set_visible(false);
-            wheel_container.set_visible(true);
-
-            if !wheel.is_open() {
-                let settings = settings.borrow();
-                let mode = if settings.sticky_keys_mode {
-                    WheelMode::Toggle
-                } else {
-                    WheelMode::Hold
-                };
-                wheel.open(mode);
+                return;
             }
-
-            let (wx, wy) = translate_point_to_widget(&window, wheel.widget().upcast_ref(), x, y);
-            wheel.update_drag_hover(wx, wy);
-
-            gtk::gdk::DragAction::COPY
-        });
-    }
-
-    // Connect motion
-    {
-        let window = window.clone();
-        let wheel = wheel.clone();
-        let selection = selection.clone();
-        let held_modifiers = held_modifiers.clone();
-        let active_drag_category = active_drag_category.clone();
-        let settings = settings.clone();
-
-        drop_target.connect_motion(move |target, x, y| {
-            let drop_mods = target
-                .current_drop()
-                .map(|d| d.device().modifier_state())
-                .unwrap_or_else(gtk::gdk::ModifierType::empty);
-            let key_mods = held_modifiers.get();
-            let actions = target
-                .current_drop()
-                .map(|d| d.actions())
-                .unwrap_or_else(gtk::gdk::DragAction::empty);
-
-            let category = determine_wheel_category_with_settings(
-                drop_mods,
-                key_mods,
-                actions,
-                &settings.borrow(),
+        };
+        let Some(dest) = folder.path() else {
+            status.set_fatal(
+                "The selected folder is not a local path; \
+                     move only supports local directories",
             );
-            if category != active_drag_category.get() {
-                active_drag_category.set(category);
-                let paths = if let Some(val) = target.value() {
-                    if let Ok(file_list) = val.get::<gtk::gdk::FileList>() {
-                        file_list
-                            .files()
-                            .iter()
-                            .filter_map(|f| f.path())
-                            .collect::<Vec<_>>()
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                };
-                let detected = if !paths.is_empty() {
-                    detect_files_helper(&paths)
-                } else {
-                    selection.snapshot().files
-                };
-                let items = wheel_items_for_category(category, &detected);
-                wheel.set_wheel_items(category, items);
-            }
+            return;
+        };
 
-            let (wx, wy) = translate_point_to_widget(&window, wheel.widget().upcast_ref(), x, y);
-            let hover_idx = wheel.update_drag_hover(wx, wy);
-            if hover_idx.is_some() {
-                gtk::gdk::DragAction::COPY
-            } else {
-                gtk::gdk::DragAction::empty()
-            }
-        });
-    }
-
-    // Connect leave
-    {
-        let wheel = wheel.clone();
-        let drop_area = drop_area.clone();
-        let wheel_container = wheel_container.clone();
-        let selection = selection.clone();
-
-        drop_target.connect_leave(move |_| {
-            drop_area.remove_css_class("drop-active");
-            wheel.close();
-            if selection.is_empty() {
-                drop_area.set_visible(true);
-                wheel_container.set_visible(false);
-            }
-        });
-    }
-
-    // Connect drop
-    {
-        let window = window.clone();
-        let wheel = wheel.clone();
-        let drop_area = drop_area.clone();
-        let wheel_container = wheel_container.clone();
-        let selection = selection.clone();
-        let status = status.clone();
-        let processing = processing.clone();
-        let poll_active = poll_active.clone();
-        let notifications = notifications.clone();
-        let settings = settings.clone();
-
-        drop_target.connect_drop(move |_, value, x, y| {
-            drop_area.remove_css_class("drop-active");
-
-            let (wx, wy) = translate_point_to_widget(&window, wheel.widget().upcast_ref(), x, y);
-            let action = wheel.get_action_at(wx, wy);
-
-            // Close the wheel on drop
-            wheel.close();
-
-            let Some(chosen_action) = action else {
-                // Drop was outside valid wedge (or in dead zone) -> cancelled
-                if selection.is_empty() {
-                    drop_area.set_visible(true);
-                    wheel_container.set_visible(false);
-                }
-                return false;
-            };
-
-            let paths: Vec<PathBuf> = if let Ok(file_list) = value.get::<gtk::gdk::FileList>() {
-                file_list.files().iter().filter_map(|f| f.path()).collect()
-            } else {
-                Vec::new()
-            };
-
-            if paths.is_empty() {
-                if selection.is_empty() {
-                    drop_area.set_visible(true);
-                    wheel_container.set_visible(false);
-                }
-                return false;
-            }
-
-            // Execute the selected action immediately!
-            execute_wheel_action(
-                chosen_action,
-                &paths,
-                None,
-                Some(&window),
-                &status,
-                &selection,
-                processing.as_ref(),
-                &poll_active,
-                &notifications,
-                &settings,
-            );
-
-            true
-        });
-    }
-
-    window.add_controller(drop_target);
+        enqueue_file_action(FileManagementAction::Move, &paths, &status, &dest);
+    });
+    true
 }
 
 pub(crate) fn engine_install_root() -> Result<PathBuf, String> {
@@ -3146,78 +2218,6 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn test_determine_wheel_category_modifiers() {
-        // Shift modifier
-        assert_eq!(
-            determine_wheel_category(
-                gtk::gdk::ModifierType::SHIFT_MASK,
-                gtk::gdk::ModifierType::empty(),
-                gtk::gdk::DragAction::empty()
-            ),
-            WheelCategory::Conversion
-        );
-
-        // Control modifier
-        assert_eq!(
-            determine_wheel_category(
-                gtk::gdk::ModifierType::CONTROL_MASK,
-                gtk::gdk::ModifierType::empty(),
-                gtk::gdk::DragAction::empty()
-            ),
-            WheelCategory::ProcessingTools
-        );
-
-        // Alt modifier
-        assert_eq!(
-            determine_wheel_category(
-                gtk::gdk::ModifierType::ALT_MASK,
-                gtk::gdk::ModifierType::empty(),
-                gtk::gdk::DragAction::empty()
-            ),
-            WheelCategory::FileActions
-        );
-
-        // Key controller modifier takes precedence if device modifier empty
-        assert_eq!(
-            determine_wheel_category(
-                gtk::gdk::ModifierType::empty(),
-                gtk::gdk::ModifierType::SHIFT_MASK,
-                gtk::gdk::DragAction::empty()
-            ),
-            WheelCategory::Conversion
-        );
-
-        // DND action fallbacks
-        assert_eq!(
-            determine_wheel_category(
-                gtk::gdk::ModifierType::empty(),
-                gtk::gdk::ModifierType::empty(),
-                gtk::gdk::DragAction::MOVE
-            ),
-            WheelCategory::Conversion
-        );
-
-        assert_eq!(
-            determine_wheel_category(
-                gtk::gdk::ModifierType::empty(),
-                gtk::gdk::ModifierType::empty(),
-                gtk::gdk::DragAction::ASK
-            ),
-            WheelCategory::FileActions
-        );
-
-        // Default when no modifier
-        assert_eq!(
-            determine_wheel_category(
-                gtk::gdk::ModifierType::empty(),
-                gtk::gdk::ModifierType::empty(),
-                gtk::gdk::DragAction::COPY
-            ),
-            WheelCategory::ProcessingTools
-        );
-    }
-
-    #[test]
     fn test_settings_output_spec_conversion() {
         let s = Settings {
             output_directory: String::new(),
@@ -3344,7 +2344,7 @@ mod tests {
         perform_file_action(
             FileManagementAction::Copy,
             std::slice::from_ref(&source),
-            &output_dir.display().to_string(),
+            output_dir.display().to_string(),
         )
         .unwrap();
 

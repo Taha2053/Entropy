@@ -24,3 +24,4 @@ tokio-util.workspace = true
 thiserror.workspace = true
 x11rb.workspace = true
 zbus.workspace = true
+zruntime.workspace = true

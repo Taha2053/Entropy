@@ -23,6 +23,7 @@
 //!   - Atomic no-clobber publication via `OutputTransaction`
 //!   - Monotonic per-item progress reporting and responsive cancellation
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -49,7 +50,7 @@ use crate::output::{OutputTransaction, OutputValidator};
 use crate::process::{ProcessRunner, ProcessSpec};
 use crate::scheduler::{Backend, JobContext};
 
-/// Maximum encoded PDF size accepted by in-process `lopdf` parsing.
+/// Maximum encoded PDF size accepted by the isolated parser worker.
 pub const MAX_PDF_INPUT_BYTES: u64 = 512 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -65,6 +66,7 @@ pub const MAX_PDF_INPUT_BYTES: u64 = 512 * 1024 * 1024;
 pub struct PdfOutputValidator {
     pub expected_pages: Option<usize>,
     pub expected_rotation: Option<i64>,
+    pub expected_rotations: Vec<i64>,
     pub expected_text_markers: Vec<String>,
     pub expected_info_absent: bool,
 }
@@ -81,6 +83,11 @@ impl PdfOutputValidator {
 
     pub fn with_rotation(mut self, rotation: i64) -> Self {
         self.expected_rotation = Some(rotation);
+        self
+    }
+
+    pub fn with_rotations(mut self, rotations: impl IntoIterator<Item = i64>) -> Self {
+        self.expected_rotations = rotations.into_iter().collect();
         self
     }
 
@@ -135,8 +142,8 @@ impl OutputValidator for PdfOutputValidator {
             });
         }
 
-        // 3. Reopen with lopdf
-        let doc = Document::load(output).map_err(|e| EngineError::ValidationFailed {
+        // 3. Reopen with bounded parser
+        let doc = parse_pdf_bounded(output, None).map_err(|e| EngineError::ValidationFailed {
             message: format!("failed to reopen produced PDF {}: {e}", output.display()),
         })?;
 
@@ -154,22 +161,27 @@ impl OutputValidator for PdfOutputValidator {
             });
         }
 
-        // 5. Assert rotation
-        if let Some(expected_rot) = self.expected_rotation {
-            for (page_num, &page_id) in &pages {
-                let page_dict =
-                    doc.get_dictionary(page_id)
-                        .map_err(|e| EngineError::ValidationFailed {
-                            message: format!("failed to get dictionary for page {page_num}: {e}"),
-                        })?;
-                let rot = page_dict
-                    .get(b"Rotate")
-                    .and_then(Object::as_i64)
-                    .unwrap_or(0);
-                if rot != expected_rot {
+        // 5. Assert per-page rotation sequence
+        if !self.expected_rotations.is_empty() || self.expected_rotation.is_some() {
+            let mut sorted_pages: Vec<_> = pages.iter().collect();
+            sorted_pages.sort_by_key(|&(num, _)| num);
+            for (idx, (page_num, page_id)) in sorted_pages.iter().map(|&(n, p)| (n, *p)).enumerate()
+            {
+                let effective_rot = find_inherited_attribute(&doc, page_id, b"Rotate")
+                    .and_then(|o| o.as_i64())
+                    .unwrap_or(0_i64)
+                    .rem_euclid(360);
+                let expected_rot = if let Some(rot) = self.expected_rotations.get(idx).copied() {
+                    rot
+                } else {
+                    self.expected_rotation.unwrap_or_default()
+                }
+                .rem_euclid(360);
+
+                if effective_rot != expected_rot {
                     return Err(EngineError::ValidationFailed {
                         message: format!(
-                            "expected page {page_num} rotation {expected_rot}, but found {rot}"
+                            "expected page {page_num} rotation {expected_rot}, but found effective rotation {effective_rot}"
                         ),
                     });
                 }
@@ -306,73 +318,196 @@ fn format_to_extension(fmt: ConvertFormat) -> &'static str {
 ///
 /// Fails with `JobError::EngineFailed` indicating password required for encrypted inputs,
 /// or `JobError::InvalidRequest` for malformed/corrupted PDFs.
-fn validate_and_load_pdf(path: &Path) -> Result<Document, JobError> {
+pub fn parse_pdf_bounded(path: &Path, password: Option<&str>) -> Result<Document, JobError> {
+    open_pdf_isolated(path, password).map_err(|error| match error {
+        PdfOpenError::PasswordRequired => JobError::EngineFailed {
+            message: format!("password required: encrypted document: {}", path.display()),
+        },
+        PdfOpenError::IncorrectPassword => JobError::InvalidRequest {
+            message: format!(
+                "incorrect password for encrypted document: {}",
+                path.display()
+            ),
+        },
+        PdfOpenError::Failed(error) => error,
+    })
+}
+
+/// Typed outcome of opening a PDF through the isolated parser worker.
+#[derive(Debug)]
+pub(crate) enum PdfOpenError {
+    /// The document is encrypted and no password was supplied.
+    PasswordRequired,
+    /// A password was supplied but authentication failed.
+    IncorrectPassword,
+    /// Malformed input, limits exceeded, or worker failure.
+    Failed(JobError),
+}
+
+/// Worker exit codes. Anything else non-zero is a generic failure.
+const PDF_WORKER_EXIT_PASSWORD_REQUIRED: i32 = 2;
+const PDF_WORKER_EXIT_INCORRECT_PASSWORD: i32 = 3;
+
+/// Parse a PDF in the resource-limited worker subprocess and reopen its
+/// normalized output, classifying password outcomes by worker exit code.
+pub(crate) fn open_pdf_isolated(
+    path: &Path,
+    password: Option<&str>,
+) -> Result<Document, PdfOpenError> {
+    let fail = PdfOpenError::Failed;
+    if password.is_some_and(|password| password.len() > 1024) {
+        return Err(fail(JobError::InvalidRequest {
+            message: "PDF password exceeds 1024 bytes".into(),
+        }));
+    }
     if !path.exists() {
-        return Err(JobError::InputNotFound {
+        return Err(fail(JobError::InputNotFound {
             path: path.to_path_buf(),
-        });
+        }));
     }
     let encoded_bytes = fs::metadata(path)
-        .map_err(|error| JobError::EngineFailed {
-            message: format!("failed to inspect PDF {}: {error}", path.display()),
+        .map_err(|error| {
+            fail(JobError::EngineFailed {
+                message: format!("failed to inspect PDF {}: {error}", path.display()),
+            })
         })?
         .len();
     if encoded_bytes > MAX_PDF_INPUT_BYTES {
-        return Err(JobError::InvalidRequest {
+        return Err(fail(JobError::InvalidRequest {
             message: format!(
-                "PDF exceeds the {} MiB in-process safety limit",
+                "PDF exceeds the {} MiB isolated-parser safety limit",
                 MAX_PDF_INPUT_BYTES / (1024 * 1024)
             ),
-        });
+        }));
     }
 
-    let mut file = File::open(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::PermissionDenied {
-            JobError::PermissionDenied {
-                path: path.to_path_buf(),
-            }
-        } else {
-            JobError::EngineFailed {
-                message: format!("failed to open input file {}: {e}", path.display()),
+    let temp_dir = tempfile::TempDir::new().map_err(|e| {
+        fail(JobError::EngineFailed {
+            message: format!("failed to create temp dir for PDF worker: {e}"),
+        })
+    })?;
+    let output_path = temp_dir.path().join("normalized.pdf");
+
+    let exe = std::env::current_exe().map_err(|e| {
+        fail(JobError::EngineFailed {
+            message: format!("failed to get current executable for PDF worker: {e}"),
+        })
+    })?;
+
+    let mut cmd = std::process::Command::new(exe);
+    // In test hosts this selects the real worker entrypoint, never the complete
+    // harness. The production entrypoint handles worker mode before CLI parsing.
+    cmd.args([
+        "--exact",
+        "entropy_pdf_worker_entry",
+        "--ignored",
+        "--nocapture",
+    ]);
+    cmd.env_clear();
+    cmd.env("ENTROPY_PDF_WORKER", "1");
+    cmd.env("ENTROPY_PDF_INPUT", path);
+    cmd.env("ENTROPY_PDF_OUTPUT", &output_path);
+    cmd.env("LC_ALL", "C.UTF-8");
+    cmd.env("LANG", "C.UTF-8");
+    cmd.env("RAYON_NUM_THREADS", "1");
+
+    if let Err(e) = crate::process::limit_pdf_worker(&mut cmd) {
+        return Err(fail(JobError::EngineFailed {
+            message: format!("failed to apply PDF worker resource limits: {e}"),
+        }));
+    }
+
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::null());
+    cmd.stderr(std::process::Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| {
+        fail(JobError::EngineFailed {
+            message: format!("failed to spawn PDF worker process: {e}"),
+        })
+    })?;
+
+    let guard = crate::process::ProcessGroupGuard(Some(child.id() as i32));
+    let mut stderr = child.stderr.take().expect("piped worker stderr");
+    let stderr_reader = std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut buffer = [0u8; 1024];
+        loop {
+            match stderr.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    let retain = count.min(8192 - captured.len());
+                    captured.extend_from_slice(&buffer[..retain]);
+                }
             }
         }
+        captured
+    });
+    let result = (|| -> Result<std::process::ExitStatus, std::io::Error> {
+        if let Some(mut stdin) = child.stdin.take()
+            && let Some(password) = password
+        {
+            stdin.write_all(password.as_bytes())?;
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(35);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "PDF parser exceeded its 35-second wall-clock limit",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    })();
+    // Kill the complete private process group before joining its pipe reader.
+    // Reap the leader on every path, including timeout and stdin/write errors.
+    drop(guard);
+    let _ = child.kill();
+    let _ = child.wait();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    let status = result.map_err(|error| {
+        fail(JobError::EngineFailed {
+            message: format!("isolated PDF parser failed: {error}"),
+        })
     })?;
-
-    let mut head = [0u8; 1024];
-    let bytes_read = file.read(&mut head).map_err(|e| JobError::EngineFailed {
-        message: format!("failed to read input file header {}: {e}", path.display()),
-    })?;
-    if !head[..bytes_read].windows(5).any(|w| w == b"%PDF-") {
-        return Err(JobError::InvalidRequest {
-            message: format!("malformed PDF header in {}", path.display()),
-        });
+    if !status.success() {
+        match status.code() {
+            Some(PDF_WORKER_EXIT_PASSWORD_REQUIRED) => return Err(PdfOpenError::PasswordRequired),
+            Some(PDF_WORKER_EXIT_INCORRECT_PASSWORD) => {
+                return Err(PdfOpenError::IncorrectPassword);
+            }
+            _ => {}
+        }
+        let stderr = String::from_utf8_lossy(&stderr);
+        return Err(fail(JobError::InvalidRequest {
+            message: format!(
+                "malformed PDF or worker error in {}: {stderr}",
+                path.display()
+            ),
+        }));
     }
 
-    let doc = match Document::load(path) {
-        Ok(doc) => doc,
-        Err(e) => match &e {
-            lopdf::Error::Decryption(_)
-            | lopdf::Error::AlreadyEncrypted
-            | lopdf::Error::UnsupportedSecurityHandler(_) => {
-                return Err(JobError::EngineFailed {
-                    message: format!("password required: encrypted document: {}", path.display()),
-                });
-            }
-            _ => {
-                return Err(JobError::InvalidRequest {
-                    message: format!("malformed PDF {}: {e}", path.display()),
-                });
-            }
-        },
-    };
+    let doc = Document::load(&output_path).map_err(|e| {
+        fail(JobError::InvalidRequest {
+            message: format!("failed to load normalized PDF {}: {e}", path.display()),
+        })
+    })?;
 
+    // The worker always writes a decrypted copy; a still-encrypted result
+    // means it could not be decrypted with the available credentials.
     if doc.is_encrypted() {
-        return Err(JobError::EngineFailed {
-            message: format!("password required: encrypted document: {}", path.display()),
-        });
+        return Err(PdfOpenError::PasswordRequired);
     }
 
     Ok(doc)
+}
+
+fn validate_and_load_pdf(path: &Path) -> Result<Document, JobError> {
+    parse_pdf_bounded(path, None)
 }
 
 /// Walk up `/Parent` links to locate an inheritable page attribute (e.g. MediaBox, Resources, Rotate).
@@ -432,6 +567,87 @@ fn create_output_transaction(
     } else {
         OutputTransaction::new_with_source(dest, input, collision).map_err(JobError::from)
     }
+}
+
+/// Per-document inspection data published as the Inspect JSON report.
+#[derive(Debug, serde::Serialize)]
+struct PdfInspectReport {
+    path: PathBuf,
+    pdf_version: String,
+    page_count: usize,
+    pages: Vec<PdfInspectPage>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct PdfInspectPage {
+    number: u32,
+    /// MediaBox width/height in PDF points, before `/Rotate`.
+    width_pt: Option<f32>,
+    height_pt: Option<f32>,
+    rotation: i64,
+}
+
+impl PdfInspectReport {
+    fn from_document(path: &Path, doc: &Document) -> Self {
+        let pages = doc
+            .get_pages()
+            .into_iter()
+            .map(|(number, page_id)| {
+                let size = find_inherited_attribute(doc, page_id, b"MediaBox")
+                    .ok()
+                    .and_then(|object| {
+                        let values = object.as_array().ok()?;
+                        let coordinates: Vec<f32> = values
+                            .iter()
+                            .map(|value| value.as_float().ok())
+                            .collect::<Option<_>>()?;
+                        let [x0, y0, x1, y1] = coordinates.as_slice() else {
+                            return None;
+                        };
+                        Some(((x1 - x0).abs(), (y1 - y0).abs()))
+                    });
+                let rotation = find_inherited_attribute(doc, page_id, b"Rotate")
+                    .ok()
+                    .and_then(|object| object.as_i64().ok())
+                    .unwrap_or(0);
+                PdfInspectPage {
+                    number,
+                    width_pt: size.map(|(width, _)| width),
+                    height_pt: size.map(|(_, height)| height),
+                    rotation,
+                }
+            })
+            .collect::<Vec<_>>();
+        Self {
+            path: path.to_path_buf(),
+            pdf_version: doc.version.clone(),
+            page_count: pages.len(),
+            pages,
+        }
+    }
+}
+
+/// Publish one JSON inspection report for the whole request.
+pub(crate) fn publish_inspect_report<T: serde::Serialize + ?Sized>(
+    request: &JobRequest,
+    report: &T,
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> Result<PathBuf, JobError> {
+    let directory = match &request.output.location {
+        OutputLocation::Directory(directory) => directory.clone(),
+        OutputLocation::SameDirectory => request
+            .inputs
+            .first()
+            .and_then(|input| input.parent())
+            .ok_or_else(|| JobError::InvalidRequest {
+                message: "inspection input has no parent directory".into(),
+            })?
+            .to_path_buf(),
+    };
+    let destination = directory.join(format!("entropy-inspect-{}.json", request.id));
+    OutputTransaction::new(destination, request.output.collision)
+        .and_then(|mut transaction| transaction.commit_json_report(report, cancellation))
+        .map_err(JobError::from)
 }
 
 /// Resolve destination path from `OutputSpec`, avoiding `source == destination` collisions.
@@ -501,107 +717,180 @@ fn resolve_output_path(
     Ok(candidate)
 }
 
-/// Structurally merge multiple documents into a single `Document`, preserving all vector/text.
+/// Copy selected page graphs, sharing indirect resources once per source.
+///
+/// Page-tree ancestors and references to unselected pages are deliberately not
+/// imported: annotations and destinations must not pull private pages into an
+/// otherwise public extraction.
+pub(crate) fn selected_page_document(
+    selections: &[(&Document, u32, Option<i64>)],
+) -> Result<Document, JobError> {
+    let mut output = Document::with_version("1.5");
+    let pages_id = output.new_object_id();
+    let mut maps: HashMap<usize, HashMap<ObjectId, ObjectId>> = HashMap::new();
+    let mut selected: HashMap<usize, HashSet<ObjectId>> = HashMap::new();
+    let mut page_copies = Vec::with_capacity(selections.len());
+    for &(source, number, rotation) in selections {
+        let source_key = std::ptr::from_ref(source) as usize;
+        let source_pages = source.get_pages();
+        let id = *source_pages
+            .get(&number)
+            .ok_or_else(|| JobError::InvalidRequest {
+                message: format!(
+                    "page index {number} out of bounds for {} pages",
+                    source_pages.len()
+                ),
+            })?;
+        let target = output.new_object_id();
+        maps.entry(source_key)
+            .or_default()
+            .entry(id)
+            .or_insert(target);
+        selected.entry(source_key).or_default().insert(id);
+        page_copies.push((source, source_key, id, target, rotation));
+    }
+    let mut kids = Vec::with_capacity(page_copies.len());
+    for (source, key, id, target, rotation) in page_copies {
+        let mut page = source
+            .get_dictionary(id)
+            .map_err(pdf_structure_error)?
+            .clone();
+        for attribute in [b"MediaBox".as_slice(), b"CropBox", b"Resources", b"Rotate"] {
+            if !page.has(attribute)
+                && let Ok(value) = find_inherited_attribute(source, id, attribute)
+            {
+                page.set(attribute, value);
+            }
+        }
+        page.remove(b"Parent");
+        let map_ref = maps.get_mut(&key).ok_or_else(|| JobError::InvalidRequest {
+            message: format!("missing map for key {key}"),
+        })?;
+        let selected_ref = selected.get(&key).ok_or_else(|| JobError::InvalidRequest {
+            message: format!("missing selected set for key {key}"),
+        })?;
+        let mut page = copy_page_object(
+            source,
+            &mut output,
+            map_ref,
+            selected_ref,
+            &Object::Dictionary(page),
+            0,
+        )?
+        .as_dict()
+        .map_err(pdf_structure_error)?
+        .clone();
+        page.set("Parent", pages_id);
+        if let Some(rotation) = rotation {
+            page.set("Rotate", rotation.rem_euclid(360));
+        }
+        output.objects.insert(target, Object::Dictionary(page));
+        kids.push(Object::Reference(target));
+    }
+    output.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Count" => kids.len() as i64, "Kids" => kids,
+        }),
+    );
+    let catalog = output.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    output.trailer.set("Root", catalog);
+    Ok(output)
+}
+
+fn pdf_structure_error(error: lopdf::Error) -> JobError {
+    JobError::InvalidRequest {
+        message: format!("invalid PDF page graph: {error}"),
+    }
+}
+
+fn copy_page_object(
+    source: &Document,
+    output: &mut Document,
+    remap: &mut HashMap<ObjectId, ObjectId>,
+    selected: &HashSet<ObjectId>,
+    object: &Object,
+    depth: usize,
+) -> Result<Object, JobError> {
+    if depth > 128 {
+        return Err(JobError::InvalidRequest {
+            message: "PDF page graph nesting limit exceeded".into(),
+        });
+    }
+    Ok(match object {
+        Object::Reference(id) => {
+            if let Some(target) = remap.get(id) {
+                Object::Reference(*target)
+            } else {
+                let value = source.get_object(*id).map_err(pdf_structure_error)?;
+                let kind = value
+                    .as_dict()
+                    .ok()
+                    .and_then(|d| d.get(b"Type").ok())
+                    .and_then(|o| o.as_name().ok());
+                if matches!(kind, Some(b"Pages" | b"Catalog"))
+                    || (kind == Some(b"Page") && !selected.contains(id))
+                {
+                    Object::Null
+                } else {
+                    let target = output.new_object_id();
+                    remap.insert(*id, target);
+                    let value =
+                        copy_page_object(source, output, remap, selected, value, depth + 1)?;
+                    output.objects.insert(target, value);
+                    Object::Reference(target)
+                }
+            }
+        }
+        Object::Array(values) => Object::Array(
+            values
+                .iter()
+                .map(|value| copy_page_object(source, output, remap, selected, value, depth + 1))
+                .collect::<Result<_, _>>()?,
+        ),
+        Object::Dictionary(dictionary) => {
+            let mut copied = Dictionary::new();
+            for (key, value) in dictionary {
+                copied.set(
+                    key.clone(),
+                    copy_page_object(source, output, remap, selected, value, depth + 1)?,
+                );
+            }
+            Object::Dictionary(copied)
+        }
+        Object::Stream(stream) => {
+            let dictionary = copy_page_object(
+                source,
+                output,
+                remap,
+                selected,
+                &Object::Dictionary(stream.dict.clone()),
+                depth + 1,
+            )?;
+            let mut copied = stream.clone();
+            copied.dict = dictionary.as_dict().map_err(pdf_structure_error)?.clone();
+            Object::Stream(copied)
+        }
+        value => value.clone(),
+    })
+}
+
+/// Structurally merge documents without importing unreachable private objects.
 pub fn merge_documents(docs: &[Document]) -> Result<Document, JobError> {
     if docs.is_empty() {
         return Err(JobError::InvalidRequest {
-            message: "no documents to merge".to_string(),
+            message: "no documents to merge".into(),
         });
     }
-
-    let mut merged = Document::with_version("1.5");
-    let catalog_id = (1, 0);
-    let pages_id = (2, 0);
-    merged.max_id = 2;
-
-    let mut all_page_refs = Vec::new();
-    let mut current_id_offset = 3;
-
-    for doc in docs {
-        let mut cloned = doc.clone();
-        cloned.renumber_objects_with(current_id_offset);
-        current_id_offset = cloned.max_id + 1;
-
-        let pages = cloned.get_pages();
-        for (&_page_num, &page_id) in &pages {
-            if let Ok(page_dict) = cloned.get_dictionary(page_id).cloned() {
-                let mut page_dict = page_dict;
-
-                // Inherit MediaBox if not present
-                if !page_dict.has(b"MediaBox") {
-                    if let Ok(mb) = find_inherited_attribute(&cloned, page_id, b"MediaBox") {
-                        page_dict.set("MediaBox", mb);
-                    } else {
-                        page_dict.set("MediaBox", vec![0.into(), 0.into(), 612.into(), 792.into()]);
-                    }
-                }
-
-                // Inherit Resources if not present
-                if !page_dict.has(b"Resources")
-                    && let Ok(res) = find_inherited_attribute(&cloned, page_id, b"Resources")
-                {
-                    page_dict.set("Resources", res);
-                }
-
-                // Inherit Rotate if not present
-                if !page_dict.has(b"Rotate")
-                    && let Ok(rot) = find_inherited_attribute(&cloned, page_id, b"Rotate")
-                {
-                    page_dict.set("Rotate", rot);
-                }
-
-                // Point page Parent to the merged pages root
-                page_dict.set("Parent", Object::Reference(pages_id));
-                cloned
-                    .objects
-                    .insert(page_id, Object::Dictionary(page_dict));
-                all_page_refs.push(Object::Reference(page_id));
-            }
-        }
-
-        // Copy all non-catalog, non-root-pages objects into merged document
-        let old_root = cloned
-            .trailer
-            .get(b"Root")
-            .and_then(Object::as_reference)
-            .ok();
-        let old_pages = if let Some(root_ref) = old_root {
-            cloned
-                .get_dictionary(root_ref)
-                .ok()
-                .and_then(|d| d.get(b"Pages").and_then(Object::as_reference).ok())
-        } else {
-            None
-        };
-
-        for (id, obj) in cloned.objects {
-            if Some(id) == old_root || Some(id) == old_pages {
-                continue;
-            }
-            merged.objects.insert(id, obj);
-        }
-        merged.max_id = current_id_offset - 1;
-    }
-
-    let pages_dict = dictionary! {
-        "Type" => "Pages",
-        "Kids" => all_page_refs.clone(),
-        "Count" => all_page_refs.len() as i64,
-    };
-    merged
-        .objects
-        .insert(pages_id, Object::Dictionary(pages_dict));
-
-    let catalog_dict = dictionary! {
-        "Type" => "Catalog",
-        "Pages" => pages_id,
-    };
-    merged
-        .objects
-        .insert(catalog_id, Object::Dictionary(catalog_dict));
-    merged.trailer.set("Root", catalog_id);
-
-    Ok(merged)
+    let selections: Vec<_> = docs
+        .iter()
+        .flat_map(|doc| {
+            doc.get_pages()
+                .into_keys()
+                .map(move |number| (doc, number, None))
+        })
+        .collect();
+    selected_page_document(&selections)
 }
 
 /// Extract specific pages in exact requested order into a new document.
@@ -612,103 +901,32 @@ pub fn extract_pages_doc(doc: &Document, pages_to_extract: &[u32]) -> Result<Doc
         });
     }
 
-    let all_pages = doc.get_pages();
-    let total_pages = all_pages.len() as u32;
-
-    for &p in pages_to_extract {
-        if p == 0 || p > total_pages {
-            return Err(JobError::InvalidRequest {
-                message: format!(
-                    "page index {p} out of bounds for document with {total_pages} pages"
-                ),
-            });
-        }
-    }
-
-    let mut cloned = doc.clone();
-    cloned.renumber_objects_with(3);
-    let catalog_id = (1, 0);
-    let pages_id = (2, 0);
-    cloned.max_id = cloned.max_id.max(2);
-
-    let renumbered_pages = cloned.get_pages();
-    let mut selected_page_refs = Vec::new();
-
-    for &p in pages_to_extract {
-        if let Some(&page_id) = renumbered_pages.get(&p)
-            && let Ok(page_dict) = cloned.get_dictionary(page_id).cloned()
-        {
-            let mut page_dict = page_dict;
-            if !page_dict.has(b"MediaBox") {
-                if let Ok(mb) = find_inherited_attribute(&cloned, page_id, b"MediaBox") {
-                    page_dict.set("MediaBox", mb);
-                } else {
-                    page_dict.set("MediaBox", vec![0.into(), 0.into(), 612.into(), 792.into()]);
-                }
-            }
-            if !page_dict.has(b"Resources")
-                && let Ok(res) = find_inherited_attribute(&cloned, page_id, b"Resources")
-            {
-                page_dict.set("Resources", res);
-            }
-            if !page_dict.has(b"Rotate")
-                && let Ok(rot) = find_inherited_attribute(&cloned, page_id, b"Rotate")
-            {
-                page_dict.set("Rotate", rot);
-            }
-            page_dict.set("Parent", Object::Reference(pages_id));
-            cloned
-                .objects
-                .insert(page_id, Object::Dictionary(page_dict));
-            selected_page_refs.push(Object::Reference(page_id));
-        }
-    }
-
-    let pages_dict = dictionary! {
-        "Type" => "Pages",
-        "Kids" => selected_page_refs.clone(),
-        "Count" => selected_page_refs.len() as i64,
-    };
-    cloned
-        .objects
-        .insert(pages_id, Object::Dictionary(pages_dict));
-
-    let catalog_dict = dictionary! {
-        "Type" => "Catalog",
-        "Pages" => pages_id,
-    };
-    cloned
-        .objects
-        .insert(catalog_id, Object::Dictionary(catalog_dict));
-    cloned.trailer.set("Root", catalog_id);
-
-    cloned.prune_objects();
-
-    Ok(cloned)
+    let selections: Vec<_> = pages_to_extract
+        .iter()
+        .map(|&number| (doc, number, None))
+        .collect();
+    selected_page_document(&selections)
 }
 
 /// Rotate all pages in the document by the specified angle.
-pub fn rotate_doc(doc: &mut Document, angle: RotateAngle) -> Result<i64, JobError> {
-    let delta_degrees: i64 = match angle {
+pub fn rotate_doc(doc: &mut Document, angle: RotateAngle) -> Result<Vec<i64>, JobError> {
+    let delta_degrees = match angle {
         RotateAngle::Cw90 => 90,
         RotateAngle::Rotate180 => 180,
         RotateAngle::Ccw90 => 270,
     };
-
-    let pages = doc.get_pages();
-    let mut final_rotation = 0;
-    for &page_id in pages.values() {
-        if let Ok(page_dict) = doc.get_dictionary_mut(page_id) {
-            let current_rot = page_dict
-                .get(b"Rotate")
-                .and_then(Object::as_i64)
-                .unwrap_or(0);
-            let new_rot = (current_rot + delta_degrees).rem_euclid(360);
-            page_dict.set("Rotate", Object::Integer(new_rot));
-            final_rotation = new_rot;
-        }
+    let mut rotations = Vec::new();
+    for page_id in doc.get_pages().into_values() {
+        let current = find_inherited_attribute(doc, page_id, b"Rotate")
+            .and_then(|value| value.as_i64())
+            .unwrap_or(0);
+        let rotation = (current.rem_euclid(360) + delta_degrees) % 360;
+        doc.get_dictionary_mut(page_id)
+            .map_err(pdf_structure_error)?
+            .set("Rotate", rotation);
+        rotations.push(rotation);
     }
-    Ok(final_rotation)
+    Ok(rotations)
 }
 
 /// Strip document information dictionary and XMP metadata stream.
@@ -733,6 +951,7 @@ pub fn remove_metadata_doc(doc: &mut Document) -> Result<(), JobError> {
 pub fn images_to_pdf(
     image_paths: &[PathBuf],
     runner: Option<&ProcessRunner>,
+    cancellation: &tokio_util::sync::CancellationToken,
 ) -> Result<Document, JobError> {
     if image_paths.is_empty() {
         return Err(JobError::InvalidRequest {
@@ -753,7 +972,8 @@ pub fn images_to_pdf(
                 path: img_path.clone(),
             });
         }
-        let dynamic_img = crate::image_backend::load_image_with_limits(img_path, runner)?;
+        let dynamic_img =
+            crate::image_backend::load_image_with_limits(img_path, runner, cancellation)?;
         let (width, height) = dynamic_img.dimensions();
         let rgb_img = dynamic_img.to_rgb8();
         let raw_bytes = rgb_img.into_raw();
@@ -894,6 +1114,11 @@ impl Backend for PdfBackend {
                                 .inputs
                                 .iter()
                                 .all(|p| is_image_path(p) || is_pdf_path(p))
+                    } else if matches!(opts.format, ConvertFormat::Pptx | ConvertFormat::Docx) {
+                        self.runner.as_ref().is_some_and(|runner| {
+                            runner.bundle().path(EngineKind::LibreOffice).is_ok()
+                        }) && !request.inputs.is_empty()
+                            && request.inputs.iter().all(|path| is_pdf_path(path))
                     } else if opts.format.is_image() || opts.format.is_document() {
                         !request.inputs.is_empty() && request.inputs.iter().all(|p| is_pdf_path(p))
                     } else {
@@ -908,6 +1133,22 @@ impl Backend for PdfBackend {
 
     async fn execute(&self, request: JobRequest, context: JobContext) -> JobResult {
         let start = Instant::now();
+        let validation_errors = entropy_core::jobs::validate_request(&request);
+        if !validation_errors.is_empty() {
+            return JobResult {
+                id: request.id,
+                status: JobStatus::Failed,
+                outputs: Vec::new(),
+                errors: validation_errors
+                    .into_iter()
+                    .map(|error| JobError::InvalidRequest {
+                        message: error.to_string(),
+                    })
+                    .collect(),
+                duration_ms: start.elapsed().as_millis() as u64,
+                size_delta: None,
+            };
+        }
 
         if !self.supports(&request) {
             return JobResult {
@@ -1417,7 +1658,7 @@ impl PdfBackend {
 
             let validator = PdfOutputValidator::new()
                 .with_pages(expected_pages)
-                .with_rotation(new_rotation);
+                .with_rotations(new_rotation);
 
             match tx.commit(&validator) {
                 Ok(published) => outputs.push(published),
@@ -1500,10 +1741,11 @@ impl PdfBackend {
         &self,
         request: &JobRequest,
         context: &JobContext,
-        _outputs: &mut Vec<PathBuf>,
+        outputs: &mut Vec<PathBuf>,
         errors: &mut Vec<JobError>,
     ) {
         let total = request.inputs.len() as u64;
+        let mut reports = Vec::with_capacity(request.inputs.len());
 
         for (idx, input) in request.inputs.iter().enumerate() {
             if context.is_cancelled() {
@@ -1519,9 +1761,16 @@ impl PdfBackend {
             });
 
             match validate_and_load_pdf(input) {
-                Ok(_doc) => {}
+                Ok(doc) => reports.push(PdfInspectReport::from_document(input, &doc)),
                 Err(e) => errors.push(e),
             }
+        }
+        if !errors.is_empty() {
+            return;
+        }
+        match publish_inspect_report(request, &reports, &context.cancellation) {
+            Ok(path) => outputs.push(path),
+            Err(error) => errors.push(error),
         }
     }
 
@@ -1762,7 +2011,11 @@ impl PdfBackend {
     ) {
         if options.format == ConvertFormat::Pdf {
             // Images to PDF conversion
-            let mut doc = match images_to_pdf(&request.inputs, self.runner.as_deref()) {
+            let mut doc = match images_to_pdf(
+                &request.inputs,
+                self.runner.as_deref(),
+                &context.cancellation,
+            ) {
                 Ok(d) => d,
                 Err(e) => {
                     errors.push(e);
@@ -1995,6 +2248,75 @@ impl PdfBackend {
                     current_item: None,
                 });
             }
+        } else if matches!(options.format, ConvertFormat::Pptx | ConvertFormat::Docx) {
+            let Some(runner) = self.runner.as_ref() else {
+                errors.push(JobError::EngineNotAvailable {
+                    operation: OperationId::Convert,
+                });
+                return;
+            };
+            let format = match options.format {
+                ConvertFormat::Pptx => crate::office::PdfOfficeFormat::Pptx,
+                ConvertFormat::Docx => crate::office::PdfOfficeFormat::Docx,
+                _ => return,
+            };
+            let renderer = crate::office::OfficeRenderer::new(runner.clone());
+            for (idx, input) in request.inputs.iter().enumerate() {
+                if context.is_cancelled() {
+                    errors.push(JobError::Cancelled);
+                    return;
+                }
+                let dest = match resolve_output_path(
+                    input,
+                    &request.output,
+                    Some(format_to_extension(options.format)),
+                    None,
+                ) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        errors.push(error);
+                        continue;
+                    }
+                };
+                let mut tx = match create_output_transaction(&dest, input, request.output.collision)
+                {
+                    Ok(transaction) => transaction,
+                    Err(error) => {
+                        errors.push(error);
+                        continue;
+                    }
+                };
+                if let Err(error) = renderer
+                    .export_pdf(
+                        input,
+                        tx.staging_path(),
+                        format,
+                        context.cancellation.clone(),
+                    )
+                    .await
+                {
+                    errors.push(error);
+                    continue;
+                }
+                if context.is_cancelled() {
+                    errors.push(JobError::Cancelled);
+                    return;
+                }
+                // Native re-import and bounded PDF page-count validation have
+                // already succeeded; publication remains no-replace.
+                match tx
+                    .commit_cancellable(&crate::output::NonEmptyValidator, &context.cancellation)
+                {
+                    Ok(published) => outputs.push(published),
+                    Err(error) => errors.push(error.into()),
+                }
+                context.send_progress(JobProgress {
+                    completed_items: (idx + 1) as u64,
+                    total_items: request.inputs.len() as u64,
+                    fraction: ((idx + 1) as f64) / (request.inputs.len() as f64),
+                    current_item: None,
+                });
+            }
         } else if options.format.is_document() {
             let target_ext = format_to_extension(options.format);
             for (idx, input) in request.inputs.iter().enumerate() {
@@ -2033,9 +2355,23 @@ impl PdfBackend {
                 let mut page_texts = Vec::with_capacity(pages.len());
                 let mut sorted_keys: Vec<_> = pages.keys().copied().collect();
                 sorted_keys.sort();
+                let mut extraction_failed = false;
                 for page_num in sorted_keys {
-                    let text = doc.extract_text(&[page_num]).unwrap_or_default();
-                    page_texts.push(text);
+                    match doc.extract_text(&[page_num]) {
+                        Ok(text) => page_texts.push(text),
+                        Err(error) => {
+                            errors.push(JobError::EngineFailed {
+                                message: format!(
+                                    "PDF text extraction failed on page {page_num}: {error}"
+                                ),
+                            });
+                            extraction_failed = true;
+                            break;
+                        }
+                    }
+                }
+                if extraction_failed {
+                    continue;
                 }
 
                 let stem = input
@@ -2046,29 +2382,23 @@ impl PdfBackend {
                 let bytes = match options.format {
                     ConvertFormat::Txt => crate::document_export::export_pdf_to_txt(&page_texts),
                     ConvertFormat::Md => crate::document_export::export_pdf_to_md(&page_texts),
-                    ConvertFormat::Docx => {
-                        match crate::document_export::export_pdf_to_docx(&page_texts) {
-                            Ok(b) => b,
-                            Err(e) => {
-                                errors.push(e);
-                                continue;
-                            }
-                        }
-                    }
-                    ConvertFormat::Pptx => {
-                        match crate::document_export::export_pdf_to_pptx(&page_texts) {
-                            Ok(b) => b,
-                            Err(e) => {
-                                errors.push(e);
-                                continue;
-                            }
-                        }
+                    ConvertFormat::Html => {
+                        crate::document_export::export_pdf_to_html(stem, &page_texts)
                     }
                     ConvertFormat::Xlsx => {
                         match crate::document_export::export_pdf_to_xlsx(&page_texts) {
                             Ok(b) => b,
                             Err(e) => {
                                 errors.push(e);
+                                continue;
+                            }
+                        }
+                    }
+                    ConvertFormat::Ods | ConvertFormat::Csv | ConvertFormat::Tsv => {
+                        match export_pdf_text_table(&page_texts, options.format) {
+                            Ok(bytes) => bytes,
+                            Err(error) => {
+                                errors.push(error);
                                 continue;
                             }
                         }
@@ -2091,7 +2421,13 @@ impl PdfBackend {
                             }
                         }
                     }
-                    _ => unreachable!(),
+                    _ => {
+                        errors.push(JobError::UnsupportedOperation {
+                            operation: OperationId::Convert,
+                            path: input.clone(),
+                        });
+                        continue;
+                    }
                 };
 
                 if let Err(e) = fs::write(tx.staging_path(), bytes) {
@@ -2101,7 +2437,9 @@ impl PdfBackend {
                     continue;
                 }
 
-                match tx.commit(&crate::output::NonEmptyValidator) {
+                match tx
+                    .commit_cancellable(&crate::output::NonEmptyValidator, &context.cancellation)
+                {
                     Ok(published) => outputs.push(published),
                     Err(e) => errors.push(e.into()),
                 }
@@ -2118,6 +2456,182 @@ impl PdfBackend {
                 operation: OperationId::Convert,
                 path: request.inputs.first().cloned().unwrap_or_default(),
             });
+        }
+    }
+}
+
+fn export_pdf_text_table(pages: &[String], format: ConvertFormat) -> Result<Vec<u8>, JobError> {
+    use crate::spreadsheet_backend::{CellValue, SpreadsheetData, WorksheetData};
+    let mut cells = std::collections::BTreeMap::new();
+    let mut row_count = 0_u32;
+    let mut text_bytes = 0_usize;
+    for (page_index, page) in pages.iter().enumerate() {
+        if page_index > 0 {
+            row_count = row_count
+                .checked_add(1)
+                .ok_or_else(|| JobError::InvalidRequest {
+                    message: "PDF spreadsheet row count overflow".into(),
+                })?;
+        }
+        for line in page.lines() {
+            text_bytes =
+                text_bytes
+                    .checked_add(line.len())
+                    .ok_or_else(|| JobError::InvalidRequest {
+                        message: "PDF spreadsheet text size overflow".into(),
+                    })?;
+            if row_count >= 1_000_000 || text_bytes > 16 * 1024 * 1024 {
+                return Err(JobError::InvalidRequest {
+                    message: "PDF spreadsheet exceeds row or text limits".into(),
+                });
+            }
+            cells.insert((row_count, 0), CellValue::String(line.to_owned()));
+            row_count += 1;
+        }
+    }
+    let data = SpreadsheetData {
+        sheets: vec![WorksheetData {
+            name: "PDF pages".into(),
+            cells,
+            row_count,
+            column_count: 1,
+        }],
+    };
+    match format {
+        ConvertFormat::Ods => crate::spreadsheet_backend::export_to_ods(&data),
+        ConvertFormat::Csv => crate::spreadsheet_backend::export_to_csv(&data),
+        ConvertFormat::Tsv => crate::spreadsheet_backend::export_to_tsv(&data),
+        _ => Err(JobError::InvalidRequest {
+            message: "unsupported PDF spreadsheet destination".into(),
+        }),
+    }
+}
+
+/// Check if running as an isolated PDF processing worker via environment variable,
+/// and execute the worker routine if so. Returns Some(exit_code) if handled, None otherwise.
+pub fn run_pdf_worker_from_env() -> Option<i32> {
+    let _worker_mode = std::env::var_os("ENTROPY_PDF_WORKER")?;
+    let input_path = std::env::var_os("ENTROPY_PDF_INPUT")?;
+    let output_path = std::env::var_os("ENTROPY_PDF_OUTPUT")?;
+
+    let result = (|| -> Result<i32, Box<dyn std::error::Error>> {
+        let path = std::path::Path::new(&input_path);
+        let out = std::path::Path::new(&output_path);
+
+        if !path.exists() {
+            return Err("input not found".into());
+        }
+        let meta = fs::metadata(path)?;
+        if meta.len() > MAX_PDF_INPUT_BYTES {
+            return Err("PDF exceeds maximum input bytes".into());
+        }
+
+        let mut file = File::open(path)?;
+        let mut head = [0u8; 1024];
+        let bytes_read = file.read(&mut head)?;
+        if !head[..bytes_read].windows(5).any(|w| w == b"%PDF-") {
+            return Err("missing %PDF- header".into());
+        }
+
+        let mut password_buf = Vec::new();
+        let _ = std::io::stdin().take(1024).read_to_end(&mut password_buf);
+        let password = if password_buf.is_empty() {
+            None
+        } else {
+            Some(password_buf)
+        };
+
+        let mut doc = Document::load(path)?;
+        if doc.is_encrypted() {
+            let Some(pw) = &password else {
+                return Ok(PDF_WORKER_EXIT_PASSWORD_REQUIRED);
+            };
+            let Ok(pw) = std::str::from_utf8(pw) else {
+                return Ok(PDF_WORKER_EXIT_INCORRECT_PASSWORD);
+            };
+            match doc.authenticate_password(pw) {
+                Ok(()) => {}
+                Err(lopdf::Error::Decryption(
+                    lopdf::encryption::DecryptionError::IncorrectPassword,
+                )) => return Ok(PDF_WORKER_EXIT_INCORRECT_PASSWORD),
+                Err(error) => return Err(error.into()),
+            }
+            // lopdf 0.47 defers parsing encrypted objects until a password is
+            // supplied at load time; a plain `load` holds only the encryption
+            // dictionary, so `decrypt` would yield an empty page graph.
+            doc = Document::load_with_password(path, pw)?;
+        }
+
+        if doc.objects.len() > 500_000 {
+            return Err("exceeded object count budget (decompression bomb protection)".into());
+        }
+
+        // lopdf has already expanded object streams. Do not serialize their
+        // original compressed copies into the file reopened by the parent.
+        doc.objects.retain(|_, object| {
+            let dictionary = match object {
+                Object::Dictionary(dictionary) => Some(&*dictionary),
+                Object::Stream(stream) => Some(&stream.dict),
+                _ => None,
+            };
+            !dictionary.is_some_and(|dictionary| {
+                dictionary.get(b"Type").and_then(Object::as_name).ok() == Some(b"ObjStm")
+            })
+        });
+        let mut aggregate_stream_bytes = 0u64;
+        for object in doc.objects.values_mut() {
+            if let Object::Stream(stream) = object {
+                if stream.content.len() > 64 * 1024 * 1024 {
+                    return Err("individual encoded stream exceeds 64 MiB limit".into());
+                }
+                if stream.dict.has(b"Filter") {
+                    match stream.decompressed_content() {
+                        Ok(decoded) => {
+                            if decoded.len() > 256 * 1024 * 1024 {
+                                return Err("decompressed stream exceeds 256 MiB limit".into());
+                            }
+                            stream.content = decoded;
+                            stream.dict.remove(b"Filter");
+                            stream.dict.remove(b"DecodeParms");
+                        }
+                        Err(error) => {
+                            // Opaque image codecs are decoded only by separately
+                            // bounded renderers, never by the parent's lopdf load.
+                            let opaque_image = stream.filters()?.iter().all(|filter| {
+                                matches!(
+                                    *filter,
+                                    b"DCTDecode"
+                                        | b"JPXDecode"
+                                        | b"CCITTFaxDecode"
+                                        | b"JBIG2Decode"
+                                )
+                            });
+                            if !opaque_image {
+                                return Err(error.into());
+                            }
+                        }
+                    }
+                }
+                aggregate_stream_bytes = aggregate_stream_bytes
+                    .checked_add(stream.content.len() as u64)
+                    .ok_or("aggregate stream size overflow")?;
+                if aggregate_stream_bytes > 512 * 1024 * 1024 {
+                    return Err("aggregate decoded stream size exceeds 512 MiB limit".into());
+                }
+                stream.allows_compression = false;
+            }
+        }
+
+        let mut out_file = File::create(out)?;
+        doc.save_to(&mut out_file)?;
+        Ok(0)
+    })();
+
+    match result {
+        Ok(code) => Some(code),
+        Err(e) => {
+            eprintln!("PDF worker error: {e}");
+            Some(1)
         }
     }
 }
@@ -2249,7 +2763,7 @@ mod tests {
 
         // Verify vector content was preserved without rasterization
         let doc = Document::load(merged_file).unwrap();
-        let content_bytes = doc.get_page_content(doc.get_pages()[&1]).unwrap();
+        let content_bytes = doc.get_page_content(doc.get_pages()[&1]);
         let content_str = String::from_utf8_lossy(&content_bytes);
         assert!(content_str.contains("100 100 200 200 re S"));
 
@@ -2895,7 +3409,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_inspect_pdf_no_outputs() {
+    async fn test_inspect_pdf_publishes_json_report() {
         let temp = tempdir().unwrap();
         let pdf_path = temp.path().join("doc.pdf");
         fs::write(&pdf_path, create_test_pdf(&["P1", "P2", "P3"])).unwrap();
@@ -2913,8 +3427,13 @@ mod tests {
 
         let res = backend.execute(req, ctx).await;
         assert_eq!(res.status, JobStatus::Completed);
-        assert!(res.outputs.is_empty());
+        assert_eq!(res.outputs.len(), 1);
         assert_eq!(res.size_delta, None);
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(&res.outputs[0]).unwrap()).unwrap();
+        assert_eq!(report[0]["page_count"], 3);
+        assert_eq!(report[0]["pages"].as_array().unwrap().len(), 3);
+        assert!(report[0]["pages"][0]["width_pt"].as_f64().unwrap() > 0.0);
     }
 
     #[tokio::test]
@@ -2936,8 +3455,10 @@ mod tests {
         for (fmt, ext) in [
             (ConvertFormat::Txt, "txt"),
             (ConvertFormat::Md, "md"),
-            (ConvertFormat::Docx, "docx"),
-            (ConvertFormat::Pptx, "pptx"),
+            (ConvertFormat::Html, "html"),
+            (ConvertFormat::Ods, "ods"),
+            (ConvertFormat::Csv, "csv"),
+            (ConvertFormat::Tsv, "tsv"),
             (ConvertFormat::Xlsx, "xlsx"),
             (ConvertFormat::Epub, "epub"),
             (ConvertFormat::Pages, "pages"),
@@ -2985,12 +3506,125 @@ mod tests {
                 assert!(md.contains("# Page 1"));
                 assert!(md.contains("Page 1 Introduction"));
                 assert!(md.contains("# Page 2"));
+            } else if matches!(
+                fmt,
+                ConvertFormat::Html | ConvertFormat::Csv | ConvertFormat::Tsv
+            ) {
+                let text = String::from_utf8(content).unwrap();
+                assert!(text.contains("Page 1 Introduction"));
+                assert!(text.contains("Page 3 Conclusion"));
             } else {
-                // Verify valid ZIP container for docx, pptx, xlsx, epub, pages
+                // Office documents are tested separately with a real private engine.
                 let reader = std::io::Cursor::new(content);
                 let zip = zip::read::ZipArchive::new(reader).unwrap();
                 assert!(!zip.is_empty());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn native_pdf_exports_fail_closed_without_private_engine() {
+        let temporary = tempdir().unwrap();
+        let input = temporary.path().join("source.pdf");
+        let original = create_test_pdf(&["PRIVATE ENGINE REQUIRED"]);
+        fs::write(&input, &original).unwrap();
+        let backend = PdfBackend::default();
+        for format in [ConvertFormat::Pptx, ConvertFormat::Docx] {
+            let request = JobRequest {
+                id: JobId::new(),
+                operation: OperationId::Convert,
+                inputs: vec![input.clone()],
+                output: make_output_spec(temporary.path(), CollisionPolicy::Fail),
+                options: OperationOptions::Convert(ConvertOptions {
+                    format,
+                    quality: None,
+                }),
+            };
+            assert!(!backend.supports(&request));
+            let (context, _receiver) = make_context();
+            let result = backend.execute(request, context).await;
+            assert_eq!(result.status, JobStatus::Failed);
+            assert!(result.outputs.is_empty());
+        }
+        assert_eq!(fs::read(input).unwrap(), original);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ENTROPY_OFFICE_TEST_BUNDLE with verified LibreOffice and Ghostscript"]
+    async fn native_pdf_pptx_round_trip_retains_every_page_text_graphics_and_geometry() {
+        let root = std::env::var_os("ENTROPY_OFFICE_TEST_BUNDLE")
+            .expect("set ENTROPY_OFFICE_TEST_BUNDLE to a verified private bundle root");
+        let bundle = Arc::new(crate::EngineBundle::from_install_root(root).unwrap());
+        bundle.path(EngineKind::LibreOffice).unwrap();
+        bundle.path(EngineKind::Ghostscript).unwrap();
+        let runner = Arc::new(ProcessRunner::new(bundle));
+        let temporary = tempdir().unwrap();
+        let input = temporary.path().join("source.pdf");
+        let original = create_test_pdf(&["FIRST PAGE", "MIDDLE PAGE", "LAST PAGE"]);
+        fs::write(&input, &original).unwrap();
+        let backend = PdfBackend::new(runner.clone());
+        let request = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Convert,
+            inputs: vec![input.clone()],
+            output: make_output_spec(temporary.path(), CollisionPolicy::Fail),
+            options: OperationOptions::Convert(ConvertOptions {
+                format: ConvertFormat::Pptx,
+                quality: None,
+            }),
+        };
+        let (context, _receiver) = make_context();
+        let result = backend.execute(request, context).await;
+        assert_eq!(result.status, JobStatus::Completed, "{:?}", result.errors);
+        assert_eq!(result.outputs.len(), 1);
+        let presentation = result.outputs[0].clone();
+        let slides = crate::slide_backend::SlideBackend::new_with_runner(runner);
+        for format in [ConvertFormat::Pdf, ConvertFormat::Png, ConvertFormat::Jpeg] {
+            let output = temporary
+                .path()
+                .join(format!("roundtrip_{}", format_to_extension(format)));
+            fs::create_dir(&output).unwrap();
+            let request = JobRequest {
+                id: JobId::new(),
+                operation: OperationId::Convert,
+                inputs: vec![presentation.clone()],
+                output: OutputSpec {
+                    location: OutputLocation::Directory(output),
+                    naming: OutputNaming::default(),
+                    collision: CollisionPolicy::Fail,
+                },
+                options: OperationOptions::Convert(ConvertOptions {
+                    format,
+                    quality: Some(95),
+                }),
+            };
+            let (context, _receiver) = make_context();
+            let result = slides.execute(request, context).await;
+            assert_eq!(result.status, JobStatus::Completed, "{:?}", result.errors);
+            if format == ConvertFormat::Pdf {
+                assert_eq!(result.outputs.len(), 1);
+                let document = parse_pdf_bounded(&result.outputs[0], None).unwrap();
+                assert_eq!(document.get_pages().len(), 3);
+                for (page, marker) in [(1, "FIRST PAGE"), (2, "MIDDLE PAGE"), (3, "LAST PAGE")] {
+                    assert!(document.extract_text(&[page]).unwrap().contains(marker));
+                }
+            } else {
+                assert_eq!(result.outputs.len(), 3);
+                for image in result.outputs {
+                    let decoded = image::open(image).unwrap().to_rgb8();
+                    assert_eq!(decoded.dimensions(), (2550, 3300));
+                    // The rectangle lies far below text: this cannot pass on a
+                    // text-only presentation or an empty graphic placeholder.
+                    assert!((2050..2900).any(|y| (410..425).any(|x| {
+                        decoded
+                            .get_pixel(x, y)
+                            .0
+                            .iter()
+                            .all(|channel| *channel < 100)
+                    })));
+                }
+            }
+        }
+        assert_eq!(fs::read(input).unwrap(), original);
     }
 }

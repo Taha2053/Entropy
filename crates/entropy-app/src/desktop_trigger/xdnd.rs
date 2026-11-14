@@ -28,11 +28,10 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::desktop_trigger::state_machine::{ModifierSnapshot, Point};
-use crate::desktop_trigger::trigger::{CancelReason, Trigger, TriggerEvent};
+use crate::desktop_trigger::trigger::{CancelReason, DropPermit, Trigger, TriggerEvent};
 use crate::desktop_trigger::x11::{
     MASK_BUTTON1, ModifierMaskState, NarrowKeycodes, resolve_narrow_keycodes_from_mapping,
 };
-
 /// Maximum payload accepted from the untrusted selection owner.
 pub const MAX_SELECTION_PAYLOAD_BYTES: usize = 1024 * 1024;
 /// Maximum number of paths accepted in one transaction.
@@ -43,17 +42,10 @@ pub const MAX_URI_LINE_BYTES: usize = 16 * 1024;
 pub const XDND_VERSION: u32 = 5;
 const ACTIVE_POLL_MS: i32 = 16;
 const BUTTON_RELEASE_GRACE: Duration = Duration::from_millis(120);
+/// Bounds the initial SelectionNotify and the gap between INCR chunks.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
-
-fn is_action_ring(anchor: Point, point: Point, target_size: u32) -> bool {
-    let dx = f64::from(point.x - anchor.x);
-    let dy = f64::from(point.y - anchor.y);
-    let distance_squared = dx * dx + dy * dy;
-    let outer_radius = f64::from(target_size) / 2.0;
-    let inner_radius = outer_radius * 0.24;
-    distance_squared > inner_radius * inner_radius
-        && distance_squared <= outer_radius * outer_radius
-}
+/// Bounds a complete incremental (ICCCM INCR) transfer regardless of chunk pace.
+const INCR_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Runtime configuration for the drag destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +104,8 @@ enum XdndCommand {
     Cancel,
     SetEnabled(bool),
     Shutdown,
+    AcknowledgeDrop { transaction_id: u64, success: bool },
+    SetActionReady { request_id: u64, ready: bool },
 }
 
 /// Atoms cached by the destination worker.
@@ -128,6 +122,7 @@ pub struct XdndAtoms {
     pub xdnd_action_copy: Atom,
     pub xdnd_selection: Atom,
     pub text_uri_list: Atom,
+    pub incr: Atom,
     pub entropy_xdnd_target: Atom,
     pub entropy_drag_target: Atom,
 }
@@ -145,6 +140,7 @@ impl XdndAtoms {
         let xdnd_action_copy = conn.intern_atom(false, b"XdndActionCopy")?;
         let xdnd_selection = conn.intern_atom(false, b"XdndSelection")?;
         let text_uri_list = conn.intern_atom(false, b"text/uri-list")?;
+        let incr = conn.intern_atom(false, b"INCR")?;
         let entropy_xdnd_target = conn.intern_atom(false, b"ENTROPY_XDND_SELECTION_PAYLOAD")?;
         let entropy_drag_target = conn.intern_atom(false, b"ENTROPY_XDND_TARGET")?;
 
@@ -160,6 +156,7 @@ impl XdndAtoms {
             xdnd_action_copy: xdnd_action_copy.reply()?.atom,
             xdnd_selection: xdnd_selection.reply()?.atom,
             text_uri_list: text_uri_list.reply()?.atom,
+            incr: incr.reply()?.atom,
             entropy_xdnd_target: entropy_xdnd_target.reply()?.atom,
             entropy_drag_target: entropy_drag_target.reply()?.atom,
         })
@@ -213,11 +210,20 @@ impl XdndController {
             let _ = (&self.wake_writer).write(&[1]);
         }
     }
-    /// Enable or disable detection without destroying the worker.
     pub fn set_enabled(&self, enabled: bool) {
         self.send_command(XdndCommand::SetEnabled(enabled));
     }
 
+    pub fn acknowledge_drop(&self, transaction_id: u64, success: bool) {
+        self.send_command(XdndCommand::AcknowledgeDrop {
+            transaction_id,
+            success,
+        });
+    }
+
+    pub fn set_action_ready(&self, request_id: u64, ready: bool) {
+        self.send_command(XdndCommand::SetActionReady { request_id, ready });
+    }
     /// Stop the worker, unmap/destroy its target, and join its thread.
     pub fn shutdown(&mut self) {
         self.send_command(XdndCommand::Shutdown);
@@ -245,36 +251,182 @@ impl Drop for XdndController {
 
 #[derive(Debug, Clone)]
 struct DragCandidate {
-    owner: Window,
     origin: Point,
     owner_seen: Instant,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TransferPurpose {
-    Preview,
-    Drop,
-}
-
 #[derive(Debug, Clone)]
 struct PendingTransfer {
-    purpose: TransferPurpose,
     property: Atom,
     timestamp: u32,
     source_window: Window,
     requested_at: Instant,
+    /// Present once the owner answered with an ICCCM INCR announcement.
+    incr: Option<IncrTransfer>,
+}
+
+impl PendingTransfer {
+    fn expired(&self, now: Instant) -> bool {
+        let elapsed = |since: Instant| now.saturating_duration_since(since);
+        match self.incr.as_ref() {
+            None => elapsed(self.requested_at) >= TRANSFER_TIMEOUT,
+            Some(incr) => {
+                elapsed(incr.last_chunk_at) >= TRANSFER_TIMEOUT
+                    || elapsed(self.requested_at) >= INCR_TOTAL_TIMEOUT
+            }
+        }
+    }
+}
+
+/// Bounded accumulator for an incremental selection transfer.
+#[derive(Debug, Clone)]
+struct IncrTransfer {
+    payload: Vec<u8>,
+    last_chunk_at: Instant,
+}
+
+impl IncrTransfer {
+    fn new(now: Instant) -> Self {
+        Self {
+            payload: Vec::new(),
+            last_chunk_at: now,
+        }
+    }
+
+    /// Bytes still admissible before the whole-transaction payload bound.
+    fn remaining(&self) -> usize {
+        MAX_SELECTION_PAYLOAD_BYTES.saturating_sub(self.payload.len())
+    }
+
+    /// Append one chunk. A zero-length chunk terminates the transfer and the
+    /// complete payload is validated as one transaction.
+    fn append(
+        &mut self,
+        reply: &xproto::GetPropertyReply,
+        uri_list_atom: Atom,
+        now: Instant,
+    ) -> Result<Option<Vec<PathBuf>>, UriListError> {
+        if reply.type_ != uri_list_atom
+            || reply.format != 8
+            || reply.bytes_after != 0
+            || reply.value.len() > self.remaining()
+        {
+            return Err(UriListError::InvalidUri);
+        }
+        if reply.value.is_empty() {
+            let payload =
+                std::str::from_utf8(&self.payload).map_err(|_| UriListError::InvalidUri)?;
+            return parse_and_validate_uri_list(payload).map(Some);
+        }
+        self.payload.extend_from_slice(&reply.value);
+        self.last_chunk_at = now;
+        Ok(None)
+    }
+}
+
+/// First reply to a `text/uri-list` conversion.
+#[derive(Debug, PartialEq, Eq)]
+enum SelectionStart {
+    Complete(Vec<PathBuf>),
+    Incremental,
+}
+
+/// Classify the first property written by the owner. INCR is accepted only
+/// when its declared lower bound already fits the payload bound.
+fn classify_selection_reply(
+    reply: &xproto::GetPropertyReply,
+    uri_list_atom: Atom,
+    incr_atom: Atom,
+) -> Result<SelectionStart, UriListError> {
+    if reply.type_ != incr_atom {
+        return decode_selection_payload(reply, uri_list_atom).map(SelectionStart::Complete);
+    }
+    if reply.bytes_after != 0 {
+        return Err(UriListError::InvalidUri);
+    }
+    let mut values = reply.value32().ok_or(UriListError::InvalidUri)?;
+    let lower_bound = values.next().ok_or(UriListError::InvalidUri)?;
+    if values.next().is_some() || lower_bound as usize > MAX_SELECTION_PAYLOAD_BYTES {
+        return Err(UriListError::InvalidUri);
+    }
+    Ok(SelectionStart::Incremental)
+}
+
+/// GetProperty length (in 32-bit units) that can observe one byte beyond `budget`.
+fn property_read_units(budget: usize) -> u32 {
+    u32::try_from(budget / 4 + 1).unwrap_or(u32::MAX)
+}
+
+/// The only action ever negotiated: XdndActionCopy for an accepted status or a
+/// drop GTK executed as a real action, and no action otherwise.
+fn negotiated_action(accepted: bool, copy_action: Atom) -> Atom {
+    if accepted { copy_action } else { x11rb::NONE }
 }
 
 #[derive(Debug, Clone)]
 struct ActiveDrag {
     source_window: Window,
-    version: u32,
     supports_uri_list: bool,
-    source_time: u32,
     last_position: Point,
     pending_transfer: Option<PendingTransfer>,
     prefetched_paths: Option<Vec<PathBuf>>,
     drop_received: bool,
+}
+
+/// Only the latest GTK hit-test may authorize the current position/category.
+#[derive(Debug, Default)]
+struct ActionReadiness {
+    request_id: Option<u64>,
+    ready: bool,
+}
+
+impl ActionReadiness {
+    fn request(&mut self, request_id: u64) {
+        self.request_id = Some(request_id);
+        self.ready = false;
+    }
+
+    fn answer(&mut self, request_id: u64, ready: bool) -> bool {
+        if self.request_id != Some(request_id) {
+            return false;
+        }
+        self.ready = ready;
+        true
+    }
+}
+
+struct PendingDropAck {
+    transaction_id: u64,
+    requested_at: Instant,
+    permit: DropPermit,
+}
+
+impl PendingDropAck {
+    fn matches(&self, transaction_id: u64) -> bool {
+        self.transaction_id == transaction_id && self.requested_at.elapsed() < TRANSFER_TIMEOUT
+    }
+}
+
+fn selection_timestamp_is_fresh(timestamp: u32, previous: Option<u32>) -> bool {
+    timestamp != x11rb::CURRENT_TIME
+        && previous.is_none_or(|previous| (timestamp.wrapping_sub(previous) as i32) > 0)
+}
+
+fn decode_selection_payload(
+    reply: &xproto::GetPropertyReply,
+    uri_list_atom: Atom,
+) -> Result<Vec<PathBuf>, UriListError> {
+    // Every non-`text/uri-list` type (including an INCR marker, which callers
+    // classify first) and every truncated read rejects the transaction.
+    if reply.type_ != uri_list_atom
+        || reply.format != 8
+        || reply.bytes_after != 0
+        || reply.value.len() > MAX_SELECTION_PAYLOAD_BYTES
+    {
+        return Err(UriListError::InvalidUri);
+    }
+    let payload = std::str::from_utf8(&reply.value).map_err(|_| UriListError::InvalidUri)?;
+    parse_and_validate_uri_list(payload)
 }
 
 /// Source identity guard shared by every XDND message handler.
@@ -325,6 +477,9 @@ struct XdndWorker {
     last_modifiers: ModifierSnapshot,
     button_released_at: Option<Instant>,
     transfer_generation: u64,
+    action_readiness: ActionReadiness,
+    pending_drop_ack: Option<PendingDropAck>,
+    last_selection_time: Option<u32>,
     enabled: bool,
     running: bool,
 }
@@ -382,7 +537,7 @@ impl XdndWorker {
             0,
             &CreateWindowAux::new()
                 .override_redirect(1)
-                .event_mask(EventMask::STRUCTURE_NOTIFY),
+                .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE),
         )?
         .check()?;
         conn.change_property32(
@@ -436,6 +591,9 @@ impl XdndWorker {
             button_released_at: None,
             enabled: true,
             transfer_generation: 0,
+            action_readiness: ActionReadiness::default(),
+            pending_drop_ack: None,
+            last_selection_time: None,
             running: true,
         })
     }
@@ -550,6 +708,40 @@ impl XdndWorker {
                     self.running = false;
                     return;
                 }
+                XdndCommand::SetActionReady { request_id, ready } => {
+                    if self.pending_drop_ack.is_none()
+                        && self.action_readiness.answer(request_id, ready)
+                        && let Some(drag) = self.active_drag.as_ref()
+                    {
+                        let _ = self.send_xdnd_status(
+                            drag.source_window,
+                            ready && drag.supports_uri_list && drag.prefetched_paths.is_some(),
+                        );
+                    }
+                }
+                XdndCommand::AcknowledgeDrop {
+                    transaction_id,
+                    success,
+                } => {
+                    if !self
+                        .pending_drop_ack
+                        .as_ref()
+                        .is_some_and(|ack| ack.matches(transaction_id))
+                    {
+                        continue;
+                    }
+                    if let Some(ack) = self.pending_drop_ack.take() {
+                        ack.permit.revoke();
+                    }
+                    if let Some(drag) = self.active_drag.take() {
+                        let _ = self.send_xdnd_finished(drag.source_window, success);
+                    }
+                    self.unmap_target();
+                    self.candidate = None;
+                    self.identity.reset();
+                    self.button_released_at = None;
+                    self.action_readiness = ActionReadiness::default();
+                }
             }
         }
     }
@@ -560,7 +752,7 @@ impl XdndWorker {
                 self.handle_owner_change(event.owner)?;
             }
             Event::ClientMessage(message) => {
-                if message.window == self.window {
+                if message.window == self.window && message.format == 32 {
                     if message.type_ == self.atoms.xdnd_enter {
                         self.handle_xdnd_enter(message)?;
                     } else if message.type_ == self.atoms.xdnd_position {
@@ -573,6 +765,30 @@ impl XdndWorker {
                 }
             }
             Event::SelectionNotify(notify) => self.handle_selection_notify(notify)?,
+            Event::PropertyNotify(event)
+                if event.window == self.window
+                    && event.atom == self.atoms.entropy_xdnd_target
+                    && event.state == xproto::Property::NEW_VALUE =>
+            {
+                let incr_active = self
+                    .active_drag
+                    .as_ref()
+                    .and_then(|drag| drag.pending_transfer.as_ref())
+                    .map(|pending| pending.incr.is_some());
+                match incr_active {
+                    Some(true) => self.handle_incr_chunk()?,
+                    // The owner writes its first reply before SelectionNotify.
+                    Some(false) => {}
+                    // Late writes after terminal cleanup (including an aborted
+                    // INCR sender's next chunk) are deleted unread.
+                    None => {
+                        self.conn
+                            .delete_property(self.window, event.atom)?
+                            .check()?;
+                        self.conn.flush()?;
+                    }
+                }
+            }
             Event::DestroyNotify(event) if event.window == self.window => {
                 self.running = false;
             }
@@ -604,7 +820,6 @@ impl XdndWorker {
 
         let origin = Point::new(i32::from(pointer.root_x), i32::from(pointer.root_y));
         self.candidate = Some(DragCandidate {
-            owner,
             origin,
             owner_seen: Instant::now(),
         });
@@ -615,7 +830,38 @@ impl XdndWorker {
         Ok(())
     }
 
+    fn request_action_readiness(&mut self) {
+        if self.pending_drop_ack.is_some() {
+            return;
+        }
+        let Some(drag) = self.active_drag.as_ref() else {
+            return;
+        };
+        if drag.drop_received {
+            return;
+        }
+        let root_point = drag.last_position;
+        let Some(request_id) = self.transfer_generation.checked_add(1) else {
+            self.cancel_active(CancelReason::DaemonError);
+            return;
+        };
+        self.transfer_generation = request_id;
+        self.action_readiness.request(request_id);
+        self.emit(TriggerEvent::CheckDropAction {
+            request_id,
+            root_point,
+        });
+    }
+
     fn poll_active_state(&mut self) -> Result<(), XdndError> {
+        if self
+            .pending_drop_ack
+            .as_ref()
+            .is_some_and(|ack| ack.requested_at.elapsed() >= TRANSFER_TIMEOUT)
+        {
+            self.cancel_active(CancelReason::Rejected);
+            return Ok(());
+        }
         let pointer_cookie = self.conn.query_pointer(self.root)?;
         let keymap_cookie = self.conn.query_keymap()?;
         let pointer = pointer_cookie.reply()?;
@@ -651,11 +897,7 @@ impl XdndWorker {
                     point.x,
                     point.y
                 );
-                self.emit(TriggerEvent::Started {
-                    anchor: point,
-                    owner_to_map,
-                    threshold_to_map,
-                });
+                self.emit(TriggerEvent::Started { anchor: point });
             }
         }
 
@@ -665,9 +907,18 @@ impl XdndWorker {
 
         self.raise_target()?;
         let modifiers = ModifierMaskState::from_mask(mask).to_modifier_snapshot();
-        if modifiers != self.last_modifiers {
+        if modifiers != self.last_modifiers
+            && self
+                .active_drag
+                .as_ref()
+                .is_none_or(|drag| !drag.drop_received)
+        {
             self.last_modifiers = modifiers;
             self.emit(TriggerEvent::ModifiersChanged { modifiers });
+            self.request_action_readiness();
+            if let Some(drag) = self.active_drag.as_ref() {
+                self.send_xdnd_status(drag.source_window, false)?;
+            }
         }
 
         if self.narrow_keycodes.inspect(&keymap.keys).escape_pressed {
@@ -679,7 +930,7 @@ impl XdndWorker {
             .active_drag
             .as_ref()
             .and_then(|drag| drag.pending_transfer.as_ref())
-            .is_some_and(|pending| pending.requested_at.elapsed() >= TRANSFER_TIMEOUT);
+            .is_some_and(|pending| pending.expired(Instant::now()));
         if transfer_expired {
             if self
                 .active_drag
@@ -745,6 +996,9 @@ impl XdndWorker {
         if !self.is_mapped {
             return Ok(());
         }
+        if self.active_drag.is_some() {
+            return Ok(());
+        }
         let data = message.data.as_data32();
         let source_window = data[0];
         let advertised_version = (data[1] >> 24) & 0xff;
@@ -761,9 +1015,7 @@ impl XdndWorker {
             advertised_version >= 3 && self.source_offers_uri_list(source_window, data)?;
         self.active_drag = Some(ActiveDrag {
             source_window,
-            version: advertised_version.min(XDND_VERSION),
             supports_uri_list,
-            source_time: x11rb::CURRENT_TIME,
             last_position: self
                 .candidate
                 .as_ref()
@@ -817,30 +1069,15 @@ impl XdndWorker {
             && self
                 .active_drag
                 .as_ref()
-                .is_some_and(|drag| drag.supports_uri_list);
-        let accepted = protocol_valid
-            && self
-                .target_anchor
-                .is_some_and(|anchor| is_action_ring(anchor, root_point, self.config.target_size));
+                .is_some_and(|drag| drag.supports_uri_list && !drag.drop_received);
 
         if protocol_valid {
             if let Some(drag) = self.active_drag.as_mut() {
-                drag.source_time = source_time;
                 drag.last_position = root_point;
             }
             self.emit(TriggerEvent::PointerMoved { root_point });
-        }
-        if protocol_valid {
-            if let Err(error) = self.send_xdnd_status(source_window, accepted) {
-                if matches!(
-                    error,
-                    XdndError::Reply(x11rb::errors::ReplyError::X11Error(_))
-                ) {
-                    self.cancel_active(CancelReason::SourceCancelled);
-                    return Ok(());
-                }
-                return Err(error);
-            }
+            self.request_action_readiness();
+            self.send_xdnd_status(source_window, false)?;
         }
 
         let should_preview = protocol_valid
@@ -848,7 +1085,7 @@ impl XdndWorker {
                 drag.pending_transfer.is_none() && drag.prefetched_paths.is_none()
             });
         if should_preview {
-            self.request_selection(TransferPurpose::Preview, source_time)?;
+            self.request_selection(source_time)?;
         }
         Ok(())
     }
@@ -856,12 +1093,18 @@ impl XdndWorker {
     fn send_xdnd_status(&self, source_window: Window, accepted: bool) -> Result<(), XdndError> {
         // Bit 0 accepts the drop. Bit 1 requests every Position message so hover
         // is always derived from the XDND transaction, never window motion events.
-        let flags = if accepted { 0b11 } else { 0 };
+        let flags = if accepted { 0b11 } else { 0b10 };
         let status = ClientMessageEvent::new(
             32,
             source_window,
             self.atoms.xdnd_status,
-            [self.window, flags, 0, 0, self.atoms.xdnd_action_copy],
+            [
+                self.window,
+                flags,
+                0,
+                0,
+                negotiated_action(accepted, self.atoms.xdnd_action_copy),
+            ],
         );
         self.conn
             .send_event(false, source_window, EventMask::NO_EVENT, status)?
@@ -881,49 +1124,37 @@ impl XdndWorker {
         let data = message.data.as_data32();
         let source_window = data[0];
         let identity_matches = self.identity.matches(source_window);
-        let in_ring = self.target_anchor.is_some_and(|anchor| {
-            is_action_ring(
-                anchor,
-                self.active_drag
-                    .as_ref()
-                    .map_or(anchor, |drag| drag.last_position),
-                self.config.target_size,
-            )
-        });
         if !identity_matches {
             return Ok(());
         }
-        if !in_ring {
-            self.reject_drop(CancelReason::Rejected)?;
-            return Ok(());
-        }
-
         let Some(drag) = self.active_drag.as_mut() else {
             return Ok(());
         };
+        // Duplicate Drop messages must never dispatch or finish a second time.
+        if drag.drop_received {
+            return Ok(());
+        }
         drag.drop_received = true;
-        let drop_time = if data[2] == x11rb::CURRENT_TIME {
-            drag.source_time
-        } else {
-            data[2]
-        };
-
-        if let Some(paths) = drag.prefetched_paths.clone() {
-            match validate_local_paths(&paths) {
-                Ok(paths) => self.complete_drop(paths)?,
-                Err(_) => self.reject_drop(CancelReason::Rejected)?,
-            }
-        } else if drag.pending_transfer.is_none() {
-            self.request_selection(TransferPurpose::Drop, drop_time)?;
+        let action_ready = self.action_readiness.ready
+            && drag.supports_uri_list
+            && drag.prefetched_paths.is_some();
+        self.action_readiness = ActionReadiness::default();
+        if !action_ready {
+            self.reject_drop(CancelReason::Rejected)?;
+            return Ok(());
+        }
+        let paths = drag
+            .prefetched_paths
+            .take()
+            .expect("validated preview required above");
+        match validate_local_paths(&paths) {
+            Ok(paths) => self.complete_drop(paths)?,
+            Err(_) => self.reject_drop(CancelReason::Rejected)?,
         }
         Ok(())
     }
 
-    fn request_selection(
-        &mut self,
-        purpose: TransferPurpose,
-        timestamp: u32,
-    ) -> Result<(), XdndError> {
+    fn request_selection(&mut self, timestamp: u32) -> Result<(), XdndError> {
         let Some(drag) = self.active_drag.as_ref() else {
             return Ok(());
         };
@@ -931,14 +1162,15 @@ impl XdndWorker {
             return Ok(());
         }
         let source_window = drag.source_window;
-        self.transfer_generation = self.transfer_generation.wrapping_add(1);
-        let property_name = format!("ENTROPY_XDND_SELECTION_{}", self.transfer_generation);
-        let property = self
-            .conn
-            .intern_atom(false, property_name.as_bytes())?
-            .reply()?
-            .atom;
-        self.conn.delete_property(self.window, property)?.check()?;
+        // A reused property is safe only with a fresh source timestamp. Reject
+        // ambiguous/stale SelectionNotify replies instead of retrying a timestamp.
+        if !selection_timestamp_is_fresh(timestamp, self.last_selection_time) {
+            self.cancel_active(CancelReason::Rejected);
+            return Ok(());
+        }
+        self.last_selection_time = Some(timestamp);
+        let property = self.atoms.entropy_xdnd_target;
+        let _ = self.conn.delete_property(self.window, property);
         self.conn.convert_selection(
             self.window,
             self.atoms.xdnd_selection,
@@ -949,11 +1181,11 @@ impl XdndWorker {
         self.conn.flush()?;
         if let Some(drag) = self.active_drag.as_mut() {
             drag.pending_transfer = Some(PendingTransfer {
-                purpose,
                 property,
                 timestamp,
                 source_window,
                 requested_at: Instant::now(),
+                incr: None,
             });
         }
         Ok(())
@@ -963,20 +1195,38 @@ impl XdndWorker {
         &mut self,
         notify: xproto::SelectionNotifyEvent,
     ) -> Result<(), XdndError> {
-        let Some(pending) = self
+        let Some((property, timestamp, source_window, incremental)) = self
             .active_drag
             .as_ref()
             .and_then(|drag| drag.pending_transfer.as_ref())
-            .cloned()
+            .map(|pending| {
+                (
+                    pending.property,
+                    pending.timestamp,
+                    pending.source_window,
+                    pending.incr.is_some(),
+                )
+            })
         else {
+            if notify.requestor == self.window && notify.property == self.atoms.entropy_xdnd_target
+            {
+                let _ = self.conn.delete_property(self.window, notify.property);
+                self.conn.flush()?;
+            }
             return Ok(());
         };
         let fields_match = notify.requestor == self.window
             && notify.selection == self.atoms.xdnd_selection
             && notify.target == self.atoms.text_uri_list
-            && notify.time == pending.timestamp
-            && (notify.property == pending.property || notify.property == x11rb::NONE);
+            && notify.time == timestamp
+            && (notify.property == property || notify.property == x11rb::NONE);
         if !fields_match {
+            return Ok(());
+        }
+        // A repeated notification during INCR would make a partial chunk look
+        // like a complete payload.
+        if incremental {
+            self.cancel_active(CancelReason::Rejected);
             return Ok(());
         }
         let owner = self
@@ -984,115 +1234,150 @@ impl XdndWorker {
             .get_selection_owner(self.atoms.xdnd_selection)?
             .reply()?
             .owner;
-        if owner != pending.source_window {
+        if owner != source_window {
+            self.cancel_active(CancelReason::SourceCancelled);
             return Ok(());
         }
-        if let Some(drag) = self.active_drag.as_mut() {
-            drag.pending_transfer = None;
-        }
-        let paths = if notify.property == pending.property {
-            self.read_selection_payload(pending.property)
+        // Keep pending tracking until the bounded read AND explicit deletion
+        // finish. Deleting an INCR marker is also the owner's cue for chunk one.
+        let start = if notify.property == property {
+            self.read_selection_start(property)
         } else {
             Err(UriListError::InvalidUri)
         };
-        let purpose = pending.purpose;
+        self.conn.delete_property(self.window, property)?.check()?;
+        self.conn.flush()?;
 
-        match (purpose, paths) {
-            (TransferPurpose::Preview, Ok(paths)) => {
-                let drop_received = self
+        match start {
+            Ok(SelectionStart::Complete(paths)) => self.accept_prefetched_paths(paths),
+            Ok(SelectionStart::Incremental) => {
+                if let Some(pending) = self
                     .active_drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.drop_received);
-                if let Some(drag) = self.active_drag.as_mut() {
-                    drag.prefetched_paths = Some(paths.clone());
-                }
-                eprintln!(
-                    "[drag] preview paths={} drop_received={}",
-                    paths.len(),
-                    drop_received
-                );
-                self.emit(TriggerEvent::SelectionAvailable {
-                    paths: paths.clone(),
-                });
-                if drop_received {
-                    self.complete_drop(paths)?;
+                    .as_mut()
+                    .and_then(|drag| drag.pending_transfer.as_mut())
+                {
+                    pending.incr = Some(IncrTransfer::new(Instant::now()));
                 }
             }
-            (TransferPurpose::Preview, Err(_)) => {
-                let (drop_received, source_time) = self
-                    .active_drag
-                    .as_ref()
-                    .map_or((false, x11rb::CURRENT_TIME), |drag| {
-                        (drag.drop_received, drag.source_time)
-                    });
-                if drop_received {
-                    self.request_selection(TransferPurpose::Drop, source_time)?;
-                }
-            }
-            (TransferPurpose::Drop, Ok(paths)) => self.complete_drop(paths)?,
-            (TransferPurpose::Drop, Err(_)) => self.reject_drop(CancelReason::Rejected)?,
+            Err(_) => self.cancel_active(CancelReason::Rejected),
         }
         Ok(())
     }
 
-    fn read_selection_payload(&self, property: Atom) -> Result<Vec<PathBuf>, UriListError> {
+    /// Consume one INCR chunk announced by PropertyNotify(NewValue).
+    fn handle_incr_chunk(&mut self) -> Result<(), XdndError> {
+        let property = self.atoms.entropy_xdnd_target;
+        let Some(budget) = self
+            .active_drag
+            .as_ref()
+            .and_then(|drag| drag.pending_transfer.as_ref())
+            .and_then(|pending| pending.incr.as_ref())
+            .map(IncrTransfer::remaining)
+        else {
+            return Ok(());
+        };
         let reply = self
             .conn
             .get_property(
-                true,
+                false,
                 self.window,
                 property,
                 AtomEnum::ANY,
                 0,
-                (MAX_SELECTION_PAYLOAD_BYTES / 4 + 1) as u32,
+                property_read_units(budget),
+            )?
+            .reply();
+        let uri_list = self.atoms.text_uri_list;
+        let incr = self
+            .active_drag
+            .as_mut()
+            .and_then(|drag| drag.pending_transfer.as_mut())
+            .and_then(|pending| pending.incr.as_mut());
+        let result = match (reply, incr) {
+            (Ok(reply), Some(incr)) => incr.append(&reply, uri_list, Instant::now()),
+            _ => Err(UriListError::InvalidUri),
+        };
+        match result {
+            // Deleting a consumed chunk asks the owner for the next one.
+            Ok(None) => {
+                self.conn.delete_property(self.window, property)?.check()?;
+                self.conn.flush()?;
+            }
+            Ok(Some(paths)) => {
+                self.conn.delete_property(self.window, property)?.check()?;
+                self.conn.flush()?;
+                self.accept_prefetched_paths(paths);
+            }
+            Err(_) => self.cancel_active(CancelReason::Rejected),
+        }
+        Ok(())
+    }
+
+    fn accept_prefetched_paths(&mut self, paths: Vec<PathBuf>) {
+        if let Some(drag) = self.active_drag.as_mut() {
+            drag.pending_transfer = None;
+            drag.prefetched_paths = Some(paths.clone());
+        }
+        self.emit(TriggerEvent::SelectionAvailable { paths });
+        self.request_action_readiness();
+    }
+
+    fn read_selection_start(&self, property: Atom) -> Result<SelectionStart, UriListError> {
+        let reply = self
+            .conn
+            .get_property(
+                false,
+                self.window,
+                property,
+                AtomEnum::ANY,
+                0,
+                property_read_units(MAX_SELECTION_PAYLOAD_BYTES),
             )
             .map_err(|_| UriListError::InvalidUri)?
             .reply()
             .map_err(|_| UriListError::InvalidUri)?;
-        if reply.type_ != self.atoms.text_uri_list
-            || reply.format != 8
-            || reply.bytes_after != 0
-            || reply.value.len() > MAX_SELECTION_PAYLOAD_BYTES
-        {
-            return Err(UriListError::InvalidUri);
-        }
-        let payload = std::str::from_utf8(&reply.value).map_err(|_| UriListError::InvalidUri)?;
-        parse_and_validate_uri_list(payload)
+        classify_selection_reply(&reply, self.atoms.text_uri_list, self.atoms.incr)
     }
 
     fn complete_drop(&mut self, paths: Vec<PathBuf>) -> Result<(), XdndError> {
         self.delete_pending_transfer_property();
-        let Some(drag) = self.active_drag.take() else {
+        let Some(drag) = self.active_drag.as_ref() else {
             return Ok(());
         };
+        if self.pending_drop_ack.is_some() {
+            return Ok(());
+        }
         let root_point = drag.last_position;
-        self.send_xdnd_finished(drag.source_window, true)?;
-        self.unmap_target();
-        self.candidate = None;
-        self.identity.reset();
-        self.button_released_at = None;
-        eprintln!("[drag] drop accepted=true paths={}", paths.len());
-        self.emit(TriggerEvent::Commit { paths, root_point });
+        let Some(transaction_id) = self.transfer_generation.checked_add(1) else {
+            self.cancel_active(CancelReason::DaemonError);
+            return Ok(());
+        };
+        self.transfer_generation = transaction_id;
+        let requested_at = Instant::now();
+        let permit = DropPermit::new(requested_at + TRANSFER_TIMEOUT);
+        self.pending_drop_ack = Some(PendingDropAck {
+            transaction_id,
+            requested_at,
+            permit: permit.clone(),
+        });
+        self.emit(TriggerEvent::Commit {
+            paths,
+            root_point,
+            transaction_id,
+            permit,
+        });
         Ok(())
     }
 
     fn reject_drop(&mut self, reason: CancelReason) -> Result<(), XdndError> {
-        self.delete_pending_transfer_property();
-        if let Some(drag) = self.active_drag.take() {
-            self.send_xdnd_finished(drag.source_window, false)?;
-        }
-        self.unmap_target();
-        self.candidate = None;
-        self.identity.reset();
-        self.button_released_at = None;
-        eprintln!("[drag] drop accepted=false reason={reason:?}");
-        self.emit(TriggerEvent::Cancelled { reason });
+        self.cancel_active(reason);
         Ok(())
     }
 
     fn send_xdnd_finished(&self, source_window: Window, success: bool) -> Result<(), XdndError> {
-        // The action is Copy even on rejection. A source must never infer Move or
-        // Link and therefore must never delete or relocate its original.
+        // Copy is reported only for a drop GTK accepted as a real action; a
+        // rejection reports no action. Move and Link are never reported, so a
+        // source never deletes or relocates its original.
         let finished = ClientMessageEvent::new(
             32,
             source_window,
@@ -1100,7 +1385,7 @@ impl XdndWorker {
             [
                 self.window,
                 u32::from(success),
-                self.atoms.xdnd_action_copy,
+                negotiated_action(success, self.atoms.xdnd_action_copy),
                 0,
                 0,
             ],
@@ -1118,6 +1403,10 @@ impl XdndWorker {
     }
 
     fn cancel_active(&mut self, reason: CancelReason) {
+        if let Some(ack) = self.pending_drop_ack.take() {
+            ack.permit.revoke();
+        }
+        self.action_readiness = ActionReadiness::default();
         self.delete_pending_transfer_property();
         let had_active = self.is_tracking_drag();
         if let Some(drag) = self.active_drag.take()
@@ -1132,19 +1421,17 @@ impl XdndWorker {
         self.button_released_at = None;
         if had_active && reason != CancelReason::Shutdown {
             eprintln!("[drag] end reason={reason:?}");
-            self.emit(TriggerEvent::Cancelled { reason });
+            self.emit(TriggerEvent::Cancelled);
         }
     }
 
     fn delete_pending_transfer_property(&self) {
-        if let Some(property) = self
-            .active_drag
-            .as_ref()
-            .and_then(|drag| drag.pending_transfer.as_ref())
-            .map(|pending| pending.property)
-        {
-            let _ = self.conn.delete_property(self.window, property);
-        }
+        // One cached property is used for the lifetime of this target. Always
+        // delete it, including rejected/late replies with no pending record.
+        let _ = self
+            .conn
+            .delete_property(self.window, self.atoms.entropy_xdnd_target);
+        let _ = self.conn.flush();
     }
 
     fn unmap_target(&mut self) {
@@ -1491,20 +1778,204 @@ mod tests {
     }
 
     #[test]
-    fn action_ring_geometry() {
-        let anchor = Point::new(400, 300);
-        let size = 360;
-        // Center point is dead zone
-        assert!(!is_action_ring(anchor, anchor, size));
-        // Inside center dead zone (radius = 180 * 0.24 = 43.2px)
-        assert!(!is_action_ring(anchor, Point::new(420, 300), size));
-        // In the active wedge ring (e.g. radius = 100px)
-        assert!(is_action_ring(anchor, Point::new(500, 300), size));
-        assert!(is_action_ring(anchor, Point::new(400, 200), size));
-        // Exactly on outer radius (180px away)
-        assert!(is_action_ring(anchor, Point::new(580, 300), size));
-        // Outside the wheel (> 180px)
-        assert!(!is_action_ring(anchor, Point::new(581, 300), size));
-        assert!(!is_action_ring(anchor, Point::new(700, 500), size));
+    fn gtk_readiness_rejects_stale_positions_and_empty_categories() {
+        let mut readiness = ActionReadiness::default();
+        assert!(!readiness.ready);
+        readiness.request(1);
+        assert!(readiness.answer(1, true));
+        assert!(readiness.ready);
+        readiness.request(2);
+        assert!(!readiness.ready);
+        assert!(!readiness.answer(1, true));
+        assert!(!readiness.ready);
+        assert!(readiness.answer(2, false));
+        assert!(!readiness.ready);
+        readiness = ActionReadiness::default();
+        assert!(!readiness.answer(2, true));
+    }
+
+    #[test]
+    fn drop_ack_is_bound_to_transaction_and_timeout() {
+        let ack = PendingDropAck {
+            transaction_id: 17,
+            requested_at: Instant::now(),
+            permit: DropPermit::new(Instant::now() + TRANSFER_TIMEOUT),
+        };
+        assert!(ack.matches(17));
+        assert!(!ack.matches(16));
+        let expired = PendingDropAck {
+            requested_at: Instant::now() - TRANSFER_TIMEOUT,
+            ..ack
+        };
+        assert!(!expired.matches(17));
+    }
+
+    const URI_LIST: Atom = 100;
+    const INCR: Atom = 200;
+
+    fn property(
+        type_: Atom,
+        format: u8,
+        bytes_after: u32,
+        value: Vec<u8>,
+    ) -> xproto::GetPropertyReply {
+        let unit = usize::from(format.max(8) / 8);
+        xproto::GetPropertyReply {
+            format,
+            type_,
+            bytes_after,
+            value_len: u32::try_from(value.len() / unit).unwrap(),
+            value,
+            ..Default::default()
+        }
+    }
+
+    fn incr_marker(lower_bound: u32) -> xproto::GetPropertyReply {
+        property(INCR, 32, 0, lower_bound.to_ne_bytes().to_vec())
+    }
+
+    #[test]
+    fn first_selection_reply_is_complete_bounded_incr_or_rejected() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("dropped.txt");
+        std::fs::write(&file, b"data").unwrap();
+        let uri = format!("file://{}\r\n", file.display()).into_bytes();
+
+        assert_eq!(
+            classify_selection_reply(&property(URI_LIST, 8, 0, uri.clone()), URI_LIST, INCR),
+            Ok(SelectionStart::Complete(vec![file]))
+        );
+        // A truncated read never parses the visible prefix.
+        assert_eq!(
+            classify_selection_reply(&property(URI_LIST, 8, 1, uri), URI_LIST, INCR),
+            Err(UriListError::InvalidUri)
+        );
+        assert_eq!(
+            classify_selection_reply(&property(31, 8, 0, b"file:///tmp".to_vec()), URI_LIST, INCR),
+            Err(UriListError::InvalidUri)
+        );
+        assert_eq!(
+            classify_selection_reply(&incr_marker(4096), URI_LIST, INCR),
+            Ok(SelectionStart::Incremental)
+        );
+        let declared_too_large = u32::try_from(MAX_SELECTION_PAYLOAD_BYTES + 1).unwrap();
+        assert_eq!(
+            classify_selection_reply(&incr_marker(declared_too_large), URI_LIST, INCR),
+            Err(UriListError::InvalidUri)
+        );
+        assert_eq!(
+            classify_selection_reply(&property(INCR, 8, 0, vec![0; 4]), URI_LIST, INCR),
+            Err(UriListError::InvalidUri)
+        );
+        assert_eq!(
+            classify_selection_reply(&property(INCR, 32, 0, vec![0; 8]), URI_LIST, INCR),
+            Err(UriListError::InvalidUri)
+        );
+    }
+
+    #[test]
+    fn incr_chunks_validate_only_the_complete_bounded_payload() {
+        let dir = tempdir().unwrap();
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+        std::fs::write(&first, b"1").unwrap();
+        std::fs::write(&second, b"2").unwrap();
+        let payload = format!(
+            "file://{}\r\nfile://{}\r\n",
+            first.display(),
+            second.display()
+        );
+        let (head, tail) = payload.as_bytes().split_at(payload.len() / 2);
+
+        let start = Instant::now();
+        let mut incr = IncrTransfer::new(start);
+        let later = start + Duration::from_millis(500);
+        assert_eq!(
+            incr.append(&property(URI_LIST, 8, 0, head.to_vec()), URI_LIST, later),
+            Ok(None)
+        );
+        assert_eq!(incr.last_chunk_at, later);
+        assert_eq!(
+            incr.append(&property(URI_LIST, 8, 0, tail.to_vec()), URI_LIST, later),
+            Ok(None)
+        );
+        assert_eq!(
+            incr.append(&property(URI_LIST, 8, 0, Vec::new()), URI_LIST, later),
+            Ok(Some(vec![first, second]))
+        );
+
+        // One chunk past the whole-transaction bound rejects before allocation.
+        let mut full = IncrTransfer::new(start);
+        full.payload = vec![b'#'; MAX_SELECTION_PAYLOAD_BYTES - 1];
+        assert_eq!(full.remaining(), 1);
+        assert_eq!(
+            full.append(&property(URI_LIST, 8, 0, vec![b'#'; 2]), URI_LIST, later),
+            Err(UriListError::InvalidUri)
+        );
+        assert_eq!(full.payload.len(), MAX_SELECTION_PAYLOAD_BYTES - 1);
+        let mut truncated = IncrTransfer::new(start);
+        assert_eq!(
+            truncated.append(&property(URI_LIST, 8, 4, vec![b'#'; 4]), URI_LIST, later),
+            Err(UriListError::InvalidUri)
+        );
+        let mut wrong_type = IncrTransfer::new(start);
+        assert_eq!(
+            wrong_type.append(&property(INCR, 8, 0, vec![b'#'; 4]), URI_LIST, later),
+            Err(UriListError::InvalidUri)
+        );
+        // An empty terminating chunk with no data is an empty transaction.
+        assert_eq!(
+            IncrTransfer::new(start).append(&property(URI_LIST, 8, 0, Vec::new()), URI_LIST, later),
+            Err(UriListError::Empty)
+        );
+    }
+
+    #[test]
+    fn property_reads_can_detect_one_byte_past_their_budget() {
+        for budget in [0, 1, 3, 4, 5, MAX_SELECTION_PAYLOAD_BYTES] {
+            assert!(property_read_units(budget) as usize * 4 > budget);
+        }
+    }
+
+    #[test]
+    fn transfers_expire_on_reply_chunk_and_total_incr_deadlines() {
+        let start = Instant::now();
+        let mut pending = PendingTransfer {
+            property: 1,
+            timestamp: 1,
+            source_window: 1,
+            requested_at: start,
+            incr: None,
+        };
+        assert!(!pending.expired(start + TRANSFER_TIMEOUT - Duration::from_millis(1)));
+        assert!(pending.expired(start + TRANSFER_TIMEOUT));
+
+        // Steady chunks extend the transfer only up to the total INCR bound.
+        let mut incr = IncrTransfer::new(start);
+        incr.last_chunk_at = start + INCR_TOTAL_TIMEOUT - Duration::from_millis(10);
+        pending.incr = Some(incr);
+        assert!(!pending.expired(start + INCR_TOTAL_TIMEOUT - Duration::from_millis(1)));
+        assert!(pending.expired(start + INCR_TOTAL_TIMEOUT));
+
+        // A stalled sender expires on the per-chunk deadline.
+        pending.incr = Some(IncrTransfer::new(start));
+        assert!(pending.expired(start + TRANSFER_TIMEOUT));
+    }
+
+    #[test]
+    fn only_accepted_drops_negotiate_copy() {
+        assert_eq!(negotiated_action(true, 77), 77);
+        assert_eq!(negotiated_action(false, 77), x11rb::NONE);
+    }
+
+    #[test]
+    fn reused_transfer_property_requires_strictly_newer_timestamps() {
+        assert!(selection_timestamp_is_fresh(10, None));
+        assert!(!selection_timestamp_is_fresh(x11rb::CURRENT_TIME, None));
+        assert!(selection_timestamp_is_fresh(11, Some(10)));
+        assert!(!selection_timestamp_is_fresh(10, Some(10)));
+        assert!(!selection_timestamp_is_fresh(9, Some(10)));
+        // X server time wraps after ~49.7 days.
+        assert!(selection_timestamp_is_fresh(5, Some(u32::MAX - 5)));
     }
 }

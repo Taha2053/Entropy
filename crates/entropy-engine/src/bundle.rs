@@ -7,8 +7,9 @@
 //!
 //! Engine resolution NEVER falls back to host `PATH` or system search paths.
 
-use std::collections::HashMap;
+use goblin::Object;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufReader, Read};
 use std::path::{Component, Path, PathBuf};
@@ -30,6 +31,13 @@ pub enum EngineKind {
     #[serde(alias = "gs")]
     Ghostscript,
     Pdfium,
+    Jpegtran,
+    LibreOffice,
+    #[serde(rename = "heif-dec")]
+    HeifDecoder,
+    #[serde(rename = "heif-enc")]
+    HeifEncoder,
+    Bsdtar,
 }
 
 impl EngineKind {
@@ -41,6 +49,11 @@ impl EngineKind {
             Self::Qpdf => "qpdf",
             Self::Ghostscript => "ghostscript",
             Self::Pdfium => "pdfium",
+            Self::Jpegtran => "jpegtran",
+            Self::LibreOffice => "libreoffice",
+            Self::HeifDecoder => "heif-dec",
+            Self::HeifEncoder => "heif-enc",
+            Self::Bsdtar => "bsdtar",
         }
     }
 
@@ -52,6 +65,11 @@ impl EngineKind {
             "qpdf" => Some(Self::Qpdf),
             "ghostscript" | "gs" => Some(Self::Ghostscript),
             "pdfium" | "libpdfium" => Some(Self::Pdfium),
+            "jpegtran" => Some(Self::Jpegtran),
+            "libreoffice" => Some(Self::LibreOffice),
+            "heif-dec" => Some(Self::HeifDecoder),
+            "heif-enc" => Some(Self::HeifEncoder),
+            "bsdtar" => Some(Self::Bsdtar),
             _ => None,
         }
     }
@@ -70,6 +88,8 @@ pub struct EngineManifest {
     pub engines: HashMap<String, EngineEntry>,
     #[serde(default)]
     pub libraries: HashMap<String, LibraryEntry>,
+    #[serde(default)]
+    pub resources: HashMap<String, LibraryEntry>,
 }
 
 /// Metadata entry for a single bundled engine.
@@ -108,6 +128,67 @@ pub struct EngineBundle {
     verified_libraries: HashMap<PathBuf, PathBuf>,
 }
 
+struct BundleInventory<'a> {
+    manifest: &'a EngineManifest,
+    manifest_path: &'a Path,
+    files: HashMap<&'a std::ffi::OsStr, (&'a Path, &'a str)>,
+    library_dirs: HashSet<&'a Path>,
+    checked_search_dirs: std::cell::RefCell<HashSet<PathBuf>>,
+}
+
+impl<'a> BundleInventory<'a> {
+    fn new(manifest: &'a EngineManifest, manifest_path: &'a Path) -> Result<Self, EngineError> {
+        let mut files: HashMap<&std::ffi::OsStr, (&Path, &str)> = HashMap::new();
+        let mut library_dirs = HashSet::new();
+        for (path, hash, library) in manifest
+            .libraries
+            .iter()
+            .map(|(path, entry)| (Path::new(path), entry.sha256.as_str(), true))
+            .chain(manifest.engines.values().map(|entry| {
+                (
+                    entry.path.as_path(),
+                    entry.sha256.as_str(),
+                    !entry.executable,
+                )
+            }))
+        {
+            let name = path
+                .file_name()
+                .ok_or_else(|| EngineError::ManifestInvalid {
+                    path: manifest_path.to_path_buf(),
+                    reason: format!("invalid binary path: {}", path.display()),
+                })?;
+            if manifest
+                .resources
+                .contains_key(&path.to_string_lossy().into_owned())
+            {
+                return Err(EngineError::ManifestInvalid {
+                    path: manifest_path.to_path_buf(),
+                    reason: format!("binary/resource inventory overlap: {}", path.display()),
+                });
+            }
+            if let Some((_, previous_hash)) = files.insert(name, (path, hash))
+                && !hash.eq_ignore_ascii_case(previous_hash)
+            {
+                return Err(EngineError::ManifestInvalid {
+                    path: manifest_path.to_path_buf(),
+                    reason: format!("ambiguous native dependency: {}", name.to_string_lossy()),
+                });
+            }
+            if library && let Some(parent) = path.parent() {
+                library_dirs.insert(parent);
+            }
+        }
+        Ok(Self {
+            manifest,
+            manifest_path,
+            files,
+            library_dirs,
+            checked_search_dirs: std::cell::RefCell::new(HashSet::new()),
+        })
+    }
+}
+
 impl EngineBundle {
     /// Open and verify an engine bundle at `install_root`.
     ///
@@ -124,15 +205,23 @@ impl EngineBundle {
                 .join(install_root)
         };
 
-        if !install_root.is_dir() {
-            return Err(EngineError::ManifestNotFound(
-                install_root.join("share/entropy/engine-manifest.json"),
-            ));
+        Self::check_ancestors(&install_root)?;
+        Self::check_directory(&install_root)?;
+        let manifest_path = Self::checked_path(
+            &install_root,
+            Path::new("share/entropy/engine-manifest.json"),
+            &install_root.join("share/entropy/engine-manifest.json"),
+        )?;
+        let metadata = fs::symlink_metadata(&manifest_path).map_err(EngineError::Io)?;
+        if !metadata.is_file() {
+            return Err(EngineError::NotRegularFile(manifest_path));
         }
-
-        let manifest_path = install_root.join("share/entropy/engine-manifest.json");
-        if !manifest_path.exists() {
-            return Err(EngineError::ManifestNotFound(manifest_path));
+        Self::check_permissions(&manifest_path, &metadata)?;
+        if metadata.len() > 8 * 1024 * 1024 {
+            return Err(EngineError::ManifestInvalid {
+                path: manifest_path,
+                reason: "manifest exceeds 8 MiB".into(),
+            });
         }
 
         let manifest_content = fs::read_to_string(&manifest_path).map_err(|source| {
@@ -159,6 +248,7 @@ impl EngineBundle {
 
         let mut verified_paths = HashMap::new();
         let mut verified_libraries = HashMap::new();
+        let inventory = BundleInventory::new(&manifest, &manifest_path)?;
 
         // 1. Verify all engines
         for (name, entry) in &manifest.engines {
@@ -172,8 +262,12 @@ impl EngineBundle {
                 &entry.path,
                 &entry.sha256,
                 entry.executable,
-                &manifest_path,
+                false,
+                &inventory,
             )?;
+            if !entry.executable {
+                verified_libraries.insert(entry.path.clone(), verified_path.clone());
+            }
 
             verified_paths.insert(kind, verified_path);
 
@@ -182,14 +276,18 @@ impl EngineBundle {
                 let lib_sha = manifest
                     .libraries
                     .get(&lib_rel.to_string_lossy().into_owned())
-                    .map(|l| l.sha256.as_str());
+                    .ok_or_else(|| EngineError::ManifestInvalid {
+                        path: manifest_path.clone(),
+                        reason: format!("missing checksum metadata for {}", lib_rel.display()),
+                    })?
+                    .sha256
+                    .as_str();
 
                 let verified_lib_path =
-                    Self::verify_library_entry(&install_root, lib_rel, lib_sha, &manifest_path)?;
+                    Self::verify_library_entry(&install_root, lib_rel, lib_sha, &inventory)?;
                 verified_libraries.insert(lib_rel.clone(), verified_lib_path);
             }
         }
-
         // 2. Verify all remaining top-level libraries
         for (lib_str, lib_entry) in &manifest.libraries {
             let lib_rel = PathBuf::from(lib_str);
@@ -197,11 +295,80 @@ impl EngineBundle {
                 let verified_lib_path = Self::verify_library_entry(
                     &install_root,
                     e.key(),
-                    Some(&lib_entry.sha256),
-                    &manifest_path,
+                    &lib_entry.sha256,
+                    &inventory,
                 )?;
                 e.insert(verified_lib_path);
             }
+        }
+
+        for (relative, entry) in &manifest.resources {
+            let relative_path = Path::new(relative);
+            if !relative_path.starts_with("share/ghostscript")
+                && !relative_path.starts_with("engines/libreoffice")
+                && !relative_path.starts_with("share/entropy/fonts")
+            {
+                return Err(EngineError::ManifestInvalid {
+                    path: manifest_path.clone(),
+                    reason: format!("resource outside private runtime trees: {relative}"),
+                });
+            }
+            if manifest.libraries.contains_key(relative)
+                || manifest
+                    .engines
+                    .values()
+                    .any(|engine| engine.path == relative_path)
+            {
+                return Err(EngineError::ManifestInvalid {
+                    path: manifest_path.clone(),
+                    reason: format!("binary/resource inventory overlap: {relative}"),
+                });
+            }
+            Self::verify_file_entry(
+                &install_root,
+                Path::new(relative),
+                &entry.sha256,
+                false,
+                true,
+                &inventory,
+            )?;
+        }
+        // Search directories must not expose unlisted files to native loaders/renderers.
+        for relative in [
+            "lib/engine-libraries",
+            "lib/heif/plugins",
+            "share/ghostscript",
+            "engines/libreoffice",
+            "share/entropy/fonts",
+        ] {
+            let directory = install_root.join(relative);
+            if directory.exists() || directory.is_symlink() {
+                Self::verify_directory_inventory(
+                    &install_root,
+                    &directory,
+                    &manifest,
+                    &manifest_path,
+                )?;
+            }
+        }
+        if verified_paths.contains_key(&EngineKind::Ghostscript)
+            && (!manifest
+                .resources
+                .contains_key("share/ghostscript/Resource/Init/gs_init.ps")
+                || !manifest
+                    .resources
+                    .keys()
+                    .any(|p| p.starts_with("share/ghostscript/Resource/Font/"))
+                || !manifest
+                    .resources
+                    .keys()
+                    .any(|p| p.starts_with("share/ghostscript/iccprofiles/")))
+        {
+            return Err(EngineError::ManifestInvalid {
+                path: manifest_path,
+                reason: "Ghostscript requires verified initialization, fonts and ICC profiles"
+                    .into(),
+            });
         }
 
         Ok(Self {
@@ -257,61 +424,174 @@ impl EngineBundle {
         rel_path: &Path,
         expected_sha256: &str,
         require_executable: bool,
-        manifest_path: &Path,
+        is_resource: bool,
+        inventory: &BundleInventory<'_>,
     ) -> Result<PathBuf, EngineError> {
-        // Path must be relative, non-empty, and strictly Normal components (no traversal)
-        if !rel_path.is_relative() {
-            return Err(EngineError::ManifestInvalid {
-                path: manifest_path.to_path_buf(),
-                reason: format!("path must be relative: {}", rel_path.display()),
-            });
-        }
-
-        for component in rel_path.components() {
-            match component {
-                Component::Normal(_) => {}
-                _ => {
-                    return Err(EngineError::ManifestInvalid {
-                        path: manifest_path.to_path_buf(),
-                        reason: format!("path contains invalid components: {}", rel_path.display()),
-                    });
-                }
-            }
-        }
-
-        let full_path = install_root.join(rel_path);
-
-        // Check file type via symlink_metadata to reject symlinks
+        let manifest_path = inventory.manifest_path;
+        let full_path = Self::checked_path(install_root, rel_path, manifest_path)?;
         let meta = fs::symlink_metadata(&full_path).map_err(EngineError::Io)?;
-
         if !meta.file_type().is_file() {
             return Err(EngineError::NotRegularFile(full_path));
         }
-
-        // Unix permissions: reject group/world-writable engines
+        Self::check_permissions(&full_path, &meta)?;
         #[cfg(unix)]
-        {
-            let mode = meta.permissions().mode();
-            if (mode & 0o022) != 0 {
-                return Err(EngineError::InsecurePermissions {
-                    path: full_path,
-                    mode,
-                });
-            }
-
-            if require_executable && (mode & 0o111) == 0 {
-                return Err(EngineError::NotExecutable(full_path));
-            }
+        if require_executable && (meta.permissions().mode() & 0o111) == 0 {
+            return Err(EngineError::NotExecutable(full_path));
+        }
+        if expected_sha256.len() != 64 || !expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(EngineError::ManifestInvalid {
+                path: manifest_path.to_path_buf(),
+                reason: format!("invalid SHA-256 metadata for {}", rel_path.display()),
+            });
         }
 
-        // Stream the digest: bundled media engines can be hundreds of MiB.
-        let actual_sha256 = Sha256::digest_file_hex(&full_path).map_err(EngineError::Io)?;
+        const MAX_NATIVE_FILE_BYTES: u64 = 512 * 1024 * 1024;
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(&full_path).map_err(EngineError::Io)?;
+        let metadata = file.metadata().map_err(EngineError::Io)?;
+        if !metadata.is_file() {
+            return Err(EngineError::NotRegularFile(full_path));
+        }
+        Self::check_permissions(&full_path, &metadata)?;
+        if metadata.len() > MAX_NATIVE_FILE_BYTES {
+            return Err(EngineError::ManifestInvalid {
+                path: full_path,
+                reason: "native file exceeds 512 MiB".into(),
+            });
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_NATIVE_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(EngineError::Io)?;
+        if bytes.len() as u64 > MAX_NATIVE_FILE_BYTES || bytes.len() as u64 != metadata.len() {
+            return Err(EngineError::ManifestInvalid {
+                path: full_path,
+                reason: "native file changed size during verification".into(),
+            });
+        }
+        let actual_sha256 = Sha256::digest_hex(&bytes);
         if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
             return Err(EngineError::ChecksumMismatch {
                 path: full_path,
                 expected: expected_sha256.to_string(),
                 actual: actual_sha256,
             });
+        }
+
+        if !is_resource {
+            let Object::Elf(elf) =
+                Object::parse(&bytes).map_err(|error| EngineError::ManifestInvalid {
+                    path: full_path.clone(),
+                    reason: format!("invalid native ELF: {error}"),
+                })?
+            else {
+                return Err(EngineError::ManifestInvalid {
+                    path: full_path,
+                    reason: "processing engines and libraries must be ELF".into(),
+                });
+            };
+            if !elf.is_64
+                || !elf.little_endian
+                || elf.header.e_machine != goblin::elf::header::EM_X86_64
+                || !matches!(
+                    elf.header.e_type,
+                    goblin::elf::header::ET_EXEC | goblin::elf::header::ET_DYN
+                )
+            {
+                return Err(EngineError::ManifestInvalid {
+                    path: full_path,
+                    reason: "native component must be an x86-64 executable/shared ELF".into(),
+                });
+            }
+            if let Some(interpreter) = elf.interpreter {
+                if !matches!(
+                    interpreter,
+                    "/lib64/ld-linux-x86-64.so.2" | "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+                ) {
+                    return Err(EngineError::ManifestInvalid {
+                        path: full_path,
+                        reason: format!("untrusted ELF interpreter: {interpreter}"),
+                    });
+                }
+                let interpreter = fs::canonicalize(interpreter).map_err(EngineError::Io)?;
+                Self::check_ancestors(&interpreter)?;
+                let metadata = fs::metadata(&interpreter).map_err(EngineError::Io)?;
+                Self::check_permissions(&interpreter, &metadata)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if metadata.uid() != 0 || !metadata.is_file() {
+                        return Err(EngineError::NotRegularFile(interpreter));
+                    }
+                }
+            }
+            if let Some(soname) = elf.soname {
+                let identity = inventory.files.get(std::ffi::OsStr::new(soname));
+                if soname.contains('/')
+                    || identity.is_none_or(|(_, hash)| !hash.eq_ignore_ascii_case(expected_sha256))
+                {
+                    return Err(EngineError::ManifestInvalid {
+                        path: full_path,
+                        reason: format!("unverified or ambiguous ELF SONAME: {soname}"),
+                    });
+                }
+            }
+            let mut search_dirs = HashSet::new();
+            for path in elf.rpaths.iter().chain(&elf.runpaths) {
+                for entry in path.split(':') {
+                    let directory = private_loader_directory(rel_path, entry).ok_or_else(|| {
+                        EngineError::ManifestInvalid {
+                            path: full_path.clone(),
+                            reason: format!("unconfined ELF loader path: {entry}"),
+                        }
+                    })?;
+                    let absolute = install_root.join(&directory);
+                    Self::check_directory(&absolute)?;
+                    if inventory
+                        .checked_search_dirs
+                        .borrow_mut()
+                        .insert(directory.clone())
+                    {
+                        Self::verify_directory_inventory(
+                            install_root,
+                            &absolute,
+                            inventory.manifest,
+                            manifest_path,
+                        )?;
+                    }
+                    search_dirs.insert(directory);
+                }
+            }
+            for needed in &elf.libraries {
+                if needed.is_empty() || needed.contains('/') {
+                    return Err(EngineError::ManifestInvalid {
+                        path: full_path,
+                        reason: format!("invalid ELF dependency: {needed}"),
+                    });
+                }
+                if is_system_runtime(needed) {
+                    continue;
+                }
+                let Some((target, _)) = inventory.files.get(std::ffi::OsStr::new(needed)) else {
+                    return Err(EngineError::ManifestInvalid {
+                        path: full_path,
+                        reason: format!("unverified ELF dependency: {needed}"),
+                    });
+                };
+                let parent = target.parent().unwrap_or_else(|| Path::new(""));
+                if !search_dirs.contains(parent) && !inventory.library_dirs.contains(parent) {
+                    return Err(EngineError::ManifestInvalid {
+                        path: full_path,
+                        reason: format!("ELF dependency is not privately reachable: {needed}"),
+                    });
+                }
+            }
         }
 
         Ok(full_path)
@@ -321,63 +601,169 @@ impl EngineBundle {
     fn verify_library_entry(
         install_root: &Path,
         rel_path: &Path,
-        expected_sha256: Option<&str>,
-        manifest_path: &Path,
+        expected_sha256: &str,
+        inventory: &BundleInventory<'_>,
     ) -> Result<PathBuf, EngineError> {
-        if !rel_path.is_relative() {
-            return Err(EngineError::ManifestInvalid {
-                path: manifest_path.to_path_buf(),
-                reason: format!("library path must be relative: {}", rel_path.display()),
+        Self::verify_file_entry(
+            install_root,
+            rel_path,
+            expected_sha256,
+            false,
+            false,
+            inventory,
+        )
+    }
+
+    fn check_permissions(path: &Path, metadata: &fs::Metadata) -> Result<(), EngineError> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(unix)]
+        if metadata.permissions().mode() & 0o6022 != 0
+            || (metadata.uid() != 0 && metadata.uid() != unsafe { libc::geteuid() })
+        {
+            return Err(EngineError::InsecurePermissions {
+                path: path.to_path_buf(),
+                mode: metadata.permissions().mode(),
             });
         }
+        Ok(())
+    }
 
-        for component in rel_path.components() {
-            match component {
-                Component::Normal(_) => {}
-                _ => {
-                    return Err(EngineError::ManifestInvalid {
-                        path: manifest_path.to_path_buf(),
-                        reason: format!(
-                            "library path contains invalid components: {}",
-                            rel_path.display()
-                        ),
+    fn check_directory(path: &Path) -> Result<(), EngineError> {
+        let metadata = fs::symlink_metadata(path).map_err(EngineError::Io)?;
+        if !metadata.file_type().is_dir() {
+            return Err(EngineError::NotRegularFile(path.to_path_buf()));
+        }
+        Self::check_permissions(path, &metadata)
+    }
+
+    fn check_ancestors(path: &Path) -> Result<(), EngineError> {
+        for ancestor in path.ancestors().skip(1) {
+            let metadata = fs::symlink_metadata(ancestor).map_err(EngineError::Io)?;
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err(EngineError::NotRegularFile(ancestor.to_path_buf()));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let mode = metadata.permissions().mode();
+                if (metadata.uid() != 0 && metadata.uid() != unsafe { libc::geteuid() })
+                    || (mode & 0o022 != 0 && mode & 0o1000 == 0)
+                    || mode & 0o6000 != 0
+                {
+                    return Err(EngineError::InsecurePermissions {
+                        path: ancestor.to_path_buf(),
+                        mode,
                     });
                 }
             }
         }
-
-        let full_path = install_root.join(rel_path);
-
-        let meta = fs::symlink_metadata(&full_path).map_err(EngineError::Io)?;
-
-        if !meta.file_type().is_file() {
-            return Err(EngineError::NotRegularFile(full_path));
-        }
-
-        #[cfg(unix)]
-        {
-            let mode = meta.permissions().mode();
-            if (mode & 0o022) != 0 {
-                return Err(EngineError::InsecurePermissions {
-                    path: full_path,
-                    mode,
-                });
-            }
-        }
-
-        if let Some(expected_sha) = expected_sha256 {
-            let actual_sha256 = Sha256::digest_file_hex(&full_path).map_err(EngineError::Io)?;
-            if !actual_sha256.eq_ignore_ascii_case(expected_sha) {
-                return Err(EngineError::ChecksumMismatch {
-                    path: full_path,
-                    expected: expected_sha.to_string(),
-                    actual: actual_sha256,
-                });
-            }
-        }
-
-        Ok(full_path)
+        Ok(())
     }
+
+    fn checked_path(root: &Path, relative: &Path, manifest: &Path) -> Result<PathBuf, EngineError> {
+        if relative.as_os_str().is_empty()
+            || relative
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+            || root
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        {
+            return Err(EngineError::ManifestInvalid {
+                path: manifest.to_path_buf(),
+                reason: format!("invalid confined path: {}", relative.display()),
+            });
+        }
+        Self::check_directory(root)?;
+        let mut path = root.to_path_buf();
+        let components: Vec<_> = relative.components().collect();
+        for component in &components[..components.len() - 1] {
+            path.push(component.as_os_str());
+            Self::check_directory(&path)?;
+        }
+        path.push(components.last().expect("nonempty path").as_os_str());
+        Ok(path)
+    }
+
+    fn verify_directory_inventory(
+        root: &Path,
+        directory: &Path,
+        manifest: &EngineManifest,
+        manifest_path: &Path,
+    ) -> Result<(), EngineError> {
+        Self::check_directory(directory)?;
+        for entry in fs::read_dir(directory).map_err(EngineError::Io)? {
+            let entry = entry.map_err(EngineError::Io)?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path).map_err(EngineError::Io)?;
+            if metadata.is_dir() {
+                Self::verify_directory_inventory(root, &path, manifest, manifest_path)?;
+            } else {
+                let relative = path.strip_prefix(root).expect("root-confined inventory");
+                let key = relative.to_string_lossy();
+                if !metadata.is_file()
+                    || (!manifest.libraries.contains_key(key.as_ref())
+                        && !manifest.resources.contains_key(key.as_ref())
+                        && !manifest
+                            .engines
+                            .values()
+                            .any(|engine| engine.path == relative))
+                {
+                    return Err(EngineError::ManifestInvalid {
+                        path: manifest_path.to_path_buf(),
+                        reason: format!(
+                            "unverified entry in private search directory: {}",
+                            path.display()
+                        ),
+                    });
+                }
+                Self::check_permissions(&path, &metadata)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn private_loader_directory(binary: &Path, value: &str) -> Option<PathBuf> {
+    let suffix = value
+        .strip_prefix("$ORIGIN")
+        .or_else(|| value.strip_prefix("${ORIGIN}"))?;
+    let suffix = if suffix.is_empty() {
+        ""
+    } else {
+        suffix.strip_prefix('/')?
+    };
+    let mut result = binary.parent()?.to_path_buf();
+    for component in Path::new(suffix).components() {
+        match component {
+            Component::Normal(name) => result.push(name),
+            Component::CurDir => {}
+            Component::ParentDir if result.pop() => {}
+            _ => return None,
+        }
+    }
+    Some(result)
+}
+
+fn is_system_runtime(name: &str) -> bool {
+    name.starts_with("linux-vdso")
+        || name.starts_with("linux-gate")
+        || name.starts_with("ld-linux")
+        || name.starts_with("ld64")
+        || name.starts_with("libc.")
+        || name.starts_with("libm.")
+        || name.starts_with("libpthread.")
+        || name.starts_with("libdl.")
+        || name.starts_with("librt.")
+        || name.starts_with("libresolv.")
+        || name.starts_with("libutil.")
+        || name.starts_with("libnsl.")
+        || name.starts_with("libnss_")
+        || name.starts_with("libanl.")
+        || name.starts_with("libmvec.")
+        || name.starts_with("libBrokenLocale.")
+        || name.starts_with("libthread_db.")
 }
 
 // ---------------------------------------------------------------------------
@@ -571,21 +957,97 @@ impl Sha256 {
 // Tests
 // ---------------------------------------------------------------------------
 
+/// Private copies of real, glibc-only ELF utilities for native-boundary tests.
+/// These are test inputs, never production engine discovery or fallback paths.
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_fixture {
     use super::*;
-    use tempfile::tempdir;
 
-    fn make_test_executable(path: &Path, content: &[u8], mode: u32) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
+    pub(crate) struct NativeBundle {
+        directory: tempfile::TempDir,
+        pub(crate) manifest: EngineManifest,
+    }
+
+    impl NativeBundle {
+        pub(crate) fn new(kind: EngineKind, source: &Path) -> Self {
+            let mut fixture = Self {
+                directory: crate::process::private_tempdir("entropy-native-test-").unwrap(),
+                manifest: EngineManifest {
+                    schema_version: 1,
+                    engines: HashMap::new(),
+                    libraries: HashMap::new(),
+                    resources: HashMap::new(),
+                },
+            };
+            fixture.add_engine(kind, source);
+            fixture
         }
-        fs::write(path, content).unwrap();
-        #[cfg(unix)]
-        {
+
+        pub(crate) fn root(&self) -> &Path {
+            self.directory.path()
+        }
+
+        pub(crate) fn add_engine(&mut self, kind: EngineKind, source: &Path) {
+            assert!(matches!(
+                source.to_str(),
+                Some("/usr/bin/true" | "/usr/bin/env" | "/usr/bin/sleep")
+            ));
+            let bytes = fs::read(source).expect("explicit native fixture must be installed");
+            let Object::Elf(elf) = Object::parse(&bytes).unwrap() else {
+                panic!("native test fixture must be a genuine ELF");
+            };
+            assert!(elf.libraries.iter().all(|name| is_system_runtime(name)));
+            assert!(elf.rpaths.is_empty() && elf.runpaths.is_empty());
+            let relative = PathBuf::from("engines").join(kind.as_str());
+            self.write_file(&relative, &bytes, 0o700);
+            self.manifest.engines.insert(
+                kind.as_str().to_owned(),
+                EngineEntry {
+                    path: relative,
+                    version: "native-test-input".into(),
+                    sha256: Sha256::digest_hex(&bytes),
+                    license: String::new(),
+                    executable: true,
+                    libraries: Vec::new(),
+                },
+            );
+        }
+
+        pub(crate) fn write_file(&self, relative: &Path, bytes: &[u8], mode: u32) {
+            let mut directory = self.root().to_path_buf();
+            for component in relative.parent().unwrap().components() {
+                assert!(matches!(component, Component::Normal(_)));
+                directory.push(component);
+                fs::create_dir_all(&directory).unwrap();
+                #[cfg(unix)]
+                fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let path = self.root().join(relative);
+            fs::write(&path, bytes).unwrap();
+            #[cfg(unix)]
             fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
         }
+
+        pub(crate) fn write_manifest(&self) {
+            self.write_file(
+                Path::new("share/entropy/engine-manifest.json"),
+                &serde_json::to_vec(&self.manifest).unwrap(),
+                0o600,
+            );
+        }
+
+        pub(crate) fn open(&self) -> EngineBundle {
+            self.write_manifest();
+            EngineBundle::open(self.root()).unwrap()
+        }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_fixture::NativeBundle;
+    use super::*;
+    use crate::process::private_tempdir;
 
     #[test]
     fn test_sha256_nist_vectors() {
@@ -605,7 +1067,7 @@ mod tests {
 
     #[test]
     fn file_digest_streams_across_buffer_boundaries() {
-        let temp = tempdir().unwrap();
+        let temp = private_tempdir("entropy-digest-test-").unwrap();
         let path = temp.path().join("large-engine");
         let bytes = (0..700_000)
             .map(|index| (index % 251) as u8)
@@ -619,163 +1081,107 @@ mod tests {
 
     #[test]
     fn test_path_fallback_impossible() {
-        let temp = tempdir().unwrap();
-        let root = temp.path();
-
-        // Put a fake ffmpeg in a temporary directory and add it to PATH
-        let fake_bin_dir = root.join("fake_path_bin");
-        fs::create_dir_all(&fake_bin_dir).unwrap();
-        let fake_ffmpeg = fake_bin_dir.join("ffmpeg");
-        make_test_executable(&fake_ffmpeg, b"#!/bin/sh\necho host", 0o755);
-
-        let old_path = std::env::var("PATH").unwrap_or_default();
-        unsafe {
-            std::env::set_var("PATH", format!("{}:{}", fake_bin_dir.display(), old_path));
-        }
-
-        // Create a valid bundle install_root that ONLY has qpdf, not ffmpeg
-        let bundle_dir = root.join("opt_entropy");
-        let manifest_dir = bundle_dir.join("share/entropy");
-        fs::create_dir_all(&manifest_dir).unwrap();
-
-        let qpdf_bin = bundle_dir.join("engines/qpdf");
-        make_test_executable(&qpdf_bin, b"qpdf-test-bin", 0o755);
-        let qpdf_sha = Sha256::digest_hex(b"qpdf-test-bin");
-
-        let manifest_json = format!(
-            r#"{{
-                "schema_version": 1,
-                "engines": {{
-                    "qpdf": {{
-                        "path": "engines/qpdf",
-                        "version": "12.4",
-                        "sha256": "{qpdf_sha}",
-                        "executable": true
-                    }}
-                }}
-            }}"#
+        let fixture = NativeBundle::new(EngineKind::Qpdf, Path::new("/usr/bin/true"));
+        let bundle = fixture.open();
+        assert_eq!(
+            bundle.path(EngineKind::Qpdf).unwrap(),
+            fixture.root().join("engines/qpdf")
         );
-        fs::write(manifest_dir.join("engine-manifest.json"), manifest_json).unwrap();
-
-        let bundle = EngineBundle::open(&bundle_dir).expect("bundle open should succeed");
-
-        // qpdf succeeds and returns private path
-        let qpdf_path = bundle
-            .path(EngineKind::Qpdf)
-            .expect("qpdf should be present");
-        assert_eq!(qpdf_path, qpdf_bin);
-
-        // ffmpeg MUST fail closed, never querying PATH
-        let err = bundle.path(EngineKind::Ffmpeg).unwrap_err();
-        match err {
-            EngineError::EngineNotFound { kind, .. } => {
-                assert_eq!(kind, EngineKind::Ffmpeg);
-            }
-            other => panic!("expected EngineNotFound, got {other:?}"),
-        }
-
-        // Restore PATH
-        unsafe {
-            std::env::set_var("PATH", old_path);
-        }
+        // A real host executable exists, but an absent private engine never resolves.
+        assert!(Path::new("/usr/bin/true").is_file());
+        assert!(matches!(
+            bundle.path(EngineKind::Ffmpeg),
+            Err(EngineError::EngineNotFound {
+                kind: EngineKind::Ffmpeg,
+                ..
+            })
+        ));
     }
 
     #[test]
     fn test_tampered_manifest_sha256_fails() {
-        let temp = tempdir().unwrap();
-        let root = temp.path();
-
-        let bin_path = root.join("engines/ffmpeg");
-        make_test_executable(&bin_path, b"ffmpeg-binary-content", 0o755);
-
-        let manifest_dir = root.join("share/entropy");
-        fs::create_dir_all(&manifest_dir).unwrap();
-
-        // Write manifest with WRONG sha256
-        let manifest_json = r#"{
-            "schema_version": 1,
-            "engines": {
-                "ffmpeg": {
-                    "path": "engines/ffmpeg",
-                    "version": "7.1",
-                    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-                    "executable": true
-                }
-            }
-        }"#;
-        fs::write(manifest_dir.join("engine-manifest.json"), manifest_json).unwrap();
-
-        let err = EngineBundle::open(root).unwrap_err();
-        match err {
-            EngineError::ChecksumMismatch { path, .. } => {
-                assert_eq!(path, bin_path);
-            }
-            other => panic!("expected ChecksumMismatch, got {other:?}"),
-        }
+        let mut fixture = NativeBundle::new(EngineKind::Ffmpeg, Path::new("/usr/bin/true"));
+        fixture.manifest.engines.get_mut("ffmpeg").unwrap().sha256 = "0".repeat(64);
+        fixture.write_manifest();
+        assert!(matches!(
+            EngineBundle::open(fixture.root()),
+            Err(EngineError::ChecksumMismatch { path, .. })
+                if path == fixture.root().join("engines/ffmpeg")
+        ));
     }
 
     #[test]
     fn test_group_world_writable_fails() {
-        let temp = tempdir().unwrap();
-        let root = temp.path();
-
-        let bin_path = root.join("engines/ffmpeg");
-        // Mode 0o777 (world and group writable)
-        make_test_executable(&bin_path, b"ffmpeg-binary-content", 0o777);
-        let sha = Sha256::digest_hex(b"ffmpeg-binary-content");
-
-        let manifest_dir = root.join("share/entropy");
-        fs::create_dir_all(&manifest_dir).unwrap();
-
-        let manifest_json = format!(
-            r#"{{
-                "schema_version": 1,
-                "engines": {{
-                    "ffmpeg": {{
-                        "path": "engines/ffmpeg",
-                        "version": "7.1",
-                        "sha256": "{sha}",
-                        "executable": true
-                    }}
-                }}
-            }}"#
-        );
-        fs::write(manifest_dir.join("engine-manifest.json"), manifest_json).unwrap();
-
-        let err = EngineBundle::open(root).unwrap_err();
-        match err {
-            EngineError::InsecurePermissions { path, .. } => {
-                assert_eq!(path, bin_path);
-            }
-            other => panic!("expected InsecurePermissions, got {other:?}"),
-        }
+        let fixture = NativeBundle::new(EngineKind::Ffmpeg, Path::new("/usr/bin/true"));
+        fixture.write_manifest();
+        let path = fixture.root().join("engines/ffmpeg");
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(
+            EngineBundle::open(fixture.root()),
+            Err(EngineError::InsecurePermissions { path: rejected, .. }) if rejected == path
+        ));
     }
 
     #[test]
     fn test_traversal_relative_path_fails() {
-        let temp = tempdir().unwrap();
-        let root = temp.path();
+        let mut fixture = NativeBundle::new(EngineKind::Ffmpeg, Path::new("/usr/bin/true"));
+        fixture.manifest.engines.get_mut("ffmpeg").unwrap().path = PathBuf::from("../../../bin/sh");
+        fixture.write_manifest();
+        assert!(matches!(
+            EngineBundle::open(fixture.root()),
+            Err(EngineError::ManifestInvalid { .. })
+        ));
+    }
 
-        let manifest_dir = root.join("share/entropy");
-        fs::create_dir_all(&manifest_dir).unwrap();
+    #[test]
+    fn checksummed_scripts_are_not_native_engines() {
+        let mut fixture = NativeBundle::new(EngineKind::Ffmpeg, Path::new("/usr/bin/true"));
+        let script = b"#!/bin/sh\nexit 0\n";
+        fixture.write_file(Path::new("engines/ffmpeg"), script, 0o700);
+        fixture.manifest.engines.get_mut("ffmpeg").unwrap().sha256 = Sha256::digest_hex(script);
+        fixture.write_manifest();
+        assert!(matches!(
+            EngineBundle::open(fixture.root()),
+            Err(EngineError::ManifestInvalid { .. })
+        ));
+    }
 
-        let manifest_json = r#"{
-            "schema_version": 1,
-            "engines": {
-                "ffmpeg": {
-                    "path": "../../../bin/sh",
-                    "version": "7.1",
-                    "sha256": "abcdef",
-                    "executable": true
-                }
-            }
-        }"#;
-        fs::write(manifest_dir.join("engine-manifest.json"), manifest_json).unwrap();
+    #[test]
+    fn companion_libraries_require_checksum_inventory() {
+        let mut fixture = NativeBundle::new(EngineKind::Ffmpeg, Path::new("/usr/bin/true"));
+        fixture
+            .manifest
+            .engines
+            .get_mut("ffmpeg")
+            .unwrap()
+            .libraries = vec![PathBuf::from("lib/engine-libraries/libunlisted.so")];
+        fixture.write_manifest();
+        assert!(matches!(
+            EngineBundle::open(fixture.root()),
+            Err(EngineError::ManifestInvalid { reason, .. })
+                if reason.contains("missing checksum metadata")
+        ));
+    }
 
-        let err = EngineBundle::open(root).unwrap_err();
-        match err {
-            EngineError::ManifestInvalid { .. } => {}
-            other => panic!("expected ManifestInvalid, got {other:?}"),
-        }
+    #[cfg(unix)]
+    #[test]
+    fn writable_and_symlinked_engine_ancestors_are_rejected() {
+        let fixture = NativeBundle::new(EngineKind::Ffmpeg, Path::new("/usr/bin/true"));
+        fixture.write_manifest();
+        let engines = fixture.root().join("engines");
+        fs::set_permissions(&engines, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(matches!(
+            EngineBundle::open(fixture.root()),
+            Err(EngineError::InsecurePermissions { path, .. }) if path == engines
+        ));
+        fs::set_permissions(&engines, fs::Permissions::from_mode(0o700)).unwrap();
+        let moved = fixture.root().join("real-engines");
+        fs::rename(&engines, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &engines).unwrap();
+        assert!(matches!(
+            EngineBundle::open(fixture.root()),
+            Err(EngineError::NotRegularFile(path)) if path == engines
+        ));
     }
 }

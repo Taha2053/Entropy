@@ -3,6 +3,8 @@
 
 mod app;
 mod desktop_trigger;
+mod file_actions;
+mod floating_shelf;
 mod operation_dialog;
 mod overlay;
 mod pdf_organizer;
@@ -18,6 +20,9 @@ use adw::prelude::*;
 use gtk::glib;
 
 fn main() -> glib::ExitCode {
+    if let Some(code) = entropy_engine::pdf::run_pdf_worker_from_env() {
+        std::process::exit(code);
+    }
     let args: Vec<_> = std::env::args_os().collect();
     if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") {
         println!(
@@ -39,4 +44,13 @@ fn main() -> glib::ExitCode {
 
     let app = app::build_app();
     app.run()
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "subprocess entrypoint for the isolated PDF parser"]
+fn entropy_pdf_worker_entry() {
+    std::process::exit(
+        entropy_engine::pdf::run_pdf_worker_from_env().expect("PDF worker environment"),
+    );
 }

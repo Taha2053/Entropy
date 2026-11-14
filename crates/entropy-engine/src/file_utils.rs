@@ -3,8 +3,8 @@
 //! Provides transactional file operations:
 //! - **Batch Rename**: Unicode normalization (NFC), `{name}` and `{n}` pattern expansion,
 //!   strict rejection of path separators, control characters, empty names, and reserved dot names (`.`/`..`),
-//!   preflight collision detection, and rollback-safe two-phase staging to support arbitrary swaps and cycles
-//!   without data loss.
+//!   preflight collision detection, no-replace publication, and a separate rollback staging phase.
+//!   Failed recovery preserves and reports every surviving recovery path instead of overwriting originals.
 //! - **Duplicate Detection**: Grouping by size, bounded streaming BLAKE3 hashing, byte-by-byte
 //!   equality confirmation, non-mutating analysis, progress reporting, and cancellation support.
 //! - **Inspect**: Sniffing file kind, MIME type, exact byte size, and streaming BLAKE3 hash without fake output.
@@ -28,8 +28,67 @@ use entropy_core::jobs::{
     OperationOptions, OutputLocation,
 };
 
+use crate::output::OutputTransaction;
 use crate::scheduler::{Backend, JobContext};
 
+const MAX_RENAME_INPUTS: usize = 10_000;
+const MAX_SCAN_ENTRIES: usize = 100_000;
+const MAX_SCAN_DEPTH: usize = 64;
+const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_SCAN_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+const MAX_COLLISION_ATTEMPTS: u32 = 10_000;
+const MAX_INSPECT_INPUTS: usize = 10_000;
+const MAX_SCAN_PATH_BYTES: usize = 16 * 1024 * 1024;
+
+fn utility_error(error: impl std::fmt::Display) -> JobError {
+    JobError::EngineFailed {
+        message: error.to_string(),
+    }
+}
+
+fn path_present(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn absolute_entry(path: &Path) -> io::Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut clean = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "parent traversal is not allowed",
+                ));
+            }
+            std::path::Component::CurDir => {}
+            _ => clean.push(component),
+        }
+    }
+    Ok(clean)
+}
+
+fn same_file_state(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    left.is_file()
+        && right.is_file()
+        && left.dev() == right.dev()
+        && left.ino() == right.ino()
+        && left.len() == right.len()
+        && left.nlink() == right.nlink()
+        && left.mtime() == right.mtime()
+        && left.mtime_nsec() == right.mtime_nsec()
+        && left.ctime() == right.ctime()
+        && left.ctime_nsec() == right.ctime_nsec()
+}
 // ---------------------------------------------------------------------------
 // Helper Data Structures
 // ---------------------------------------------------------------------------
@@ -71,12 +130,63 @@ pub struct InspectInfo {
     pub hash: String,
 }
 
+/// Planned destination for one rename source. `base` is the pattern-generated
+/// path before any AutoRename suffix, reused if publication loses a race.
+#[derive(Debug)]
+struct PlannedRename {
+    source: PathBuf,
+    base: PathBuf,
+    destination: PathBuf,
+}
+
 /// Staging state for a single file during two-phase rename.
 #[derive(Debug)]
 struct StagedRename {
     source: PathBuf,
     staging: PathBuf,
     destination: PathBuf,
+    base: PathBuf,
+    output_index: usize,
+}
+
+/// AutoRename candidate `stem (counter).ext` beside `base`. Only the stem is
+/// shortened so a maximum-length base still yields a publishable component.
+fn auto_rename_path(base: &Path, counter: u32) -> PathBuf {
+    const NAME_MAX: usize = 255;
+    let stem = base
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+    let marker = match base.extension().and_then(|extension| extension.to_str()) {
+        Some(extension) => format!(" ({counter}).{extension}"),
+        None => format!(" ({counter})"),
+    };
+    let mut stem_len = stem.len().min(NAME_MAX.saturating_sub(marker.len()));
+    while !stem.is_char_boundary(stem_len) {
+        stem_len -= 1;
+    }
+    base.with_file_name(format!("{}{marker}", &stem[..stem_len]))
+}
+
+#[derive(Debug)]
+struct MoveFailure {
+    error: io::Error,
+    recovery_paths: Vec<PathBuf>,
+}
+
+impl From<io::Error> for MoveFailure {
+    fn from(error: io::Error) -> Self {
+        Self {
+            error,
+            recovery_paths: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Display for MoveFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(formatter)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -175,6 +285,21 @@ impl FileUtilitiesBackend {
     ///
     /// Returns planned `(source, destination)` pairs for all inputs.
     pub fn plan_renames(&self, request: &JobRequest) -> Result<Vec<(PathBuf, PathBuf)>, JobError> {
+        Ok(self
+            .plan_renames_cancellable(request, &CancellationToken::new())?
+            .into_iter()
+            .map(|planned| (planned.source, planned.destination))
+            .collect())
+    }
+
+    fn plan_renames_cancellable(
+        &self,
+        request: &JobRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<PlannedRename>, JobError> {
+        if request.inputs.len() > MAX_RENAME_INPUTS {
+            return Err(utility_error("rename input count exceeds 10,000"));
+        }
         if request.inputs.is_empty() {
             return Err(JobError::InvalidRequest {
                 message: "no input files specified for rename".to_string(),
@@ -190,37 +315,59 @@ impl FileUtilitiesBackend {
             }
         };
 
-        if rename_opts.pattern.is_empty() {
+        if rename_opts.pattern.is_empty() || rename_opts.pattern.len() > 4096 {
             return Err(JobError::InvalidRequest {
-                message: "rename pattern must not be empty".to_string(),
+                message: "rename pattern must contain 1 to 4096 bytes".to_string(),
             });
         }
 
-        // Verify all source inputs exist and resolve canonical/absolute forms
+        // Reject aliases and links before moving any source. Secure parent opens also
+        // prevent a replaced ancestor from redirecting later filesystem operations.
         let mut source_paths = Vec::with_capacity(request.inputs.len());
+        let mut unique_sources = HashSet::new();
         for input in &request.inputs {
-            if !input.exists() {
-                return Err(JobError::InputNotFound {
-                    path: input.clone(),
-                });
+            if cancellation.is_cancelled() {
+                return Err(JobError::Cancelled);
             }
-            let abs = if input.is_absolute() {
-                input.clone()
-            } else {
-                std::env::current_dir()
-                    .map_err(|e| JobError::EngineFailed {
-                        message: format!("failed to get current working directory: {}", e),
-                    })?
-                    .join(input)
-            };
+            let abs = absolute_entry(input).map_err(utility_error)?;
+            secure_parent(&abs).map_err(utility_error)?;
+            let metadata = fs::symlink_metadata(&abs).map_err(utility_error)?;
+            if !metadata.is_file() && !metadata.is_dir() {
+                return Err(utility_error(format!(
+                    "rename source is not a regular file or directory: {}",
+                    abs.display()
+                )));
+            }
+            if !unique_sources.insert(abs.clone()) {
+                return Err(utility_error(format!(
+                    "duplicate rename source: {}",
+                    abs.display()
+                )));
+            }
             source_paths.push(abs);
+        }
+        for source in &source_paths {
+            if source
+                .ancestors()
+                .skip(1)
+                .any(|ancestor| unique_sources.contains(ancestor))
+            {
+                return Err(utility_error(
+                    "rename inputs contain both an entry and its ancestor",
+                ));
+            }
         }
 
         let source_set: HashSet<PathBuf> = source_paths.iter().cloned().collect();
         let mut planned_destinations: Vec<PathBuf> = Vec::with_capacity(source_paths.len());
+        let mut bases: Vec<PathBuf> = Vec::with_capacity(source_paths.len());
+        let mut planned_set: HashSet<PathBuf> = HashSet::with_capacity(source_paths.len());
 
         // Generate preliminary destination filenames
         for (idx, source) in source_paths.iter().enumerate() {
+            if cancellation.is_cancelled() {
+                return Err(JobError::Cancelled);
+            }
             let seq = rename_opts
                 .start_number
                 .checked_add(idx as u32)
@@ -240,331 +387,390 @@ impl FileUtilitiesBackend {
                         ),
                     })?
                     .to_path_buf(),
-                OutputLocation::Directory(dir) => {
-                    if dir.is_absolute() {
-                        dir.clone()
-                    } else {
-                        std::env::current_dir()
-                            .map_err(|e| JobError::EngineFailed {
-                                message: format!("failed to resolve output directory: {}", e),
-                            })?
-                            .join(dir)
-                    }
-                }
+                OutputLocation::Directory(dir) => absolute_entry(dir).map_err(utility_error)?,
             };
+            ensure_directory(&dest_dir).map_err(utility_error)?;
+            if source.is_dir() && dest_dir.starts_with(source) {
+                return Err(utility_error("cannot rename a directory into itself"));
+            }
 
-            let mut target_dest = dest_dir.join(&new_name);
+            let base = dest_dir.join(&new_name);
+            let mut target_dest = base.clone();
 
             // Handle collision policies
             match request.output.collision {
                 CollisionPolicy::Fail => {
                     // 1. Intra-batch collision: two different files targeting same destination
-                    if planned_destinations.contains(&target_dest) {
+                    if planned_set.contains(&target_dest) {
                         return Err(JobError::OutputCollision { path: target_dest });
                     }
                     // 2. External collision: destination exists on disk and is NOT one of the sources in this batch
-                    if target_dest.exists() && !source_set.contains(&target_dest) {
+                    if path_present(&target_dest).map_err(utility_error)?
+                        && !source_set.contains(&target_dest)
+                    {
                         return Err(JobError::OutputCollision { path: target_dest });
                     }
                 }
                 CollisionPolicy::AutoRename => {
                     // If target collides with earlier plan or with external file, generate auto-rename suffix
-                    let stem = target_dest
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let ext = target_dest
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .map(|s| s.to_string());
-
                     let mut counter = 1u32;
-                    while planned_destinations.contains(&target_dest)
-                        || (target_dest.exists() && !source_set.contains(&target_dest))
+                    while planned_set.contains(&target_dest)
+                        || (path_present(&target_dest).map_err(utility_error)?
+                            && !source_set.contains(&target_dest))
                     {
-                        let candidate_name = match &ext {
-                            Some(e) => format!("{} ({}).{}", stem, counter, e),
-                            None => format!("{} ({})", stem, counter),
-                        };
-                        target_dest = dest_dir.join(candidate_name);
+                        if cancellation.is_cancelled() {
+                            return Err(JobError::Cancelled);
+                        }
+                        if counter > MAX_COLLISION_ATTEMPTS {
+                            return Err(utility_error(
+                                "rename collision search exceeds 10,000 attempts",
+                            ));
+                        }
+                        target_dest = auto_rename_path(&base, counter);
                         counter += 1;
                     }
                 }
                 CollisionPolicy::Skip => {
-                    if planned_destinations.contains(&target_dest)
-                        || (target_dest.exists() && !source_set.contains(&target_dest))
+                    if planned_set.contains(&target_dest)
+                        || (path_present(&target_dest).map_err(utility_error)?
+                            && !source_set.contains(&target_dest))
                     {
                         return Err(JobError::OutputCollision { path: target_dest });
                     }
                 }
             }
 
+            planned_set.insert(target_dest.clone());
             planned_destinations.push(target_dest);
+            bases.push(base);
         }
 
-        let pairs: Vec<(PathBuf, PathBuf)> =
-            source_paths.into_iter().zip(planned_destinations).collect();
-
-        Ok(pairs)
+        Ok(source_paths
+            .into_iter()
+            .zip(bases)
+            .zip(planned_destinations)
+            .map(|((source, base), destination)| PlannedRename {
+                source,
+                base,
+                destination,
+            })
+            .collect())
     }
 
-    /// Execute batch rename using rollback-safe two-phase staging.
+    /// Stage every source, then publish without replacement. Recovery is deliberately
+    /// not cancellable: cancelling a job must not abandon its originals mid-rollback.
     async fn execute_rename(&self, request: JobRequest, context: JobContext) -> JobResult {
         let started_at = Instant::now();
-        let total_inputs = request.inputs.len() as u64;
-
-        if context.is_cancelled() {
-            return Self::cancelled_result(request.id, started_at);
-        }
-
-        let pairs = match self.plan_renames(&request) {
-            Ok(p) => p,
-            Err(e) => {
-                return JobResult {
-                    id: request.id,
-                    status: JobStatus::Failed,
-                    outputs: Vec::new(),
-                    errors: vec![e],
-                    duration_ms: started_at.elapsed().as_millis() as u64,
-                    size_delta: None,
-                };
+        let mut staged = Vec::new();
+        let mut published = 0;
+        let mut retained_paths = Vec::new();
+        let outcome = (|| -> Result<Vec<PathBuf>, JobError> {
+            let plan = self.plan_renames_cancellable(&request, &context.cancellation)?;
+            let mut outputs: Vec<PathBuf> = plan
+                .iter()
+                .map(|planned| planned.destination.clone())
+                .collect();
+            // Names an AutoRename retry must never take: every batch source
+            // (rollback restores there) and every planned destination.
+            let mut reserved: HashSet<PathBuf> = plan
+                .iter()
+                .flat_map(|planned| [planned.source.clone(), planned.destination.clone()])
+                .collect();
+            for (output_index, planned) in plan.into_iter().enumerate() {
+                if context.is_cancelled() {
+                    return Err(JobError::Cancelled);
+                }
+                if planned.source == planned.destination {
+                    continue;
+                }
+                let staging = planned
+                    .source
+                    .parent()
+                    .unwrap()
+                    .join(format!(".entropy-stage-{}", uuid::Uuid::new_v4()));
+                rename_noreplace(&planned.source, &staging).map_err(utility_error)?;
+                staged.push(StagedRename {
+                    source: planned.source,
+                    staging,
+                    destination: planned.destination,
+                    base: planned.base,
+                    output_index,
+                });
+                let item = staged.last().unwrap();
+                let metadata = fs::symlink_metadata(&item.staging).map_err(utility_error)?;
+                if !metadata.is_file() && !metadata.is_dir() {
+                    return Err(utility_error(
+                        "rename source was replaced by an unsupported filesystem entry",
+                    ));
+                }
             }
-        };
-
-        // Filter out no-op renames where source == destination
-        let mut active_moves: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let mut final_outputs: Vec<PathBuf> = Vec::with_capacity(pairs.len());
-
-        for (src, dest) in &pairs {
-            final_outputs.push(dest.clone());
-            if src != dest {
-                active_moves.push((src.clone(), dest.clone()));
+            let auto_rename = matches!(request.output.collision, CollisionPolicy::AutoRename);
+            for index in 0..staged.len() {
+                if context.is_cancelled() {
+                    return Err(JobError::Cancelled);
+                }
+                let mut counter = 0u32;
+                loop {
+                    let item = &staged[index];
+                    let error = match Self::move_file_robust(
+                        &item.staging,
+                        &item.destination,
+                        &context.cancellation,
+                    ) {
+                        Ok(()) => break,
+                        Err(error) => error,
+                    };
+                    if auto_rename
+                        && error.error.kind() == io::ErrorKind::AlreadyExists
+                        && error.recovery_paths.is_empty()
+                    {
+                        // Another writer took the name after planning. The
+                        // no-replace publication left it intact; try the next
+                        // unreserved candidate instead of failing the batch.
+                        let next = loop {
+                            counter += 1;
+                            if counter > MAX_COLLISION_ATTEMPTS {
+                                return Err(utility_error(
+                                    "rename collision search exceeds 10,000 attempts",
+                                ));
+                            }
+                            if context.is_cancelled() {
+                                return Err(JobError::Cancelled);
+                            }
+                            let candidate = auto_rename_path(&item.base, counter);
+                            if !reserved.contains(&candidate)
+                                && !path_present(&candidate).map_err(utility_error)?
+                            {
+                                break candidate;
+                            }
+                        };
+                        outputs[item.output_index] = next.clone();
+                        reserved.insert(next.clone());
+                        staged[index].destination = next;
+                        continue;
+                    }
+                    retained_paths.extend(error.recovery_paths.iter().cloned());
+                    if error.error.kind() == io::ErrorKind::Interrupted
+                        && context.is_cancelled()
+                        && error.recovery_paths.is_empty()
+                    {
+                        return Err(JobError::Cancelled);
+                    }
+                    return Err(utility_error(format!(
+                        "failed to publish {}: {}",
+                        item.destination.display(),
+                        error
+                    )));
+                }
+                published += 1;
+                #[cfg(test)]
+                RENAME_AFTER_PUBLISH.with(|hook| {
+                    if let Some(hook) = hook.borrow_mut().as_mut() {
+                        hook(published);
+                    }
+                });
+                context.send_progress(JobProgress {
+                    completed_items: published as u64,
+                    total_items: request.inputs.len() as u64,
+                    fraction: published as f64 / staged.len() as f64,
+                    current_item: Some(staged[index].destination.display().to_string()),
+                });
             }
-        }
-
-        // If all renames are identities, complete immediately
-        if active_moves.is_empty() {
-            context.send_progress(JobProgress {
-                completed_items: total_inputs,
-                total_items: total_inputs,
-                fraction: 1.0,
-                current_item: None,
-            });
-            return JobResult {
+            Ok(outputs)
+        })();
+        match outcome {
+            Ok(outputs) => JobResult {
                 id: request.id,
                 status: JobStatus::Completed,
-                outputs: final_outputs,
+                outputs,
                 errors: Vec::new(),
                 duration_ms: started_at.elapsed().as_millis() as u64,
                 size_delta: Some(0),
-            };
-        }
-
-        // Phase 1: Stage active sources to unique hidden sibling files in source parent directories.
-        let mut staged_items: Vec<StagedRename> = Vec::with_capacity(active_moves.len());
-
-        for (idx, (src, dest)) in active_moves.iter().enumerate() {
-            if context.is_cancelled() {
-                Self::rollback_staged(&staged_items);
-                return Self::cancelled_result(request.id, started_at);
-            }
-
-            let parent = match src.parent() {
-                Some(p) => p,
-                None => {
-                    Self::rollback_staged(&staged_items);
-                    return JobResult {
-                        id: request.id,
-                        status: JobStatus::Failed,
-                        outputs: Vec::new(),
-                        errors: vec![JobError::EngineFailed {
-                            message: format!("source path {} has no parent", src.display()),
-                        }],
-                        duration_ms: started_at.elapsed().as_millis() as u64,
-                        size_delta: None,
-                    };
+            },
+            Err(error) => {
+                let cancelled = matches!(error, JobError::Cancelled);
+                let (mut recovery_paths, rollback_errors) =
+                    Self::rollback_renames(&mut staged, published);
+                recovery_paths.extend(retained_paths);
+                let status = if cancelled && rollback_errors.is_empty() {
+                    JobStatus::Cancelled
+                } else {
+                    JobStatus::Failed
+                };
+                let mut errors = vec![error];
+                errors.extend(rollback_errors);
+                JobResult {
+                    id: request.id,
+                    status,
+                    outputs: recovery_paths,
+                    errors,
+                    duration_ms: started_at.elapsed().as_millis() as u64,
+                    size_delta: None,
                 }
-            };
-
-            let src_name = src
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "entry".to_string());
-            let staging_path = parent.join(format!(
-                ".entropy_stage_{}_{}",
-                uuid::Uuid::new_v4(),
-                src_name
-            ));
-
-            if let Err(e) = fs::rename(src, &staging_path) {
-                Self::rollback_staged(&staged_items);
-                return JobResult {
-                    id: request.id,
-                    status: JobStatus::Failed,
-                    outputs: Vec::new(),
-                    errors: vec![JobError::EngineFailed {
-                        message: format!(
-                            "failed to stage rename {} -> {}: {}",
-                            src.display(),
-                            staging_path.display(),
-                            e
-                        ),
-                    }],
-                    duration_ms: started_at.elapsed().as_millis() as u64,
-                    size_delta: None,
-                };
             }
-
-            staged_items.push(StagedRename {
-                source: src.clone(),
-                staging: staging_path,
-                destination: dest.clone(),
-            });
-
-            let progress_fraction =
-                ((idx + 1) as f64 / (active_moves.len() * 2) as f64).clamp(0.0, 0.5);
-            context.send_progress(JobProgress {
-                completed_items: (idx + 1) as u64,
-                total_items: total_inputs,
-                fraction: progress_fraction,
-                current_item: Some(src.display().to_string()),
-            });
-        }
-
-        // Phase 2: Move from staging paths to final destinations.
-        // At this point, all original source paths in the batch are vacant, resolving all swaps/cycles.
-        let mut published_items: Vec<StagedRename> = Vec::with_capacity(staged_items.len());
-
-        for (idx, item) in staged_items.iter().enumerate() {
-            if context.is_cancelled() {
-                Self::rollback_published(&published_items, &staged_items[idx..]);
-                return Self::cancelled_result(request.id, started_at);
-            }
-
-            // Ensure destination directory exists if different from source
-            if let Some(dest_parent) = item.destination.parent()
-                && !dest_parent.exists()
-                && let Err(e) = fs::create_dir_all(dest_parent)
-            {
-                Self::rollback_published(&published_items, &staged_items[idx..]);
-                return JobResult {
-                    id: request.id,
-                    status: JobStatus::Failed,
-                    outputs: Vec::new(),
-                    errors: vec![JobError::EngineFailed {
-                        message: format!(
-                            "failed to create destination directory {}: {}",
-                            dest_parent.display(),
-                            e
-                        ),
-                    }],
-                    duration_ms: started_at.elapsed().as_millis() as u64,
-                    size_delta: None,
-                };
-            }
-
-            // Attempt atomic rename; fallback to robust copy+remove if cross-device
-            if let Err(err) = Self::move_file_robust(&item.staging, &item.destination) {
-                Self::rollback_published(&published_items, &staged_items[idx..]);
-                return JobResult {
-                    id: request.id,
-                    status: JobStatus::Failed,
-                    outputs: Vec::new(),
-                    errors: vec![JobError::EngineFailed {
-                        message: format!(
-                            "failed to publish rename {} -> {}: {}",
-                            item.staging.display(),
-                            item.destination.display(),
-                            err
-                        ),
-                    }],
-                    duration_ms: started_at.elapsed().as_millis() as u64,
-                    size_delta: None,
-                };
-            }
-
-            published_items.push(StagedRename {
-                source: item.source.clone(),
-                staging: item.staging.clone(),
-                destination: item.destination.clone(),
-            });
-
-            let progress_fraction =
-                0.5 + ((idx + 1) as f64 / (staged_items.len() * 2) as f64).clamp(0.0, 0.5);
-            context.send_progress(JobProgress {
-                completed_items: (staged_items.len() + idx + 1) as u64,
-                total_items: total_inputs,
-                fraction: progress_fraction,
-                current_item: Some(item.destination.display().to_string()),
-            });
-        }
-
-        context.send_progress(JobProgress {
-            completed_items: total_inputs,
-            total_items: total_inputs,
-            fraction: 1.0,
-            current_item: None,
-        });
-
-        JobResult {
-            id: request.id,
-            status: JobStatus::Completed,
-            outputs: final_outputs,
-            errors: Vec::new(),
-            duration_ms: started_at.elapsed().as_millis() as u64,
-            size_delta: Some(0),
         }
     }
 
-    /// Roll back staged items that have not yet been published to destinations.
-    fn rollback_staged(staged: &[StagedRename]) {
+    fn rollback_renames(
+        staged: &mut [StagedRename],
+        published: usize,
+    ) -> (Vec<PathBuf>, Vec<JobError>) {
+        let mut errors = Vec::new();
+        let mut recovery_paths = Vec::new();
+        // Vacate ALL published destinations before restoring ANY source: a
+        // destination can itself be another item's original source.
+        for item in &mut staged[..published] {
+            let recovery = item
+                .destination
+                .parent()
+                .unwrap()
+                .join(format!(".entropy-recovery-{}", uuid::Uuid::new_v4()));
+            match rename_noreplace(&item.destination, &recovery) {
+                Ok(()) => item.staging = recovery,
+                Err(error) => {
+                    errors.push(utility_error(format!(
+                        "rollback could not initially restage {} for original {}; attempting no-replace restoration: {}",
+                        item.destination.display(),
+                        item.source.display(),
+                        error
+                    )));
+                    item.staging = item.destination.clone();
+                }
+            }
+        }
+        let recovery_token = CancellationToken::new();
         for item in staged.iter().rev() {
-            if item.staging.exists() {
-                let _ = fs::rename(&item.staging, &item.source);
+            if let Err(error) = Self::move_file_robust(&item.staging, &item.source, &recovery_token)
+            {
+                recovery_paths.extend(error.recovery_paths.iter().cloned());
+                errors.push(utility_error(format!(
+                    "rollback could not restore {}; recovery data retained at {}: {}",
+                    item.source.display(),
+                    item.staging.display(),
+                    error
+                )));
+                recovery_paths.push(item.staging.clone());
             }
         }
+        (recovery_paths, errors)
     }
 
-    /// Roll back both published items (moving destination -> source) and remaining staged items (staging -> source).
-    fn rollback_published(published: &[StagedRename], remaining_staged: &[StagedRename]) {
-        for item in published.iter().rev() {
-            if item.destination.exists() {
-                let _ = Self::move_file_robust(&item.destination, &item.source);
-            }
+    /// Copy across devices only through a hidden, validated destination-side
+    /// stage. Until source removal succeeds, both copies remain recoverable.
+    fn move_file_robust(
+        from: &Path,
+        to: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<(), MoveFailure> {
+        if cancellation.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "rename cancelled").into());
         }
-        for item in remaining_staged.iter().rev() {
-            if item.staging.exists() {
-                let _ = fs::rename(&item.staging, &item.source);
-            }
-        }
-    }
-
-    /// Move without replacing a destination created after preflight. Cross-device
-    /// publication uses `create_new`, syncs the copy, then removes the source.
-    fn move_file_robust(from: &Path, to: &Path) -> io::Result<()> {
         match rename_noreplace(from, to) {
             Ok(()) => Ok(()),
             Err(error)
                 if error.kind() == io::ErrorKind::CrossesDevices
                     || error.raw_os_error() == Some(libc::EXDEV) =>
             {
-                let mut source = fs::File::open(from)?;
-                let mut destination = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(to)?;
-                let copy_result =
-                    io::copy(&mut source, &mut destination).and_then(|_| destination.sync_all());
-                if let Err(error) = copy_result {
-                    drop(destination);
-                    let _ = fs::remove_file(to);
-                    return Err(error);
-                }
-                fs::set_permissions(to, fs::metadata(from)?.permissions())?;
-                fs::remove_file(from)
+                Self::copy_then_remove(from, to, cancellation)
             }
-            Err(error) => Err(error),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn copy_then_remove(
+        from: &Path,
+        to: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<(), MoveFailure> {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        let mut source = open_regular(from)?;
+        let metadata = source.metadata()?;
+        if metadata.len() > MAX_FILE_BYTES {
+            return Err(io::Error::other("cross-device rename exceeds 64 GiB").into());
+        }
+        let staging = to
+            .parent()
+            .ok_or_else(|| io::Error::other("missing destination parent"))?
+            .join(format!(".entropy-stage-{}", uuid::Uuid::new_v4()));
+        let mut destination = create_regular(&staging)?;
+        let mut published = false;
+        let result = (|| -> io::Result<()> {
+            let mut remaining = metadata.len();
+            let mut buffer = [0; 65536];
+            let mut copied_hash = Hasher::new();
+            while remaining > 0 {
+                if cancellation.is_cancelled() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "rename cancelled",
+                    ));
+                }
+                let limit = remaining.min(buffer.len() as u64) as usize;
+                let count = source.read(&mut buffer[..limit])?;
+                if count == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "source changed during rename",
+                    ));
+                }
+                destination.write_all(&buffer[..count])?;
+                copied_hash.update(&buffer[..count]);
+                remaining -= count as u64;
+            }
+            let unchanged = |current: &fs::Metadata| {
+                current.dev() == metadata.dev()
+                    && current.ino() == metadata.ino()
+                    && current.len() == metadata.len()
+                    && current.mtime() == metadata.mtime()
+                    && current.mtime_nsec() == metadata.mtime_nsec()
+                    && current.ctime() == metadata.ctime()
+                    && current.ctime_nsec() == metadata.ctime_nsec()
+            };
+            if !unchanged(&source.metadata()?) {
+                return Err(io::Error::other("source changed during rename"));
+            }
+            destination.set_permissions(metadata.permissions())?;
+            // A rename must not present the moved file as newly modified.
+            destination.set_times(
+                fs::FileTimes::new()
+                    .set_accessed(metadata.accessed()?)
+                    .set_modified(metadata.modified()?),
+            )?;
+            destination.sync_all()?;
+            // Reopen and hash the completed copy before exposing its final name.
+            let copied = Self::stream_blake3_hash(&staging, cancellation)?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "rename cancelled"))?;
+            if copied != copied_hash.finalize() || !unchanged(&open_regular(from)?.metadata()?) {
+                return Err(io::Error::other("cross-device copy validation failed"));
+            }
+            if cancellation.is_cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "rename cancelled",
+                ));
+            }
+            rename_noreplace(&staging, to)?;
+            published = true;
+            remove_entry(from)
+        })();
+        drop(destination);
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let cleanup_path = if published { to } else { &staging };
+                match remove_entry(cleanup_path) {
+                    Ok(()) => Err(error.into()),
+                    Err(cleanup) => Err(MoveFailure {
+                        error: io::Error::other(format!(
+                            "{error}; cleanup failed at {}: {cleanup}; original retained at {}",
+                            cleanup_path.display(),
+                            from.display()
+                        )),
+                        recovery_paths: vec![cleanup_path.to_path_buf()],
+                    }),
+                }
+            }
         }
     }
 
@@ -577,8 +783,14 @@ impl FileUtilitiesBackend {
         path: &Path,
         cancellation: &CancellationToken,
     ) -> Result<Option<blake3::Hash>, io::Error> {
-        let file = fs::File::open(path)?;
-        let mut reader = io::BufReader::with_capacity(65536, file);
+        let file = open_regular(path)?;
+        let metadata = file.metadata()?;
+        let length = metadata.len();
+        if length > MAX_FILE_BYTES {
+            return Err(io::Error::other("file exceeds 64 GiB"));
+        }
+        let mut reader = io::BufReader::with_capacity(65536, file.take(length));
+        let mut bytes_read = 0;
         let mut hasher = Hasher::new();
         let mut buf = [0u8; 65536];
 
@@ -591,8 +803,18 @@ impl FileUtilitiesBackend {
                 break;
             }
             hasher.update(&buf[..n]);
+            bytes_read += n as u64;
         }
 
+        if bytes_read != length
+            || !same_file_state(&metadata, &reader.get_ref().get_ref().metadata()?)
+            || !same_file_state(&metadata, &open_regular(path)?.metadata()?)
+        {
+            return Err(io::Error::other(format!(
+                "file changed while hashing: {}",
+                path.display()
+            )));
+        }
         Ok(Some(hasher.finalize()))
     }
 
@@ -602,26 +824,44 @@ impl FileUtilitiesBackend {
         path_b: &Path,
         cancellation: &CancellationToken,
     ) -> Result<Option<bool>, io::Error> {
-        let file_a = fs::File::open(path_a)?;
-        let file_b = fs::File::open(path_b)?;
+        let file_a = open_regular(path_a)?;
+        let file_b = open_regular(path_b)?;
+        let metadata_a = file_a.metadata()?;
+        let metadata_b = file_b.metadata()?;
+        let length = metadata_a.len();
+        if length != metadata_b.len() {
+            return Ok(Some(false));
+        }
+        if length > MAX_FILE_BYTES {
+            return Err(io::Error::other("file exceeds 64 GiB"));
+        }
+        let file_a = file_a.take(length);
+        let file_b = file_b.take(length);
         let mut reader_a = io::BufReader::with_capacity(65536, file_a);
         let mut reader_b = io::BufReader::with_capacity(65536, file_b);
         let mut buf_a = [0u8; 65536];
         let mut buf_b = [0u8; 65536];
+        let mut remaining = length;
 
         loop {
             if cancellation.is_cancelled() {
                 return Ok(None);
             }
-            let n_a = reader_a.read(&mut buf_a)?;
-            let n_b = reader_b.read(&mut buf_b)?;
-            if n_a != n_b {
-                return Ok(Some(false));
-            }
-            if n_a == 0 {
+            if remaining == 0 {
+                if !same_file_state(&metadata_a, &reader_a.get_ref().get_ref().metadata()?)
+                    || !same_file_state(&metadata_b, &reader_b.get_ref().get_ref().metadata()?)
+                    || !same_file_state(&metadata_a, &open_regular(path_a)?.metadata()?)
+                    || !same_file_state(&metadata_b, &open_regular(path_b)?.metadata()?)
+                {
+                    return Err(io::Error::other("file changed during duplicate comparison"));
+                }
                 return Ok(Some(true));
             }
-            if buf_a[..n_a] != buf_b[..n_b] {
+            let n_a = remaining.min(buf_a.len() as u64) as usize;
+            reader_a.read_exact(&mut buf_a[..n_a])?;
+            reader_b.read_exact(&mut buf_b[..n_a])?;
+            remaining -= n_a as u64;
+            if buf_a[..n_a] != buf_b[..n_a] {
                 return Ok(Some(false));
             }
         }
@@ -634,31 +874,74 @@ impl FileUtilitiesBackend {
         cancellation: &CancellationToken,
         progress_tracker: Option<&(dyn Fn(JobProgress) + Send + Sync)>,
     ) -> Result<Option<DuplicateReport>, JobError> {
-        // Collect regular files (traversing directories if present)
+        use std::os::unix::fs::MetadataExt;
         let mut candidate_files: Vec<PathBuf> = Vec::new();
+        let mut snapshots = HashMap::new();
         let mut seen = HashSet::new();
-
+        let mut entries = 0usize;
+        let mut scan_bytes = 0u64;
+        let mut scan_path_bytes = 0usize;
         for input in inputs {
             if cancellation.is_cancelled() {
                 return Ok(None);
             }
-            if input.is_file() {
-                if seen.insert(input.clone()) {
-                    candidate_files.push(input.clone());
+            let input = absolute_entry(input).map_err(utility_error)?;
+            secure_parent(&input).map_err(utility_error)?;
+            for entry in walkdir::WalkDir::new(&input)
+                .follow_links(false)
+                .max_depth(MAX_SCAN_DEPTH + 1)
+            {
+                if cancellation.is_cancelled() {
+                    return Ok(None);
                 }
-            } else if input.is_dir() {
-                for entry in walkdir::WalkDir::new(input)
-                    .follow_links(false)
-                    .into_iter()
-                    .flatten()
-                {
-                    if entry.file_type().is_file() {
-                        let path = entry.into_path();
-                        if seen.insert(path.clone()) {
-                            candidate_files.push(path);
-                        }
-                    }
+                entries += 1;
+                if entries > MAX_SCAN_ENTRIES {
+                    return Err(utility_error("duplicate scan exceeds 100,000 entries"));
                 }
+                let entry = entry.map_err(utility_error)?;
+                if let Some(report_progress) = progress_tracker {
+                    report_progress(JobProgress {
+                        completed_items: 0,
+                        total_items: 0,
+                        fraction: 0.0,
+                        current_item: Some(entry.path().display().to_string()),
+                    });
+                }
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                if entry.depth() > MAX_SCAN_DEPTH {
+                    return Err(utility_error("duplicate scan exceeds depth 64"));
+                }
+                let metadata = fs::symlink_metadata(entry.path()).map_err(utility_error)?;
+                if metadata.file_type().is_symlink() {
+                    return Err(utility_error(
+                        "duplicate scan does not follow symbolic links",
+                    ));
+                }
+                if !metadata.is_file() {
+                    continue;
+                }
+                if !seen.insert((metadata.dev(), metadata.ino())) {
+                    continue;
+                }
+                if metadata.len() > MAX_FILE_BYTES {
+                    return Err(utility_error("file exceeds 64 GiB"));
+                }
+                scan_bytes = scan_bytes
+                    .checked_add(metadata.len())
+                    .ok_or_else(|| utility_error("scan byte overflow"))?;
+                if scan_bytes > MAX_SCAN_BYTES {
+                    return Err(utility_error("duplicate scan exceeds 1 TiB"));
+                }
+                scan_path_bytes = scan_path_bytes
+                    .checked_add(entry.path().as_os_str().len())
+                    .ok_or_else(|| utility_error("scan path budget overflow"))?;
+                if scan_path_bytes > MAX_SCAN_PATH_BYTES {
+                    return Err(utility_error("duplicate scan paths exceed 16 MiB"));
+                }
+                snapshots.insert(entry.path().to_path_buf(), metadata);
+                candidate_files.push(entry.into_path());
             }
         }
 
@@ -677,11 +960,14 @@ impl FileUtilitiesBackend {
             if cancellation.is_cancelled() {
                 return Ok(None);
             }
-            if let Ok(meta) = fs::symlink_metadata(path)
-                && meta.file_type().is_file()
-            {
-                size_map.entry(meta.len()).or_default().push(path.clone());
+            let meta = fs::symlink_metadata(path).map_err(utility_error)?;
+            if !same_file_state(&meta, &snapshots[path]) {
+                return Err(utility_error(format!(
+                    "scan source changed: {}",
+                    path.display()
+                )));
             }
+            size_map.entry(meta.len()).or_default().push(path.clone());
         }
 
         // Filter out unique file sizes
@@ -714,7 +1000,7 @@ impl FileUtilitiesBackend {
                         hash_groups.entry(hash).or_default().push(file.clone());
                     }
                     Ok(None) => return Ok(None),
-                    Err(_) => continue,
+                    Err(error) => return Err(utility_error(error)),
                 }
 
                 let current = processed_counter.fetch_add(1, Ordering::SeqCst) + 1;
@@ -754,7 +1040,7 @@ impl FileUtilitiesBackend {
                             }
                             Ok(Some(false)) => {}
                             Ok(None) => return Ok(None),
-                            Err(_) => {}
+                            Err(error) => return Err(utility_error(error)),
                         }
                     }
 
@@ -766,7 +1052,16 @@ impl FileUtilitiesBackend {
                 for mut verified_partition in byte_partitions {
                     if verified_partition.len() >= 2 {
                         verified_partition.sort();
-                        let redundant_count = (verified_partition.len() - 1) as u64;
+                        // Deleting one name of a multiply-linked inode does not
+                        // reclaim its bytes. Retain such an inode as the group's
+                        // keeper when present; only independent files count.
+                        let independent = verified_partition
+                            .iter()
+                            .filter(|path| snapshots[*path].nlink() == 1)
+                            .count();
+                        let redundant_count = independent
+                            .saturating_sub(usize::from(independent == verified_partition.len()))
+                            as u64;
                         reclaimable_bytes += redundant_count * size;
                         verified_groups.push(DuplicateGroup {
                             size,
@@ -775,6 +1070,20 @@ impl FileUtilitiesBackend {
                         });
                     }
                 }
+            }
+        }
+        for (path, snapshot) in &snapshots {
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            let current = open_regular(path)
+                .and_then(|file| file.metadata())
+                .map_err(utility_error)?;
+            if !same_file_state(snapshot, &current) {
+                return Err(utility_error(format!(
+                    "scan source changed: {}",
+                    path.display()
+                )));
             }
         }
 
@@ -854,12 +1163,22 @@ impl FileUtilitiesBackend {
         path: &Path,
         cancellation: &CancellationToken,
     ) -> Result<InspectInfo, JobError> {
-        let detected = detect_file(path).map_err(|_| JobError::InputNotFound {
-            path: path.to_path_buf(),
-        })?;
+        if cancellation.is_cancelled() {
+            return Err(JobError::Cancelled);
+        }
+        let absolute = absolute_entry(path).map_err(utility_error)?;
+        secure_parent(&absolute).map_err(utility_error)?;
+        let metadata = fs::symlink_metadata(&absolute).map_err(utility_error)?;
+        if !metadata.is_file() && !metadata.is_dir() {
+            return Err(utility_error(format!(
+                "inspection requires a regular file or directory: {}",
+                path.display()
+            )));
+        }
+        let detected = detect_file(&absolute).map_err(utility_error)?;
 
-        let hash = if path.is_file() {
-            match Self::stream_blake3_hash(path, cancellation) {
+        let hash = if metadata.is_file() {
+            match Self::stream_blake3_hash(&absolute, cancellation) {
                 Ok(Some(h)) => h.to_hex().to_string(),
                 Ok(None) => return Err(JobError::Cancelled),
                 Err(e) => {
@@ -871,12 +1190,29 @@ impl FileUtilitiesBackend {
         } else {
             String::new()
         };
+        if metadata.is_file()
+            && !same_file_state(
+                &metadata,
+                &open_regular(&absolute)
+                    .and_then(|file| file.metadata())
+                    .map_err(utility_error)?,
+            )
+        {
+            return Err(utility_error(format!(
+                "inspection source changed: {}",
+                path.display()
+            )));
+        }
 
         Ok(InspectInfo {
-            path: path.to_path_buf(),
+            path: absolute,
             kind: detected.kind,
             mime: detected.mime,
-            size: detected.size,
+            size: if metadata.is_file() {
+                metadata.len()
+            } else {
+                0
+            },
             hash,
         })
     }
@@ -887,6 +1223,12 @@ impl FileUtilitiesBackend {
         paths: &[PathBuf],
         cancellation: &CancellationToken,
     ) -> (Vec<InspectInfo>, Vec<JobError>) {
+        if paths.len() > MAX_INSPECT_INPUTS {
+            return (
+                Vec::new(),
+                vec![utility_error("inspection exceeds 10,000 inputs")],
+            );
+        }
         let mut infos = Vec::with_capacity(paths.len());
         let mut errors = Vec::new();
 
@@ -912,8 +1254,19 @@ impl FileUtilitiesBackend {
         if context.is_cancelled() {
             return Self::cancelled_result(request.id, started_at);
         }
+        if request.inputs.len() > MAX_INSPECT_INPUTS {
+            return JobResult {
+                id: request.id,
+                status: JobStatus::Failed,
+                outputs: Vec::new(),
+                errors: vec![utility_error("inspection exceeds 10,000 inputs")],
+                duration_ms: 0,
+                size_delta: Some(0),
+            };
+        }
 
         let mut outputs = Vec::with_capacity(request.inputs.len());
+        let mut infos = Vec::with_capacity(request.inputs.len());
         let mut errors = Vec::new();
 
         for (idx, path) in request.inputs.iter().enumerate() {
@@ -922,9 +1275,7 @@ impl FileUtilitiesBackend {
             }
 
             match self.inspect_file(path, &context.cancellation) {
-                Ok(_) => {
-                    outputs.push(path.clone());
-                }
+                Ok(info) => infos.push(info),
                 Err(err) => {
                     errors.push(err);
                 }
@@ -939,10 +1290,20 @@ impl FileUtilitiesBackend {
             });
         }
 
-        let status = if !errors.is_empty() && outputs.is_empty() {
-            JobStatus::Failed
-        } else {
+        if context.is_cancelled() {
+            return Self::cancelled_result(request.id, started_at);
+        }
+        if !infos.is_empty() {
+            match Self::publish_inspection_report(&request, &infos, &context.cancellation) {
+                Ok(report) => outputs.push(report),
+                Err(JobError::Cancelled) => return Self::cancelled_result(request.id, started_at),
+                Err(error) => errors.push(error),
+            }
+        }
+        let status = if errors.is_empty() {
             JobStatus::Completed
+        } else {
+            JobStatus::Failed
         };
 
         JobResult {
@@ -951,8 +1312,30 @@ impl FileUtilitiesBackend {
             outputs,
             errors,
             duration_ms: started_at.elapsed().as_millis() as u64,
-            size_delta: None,
+            size_delta: Some(0),
         }
+    }
+
+    fn publish_inspection_report(
+        request: &JobRequest,
+        infos: &[InspectInfo],
+        cancellation: &CancellationToken,
+    ) -> Result<PathBuf, JobError> {
+        let directory = match &request.output.location {
+            OutputLocation::Directory(directory) => {
+                absolute_entry(directory).map_err(utility_error)?
+            }
+            OutputLocation::SameDirectory => absolute_entry(&request.inputs[0])
+                .map_err(utility_error)?
+                .parent()
+                .ok_or_else(|| utility_error("inspection input has no parent"))?
+                .to_path_buf(),
+        };
+        ensure_directory(&directory).map_err(utility_error)?;
+        let destination = directory.join(format!("entropy-inspect-{}.json", request.id));
+        OutputTransaction::new(destination, request.output.collision)
+            .and_then(|mut transaction| transaction.commit_json_report(infos, cancellation))
+            .map_err(JobError::from)
     }
 
     fn cancelled_result(id: JobId, started_at: Instant) -> JobResult {
@@ -967,22 +1350,109 @@ impl FileUtilitiesBackend {
     }
 }
 
+#[cfg(test)]
+type RenamePublishHook = Option<Box<dyn FnMut(usize)>>;
+
+#[cfg(test)]
+thread_local! {
+    static RENAME_AFTER_PUBLISH: std::cell::RefCell<RenamePublishHook> = const { std::cell::RefCell::new(None) };
+}
+
+fn secure_parent(path: &Path) -> io::Result<fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let path = absolute_entry(path)?;
+    let mut directory = fs::File::open("/")?;
+    for component in path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing parent"))?
+        .components()
+    {
+        if let std::path::Component::Normal(name) = component {
+            let name = std::ffi::CString::new(name.as_bytes())?;
+            let fd = unsafe {
+                libc::openat(
+                    directory.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            directory = unsafe { fs::File::from_raw_fd(fd) };
+        }
+    }
+    Ok(directory)
+}
+
+fn entry_name(path: &Path) -> io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(std::ffi::CString::new(
+        path.file_name()
+            .ok_or_else(|| io::Error::other("missing filename"))?
+            .as_bytes(),
+    )?)
+}
+
+fn open_entry(path: &Path, create: bool) -> io::Result<fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let parent = secure_parent(path)?;
+    let name = entry_name(path)?;
+    let flags = libc::O_CLOEXEC
+        | libc::O_NOFOLLOW
+        | libc::O_NONBLOCK
+        | if create {
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL
+        } else {
+            libc::O_RDONLY
+        };
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags, 0o600) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { fs::File::from_raw_fd(fd) };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected regular file"));
+    }
+    Ok(file)
+}
+
+fn open_regular(path: &Path) -> io::Result<fs::File> {
+    open_entry(path, false)
+}
+fn create_regular(path: &Path) -> io::Result<fs::File> {
+    open_entry(path, true)
+}
+
+fn ensure_directory(path: &Path) -> io::Result<()> {
+    secure_parent(&path.join(".entropy-directory-check")).map(|_| ())
+}
+
+fn remove_entry(path: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let parent = secure_parent(path)?;
+    let name = entry_name(path)?;
+    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let source = CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "source path contains NUL"))?;
-    let destination = CString::new(to.as_os_str().as_bytes()).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "destination path contains NUL")
-    })?;
+    use std::os::fd::AsRawFd;
+    let source_parent = secure_parent(from)?;
+    let destination_parent = secure_parent(to)?;
+    let source = entry_name(from)?;
+    let destination = entry_name(to)?;
     let result = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
-            libc::AT_FDCWD,
+            source_parent.as_raw_fd(),
             source.as_ptr(),
-            libc::AT_FDCWD,
+            destination_parent.as_raw_fd(),
             destination.as_ptr(),
             libc::RENAME_NOREPLACE,
         )
@@ -1340,6 +1810,50 @@ mod tests {
         assert_eq!(fs::read(&file_a).unwrap(), b"data-a");
         assert_eq!(fs::read(&file_b).unwrap(), b"data-b");
     }
+    #[tokio::test]
+    async fn test_rename_partial_publish_dangling_link_rollback() {
+        let dir = tempdir().unwrap();
+        let f0 = dir.path().join("0.txt");
+        let f1 = dir.path().join("1.txt");
+        let f2 = dir.path().join("2.txt");
+
+        fs::write(&f0, b"data-0").unwrap();
+        fs::write(&f1, b"data-1").unwrap();
+        fs::write(&f2, b"data-2").unwrap();
+
+        let dangling = dir.path().join("3.txt");
+
+        RENAME_AFTER_PUBLISH.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |published| {
+                if published == 2 {
+                    #[cfg(unix)]
+                    let _ = std::os::unix::fs::symlink("non-existent-target", &dangling);
+                }
+            }));
+        });
+
+        let req = make_rename_request(
+            vec![f0.clone(), f1.clone(), f2.clone()],
+            "{n}",
+            1,
+            CollisionPolicy::Fail,
+        );
+
+        let (ctx, _) = make_test_context();
+        let backend = FileUtilitiesBackend::new();
+        let result = backend.execute(req, ctx).await;
+
+        RENAME_AFTER_PUBLISH.with(|hook| {
+            *hook.borrow_mut() = None;
+        });
+
+        assert_eq!(result.status, JobStatus::Failed);
+
+        // Verify every original's bytes survive failure after partial publication
+        assert_eq!(fs::read(&f0).unwrap(), b"data-0");
+        assert_eq!(fs::read(&f1).unwrap(), b"data-1");
+        assert_eq!(fs::read(&f2).unwrap(), b"data-2");
+    }
 
     #[tokio::test]
     async fn test_find_duplicates_grouping_and_equality() {
@@ -1479,8 +1993,17 @@ mod tests {
         let result = backend.execute(req, ctx).await;
 
         assert_eq!(result.status, JobStatus::Completed);
-        assert_eq!(result.outputs, vec![file.clone()]);
-        assert_eq!(result.size_delta, None);
+        assert_eq!(result.outputs.len(), 1);
+        assert_ne!(result.outputs[0], file);
+        let report: Vec<InspectInfo> =
+            serde_json::from_slice(&fs::read(&result.outputs[0]).unwrap()).unwrap();
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0].path, file);
+        assert_eq!(report[0].size, content.len() as u64);
+        assert_eq!(report[0].hash, expected_hash);
+        assert!(!report[0].mime.is_empty());
+        assert_eq!(result.size_delta, Some(0));
+        assert_eq!(fs::read(&file).unwrap(), content);
 
         // Direct inspect call verification
         let token = CancellationToken::new();
@@ -1501,5 +2024,273 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&source).unwrap(), b"source");
         assert_eq!(fs::read(&destination).unwrap(), b"existing");
+    }
+
+    #[tokio::test]
+    async fn rollback_does_not_replace_an_external_original_path() {
+        let directory = tempdir().unwrap();
+        let first = directory.path().join("0.txt");
+        let second = directory.path().join("1.txt");
+        fs::write(&first, b"first-original").unwrap();
+        fs::write(&second, b"second-original").unwrap();
+        let external_path = first.clone();
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        RENAME_AFTER_PUBLISH.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_| {
+                fs::write(&external_path, b"external-new-file").unwrap();
+                cancel.cancel();
+            }));
+        });
+        let request = make_rename_request(
+            vec![first.clone(), second.clone()],
+            "{n}",
+            1,
+            CollisionPolicy::Fail,
+        );
+        let (sender, _) = mpsc::channel(64);
+        let result = FileUtilitiesBackend
+            .execute(request, JobContext::new(token, sender))
+            .await;
+        RENAME_AFTER_PUBLISH.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(result.status, JobStatus::Failed);
+        assert_eq!(fs::read(&first).unwrap(), b"external-new-file");
+        assert_eq!(fs::read(&second).unwrap(), b"second-original");
+        assert_eq!(result.outputs.len(), 1);
+        assert_eq!(fs::read(&result.outputs[0]).unwrap(), b"first-original");
+        assert!(result.errors.len() >= 2);
+    }
+
+    #[tokio::test]
+    async fn rename_long_source_basename_uses_short_stage() {
+        let directory = tempdir().unwrap();
+        let source = directory.path().join(format!("{}.txt", "x".repeat(240)));
+        fs::write(&source, b"original").unwrap();
+        let request = make_rename_request(vec![source.clone()], "short", 1, CollisionPolicy::Fail);
+        let (context, _) = make_test_context();
+        let result = FileUtilitiesBackend.execute(request, context).await;
+        assert_eq!(result.status, JobStatus::Completed);
+        assert_eq!(fs::read(&result.outputs[0]).unwrap(), b"original");
+        assert!(!source.exists());
+    }
+
+    #[tokio::test]
+    async fn rename_auto_rename_retries_destination_claimed_after_planning() {
+        let directory = tempdir().unwrap();
+        let first = directory.path().join("a.txt");
+        let second = directory.path().join("b.txt");
+        fs::write(&first, b"first").unwrap();
+        fs::write(&second, b"second").unwrap();
+        let claimed = directory.path().join("new_2.txt");
+        let racer = claimed.clone();
+        RENAME_AFTER_PUBLISH.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |published| {
+                if published == 1 {
+                    fs::write(&racer, b"external").unwrap();
+                }
+            }));
+        });
+        let request = make_rename_request(
+            vec![first.clone(), second.clone()],
+            "new_{n}",
+            1,
+            CollisionPolicy::AutoRename,
+        );
+        let (context, _) = make_test_context();
+        let result = FileUtilitiesBackend.execute(request, context).await;
+        RENAME_AFTER_PUBLISH.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(result.status, JobStatus::Completed, "{:?}", result.errors);
+        let renamed = directory.path().join("new_2 (1).txt");
+        assert_eq!(
+            result.outputs,
+            vec![directory.path().join("new_1.txt"), renamed.clone()]
+        );
+        assert_eq!(fs::read(&claimed).unwrap(), b"external");
+        assert_eq!(
+            fs::read(directory.path().join("new_1.txt")).unwrap(),
+            b"first"
+        );
+        assert_eq!(fs::read(renamed).unwrap(), b"second");
+        assert!(!first.exists() && !second.exists());
+    }
+
+    #[test]
+    fn cross_device_copy_publishes_complete_validated_file() {
+        let directory = tempdir().unwrap();
+        let source = directory.path().join("original");
+        let target = directory.path().join("target");
+        let content = vec![0x57; 196_613];
+        fs::write(&source, &content).unwrap();
+        let modified =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        // Exercise the real cross-device copy implementation independently of
+        // the test machine's mount topology.
+        FileUtilitiesBackend::copy_then_remove(&source, &target, &CancellationToken::new())
+            .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), content);
+        assert!(!source.exists());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        assert_eq!(fs::metadata(&target).unwrap().modified().unwrap(), modified);
+    }
+
+    #[test]
+    fn cross_device_collision_and_cancellation_preserve_original() {
+        let directory = tempdir().unwrap();
+        let source = directory.path().join("original");
+        let target = directory.path().join("target");
+        fs::write(&source, b"original").unwrap();
+        fs::write(&target, b"existing").unwrap();
+        let failure =
+            FileUtilitiesBackend::copy_then_remove(&source, &target, &CancellationToken::new())
+                .unwrap_err();
+        assert_eq!(failure.error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(failure.recovery_paths.is_empty());
+        assert_eq!(fs::read(&source).unwrap(), b"original");
+        assert_eq!(fs::read(&target).unwrap(), b"existing");
+        let token = CancellationToken::new();
+        token.cancel();
+        assert!(
+            FileUtilitiesBackend::copy_then_remove(
+                &source,
+                &directory.path().join("cancelled"),
+                &token
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&source).unwrap(), b"original");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn duplicate_identity_excludes_overlaps_and_hardlink_savings() {
+        let directory = tempdir().unwrap();
+        let file = directory.path().join("original");
+        let link = directory.path().join("hardlink");
+        let independent = directory.path().join("independent");
+        fs::write(&file, b"identical").unwrap();
+        fs::hard_link(&file, &link).unwrap();
+        fs::write(&independent, b"identical").unwrap();
+        let report = FileUtilitiesBackend
+            .detect_duplicates(
+                &[
+                    file.clone(),
+                    link,
+                    independent.clone(),
+                    directory.path().to_path_buf(),
+                ],
+                &CancellationToken::new(),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.total_scanned, 2);
+        assert_eq!(report.groups.len(), 1);
+        assert_eq!(report.groups[0].files.len(), 2);
+        assert_eq!(report.reclaimable_bytes, 9);
+        fs::remove_file(independent).unwrap();
+        let report = FileUtilitiesBackend
+            .detect_duplicates(
+                &[directory.path().to_path_buf(), file],
+                &CancellationToken::new(),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.total_scanned, 1);
+        assert!(report.groups.is_empty());
+        assert_eq!(report.reclaimable_bytes, 0);
+    }
+
+    #[test]
+    fn duplicate_scan_missing_input_is_not_empty_success() {
+        let directory = tempdir().unwrap();
+        let file = directory.path().join("readable");
+        fs::write(&file, b"readable").unwrap();
+        assert!(
+            FileUtilitiesBackend
+                .detect_duplicates(
+                    &[file, directory.path().join("missing")],
+                    &CancellationToken::new(),
+                    None,
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn duplicate_scan_cancels_during_discovery() {
+        let directory = tempdir().unwrap();
+        fs::write(directory.path().join("file"), b"data").unwrap();
+        let token = CancellationToken::new();
+        let cancel = |_: JobProgress| token.cancel();
+        assert!(
+            FileUtilitiesBackend
+                .detect_duplicates(&[directory.path().to_path_buf()], &token, Some(&cancel),)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn duplicate_scan_rejects_depth_and_file_byte_limits() {
+        let directory = tempdir().unwrap();
+        let oversized = directory.path().join("oversized");
+        fs::File::create(&oversized)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+        assert!(
+            FileUtilitiesBackend
+                .detect_duplicates(
+                    std::slice::from_ref(&oversized),
+                    &CancellationToken::new(),
+                    None,
+                )
+                .is_err()
+        );
+        fs::remove_file(oversized).unwrap();
+        let mut nested = directory.path().to_path_buf();
+        for _ in 0..=MAX_SCAN_DEPTH {
+            nested.push("d");
+            fs::create_dir(&nested).unwrap();
+        }
+        assert!(
+            FileUtilitiesBackend
+                .detect_duplicates(
+                    &[directory.path().to_path_buf()],
+                    &CancellationToken::new(),
+                    None,
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn duplicate_scan_reports_file_changes_after_hashing() {
+        let directory = tempdir().unwrap();
+        let first = directory.path().join("a");
+        let second = directory.path().join("b");
+        fs::write(&first, b"equal").unwrap();
+        fs::write(&second, b"equal").unwrap();
+        let change = |progress: JobProgress| {
+            if progress.completed_items == 1 {
+                fs::write(&first, b"other").unwrap();
+            }
+        };
+        assert!(
+            FileUtilitiesBackend
+                .detect_duplicates(
+                    &[first.clone(), second],
+                    &CancellationToken::new(),
+                    Some(&change),
+                )
+                .is_err()
+        );
     }
 }

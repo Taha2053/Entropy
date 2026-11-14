@@ -8,7 +8,7 @@
 
 ## ⚡ Quick Start: Download & Run (Alpha)
 
-Entropy distributes as a self-contained application with **zero external dependencies** — FFmpeg, FFprobe, QPDF, Ghostscript, and graphical runtimes are bundled directly into the package.
+Entropy packages its processing engines privately, including FFmpeg, FFprobe, QPDF, and Ghostscript. A compatible Linux desktop runtime is required; optional Bluetooth sharing and Terminal actions use installed local desktop applications.
 
 ### Option 1: Standalone `.AppImage` (Recommended)
 Download `Entropy-x86_64.AppImage`, make it executable, and run:
@@ -74,6 +74,23 @@ Entropy replaces tedious multi-step conversion utilities with a fast, context-aw
    - The inner circle displays the exact combined file size (e.g. `310 KB`, `1.4 MB`) with zero visual clutter.
    - Tactile, whisper-quiet click sounds confirm category toggles and wedge selections.
 
+
+### Linux file actions
+
+The Actions wheel provides Bluetooth sharing, a floating file shelf, clipboard
+Copy, destination-picker Move, Copy Path, and Terminal, with existing inspection,
+rename, duplicate, and duplicate-search actions available through More actions.
+Copy places local file references on the clipboard for pasting in Dolphin or
+Files; it does not create a disk copy until pasted. Copy Path uses one path per
+line. The shelf holds references, not copies; removing a shelf item never deletes
+its source. Edge placement is available on X11; Wayland leaves placement to the compositor.
+
+Bluetooth sharing and Terminal integrate with installed desktop applications.
+They are not bundled processing engines. Their wheel entries are hidden when the
+required desktop application is missing; there is no cloud-sharing fallback.
+Folders are sent as a temporary local ZIP, deleted after the Bluetooth sender exits.
+Global wheel triggers remain X11-only; Wayland uses the in-app/context-menu
+entry points.
 ---
 
 ## 🛠️ File-Processing Capabilities

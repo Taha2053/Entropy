@@ -163,6 +163,8 @@ def build_ghostscript(
         "--disable-gtk",
         "--without-libpaper",
         "--with-drivers=pdfwrite,png16m,jpeg",
+        "--disable-fontconfig",
+        "--with-fontpath=",
     ]
 
     env = os.environ.copy()
@@ -174,12 +176,11 @@ def build_ghostscript(
     if not make_bin:
         raise RuntimeError("make executable not found on host build system")
 
-    build_cmd = [make_bin, f"-j{jobs}"]
+    build_cmd = [make_bin, f"-j{jobs}", "GS_LIB_DEFAULT=%rom%Resource/Init/:%rom%lib/"]
     subprocess.run(build_cmd, check=True, cwd=source_dir, env=env)
 
-    install_cmd = [make_bin, "install"]
+    install_cmd = [make_bin, "install", "GS_LIB_DEFAULT=%rom%Resource/Init/:%rom%lib/"]
     subprocess.run(install_cmd, check=True, cwd=source_dir, env=env)
-
     return {
         "configure_command": " ".join(configure_cmd),
         "build_command": " ".join(build_cmd),

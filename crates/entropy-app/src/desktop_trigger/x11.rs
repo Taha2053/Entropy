@@ -52,10 +52,6 @@ pub enum X11Error {
     InvalidWmClass,
     #[error("Malformed property response")]
     MalformedProperty,
-    #[error("String exceeds maximum allowed length of {max_bytes} bytes")]
-    StringTooLong { max_bytes: usize },
-    #[error("String is not valid UTF-8")]
-    InvalidUtf8,
     #[error("Keyboard mapping error: {0}")]
     KeyboardMapping(String),
 }
@@ -123,6 +119,7 @@ pub struct NarrowKeyCancelState {
 
 impl NarrowKeyCancelState {
     /// Returns true if any monitored cancellation key is currently down.
+    #[cfg(test)]
     pub const fn any_pressed(&self) -> bool {
         self.c_pressed || self.tab_pressed || self.escape_pressed
     }
@@ -142,11 +139,6 @@ impl InputSnapshot {
     /// Returns root pointer position as a `state_machine::Point`.
     pub const fn point(&self) -> Point {
         Point::new(self.root_x as i32, self.root_y as i32)
-    }
-
-    /// Returns root pointer coordinates as `(x, y)`.
-    pub const fn root_coordinates(&self) -> (i32, i32) {
-        (self.root_x as i32, self.root_y as i32)
     }
 
     /// Converts modifier state into state machine snapshot.
@@ -190,7 +182,6 @@ pub struct X11Atoms {
     pub net_wm_window_type_popup_menu: Atom,
     pub net_wm_window_type_utility: Atom,
     pub utf8_string: Atom,
-    pub xdnd_selection: Atom,
 }
 
 impl X11Atoms {
@@ -209,7 +200,6 @@ impl X11Atoms {
             conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_POPUP_MENU")?;
         let net_wm_window_type_utility = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_UTILITY")?;
         let utf8_string = conn.intern_atom(false, b"UTF8_STRING")?;
-        let xdnd_selection = conn.intern_atom(false, b"XdndSelection")?;
 
         Ok(Self {
             net_active_window: net_active_window.reply()?.atom,
@@ -224,7 +214,6 @@ impl X11Atoms {
             net_wm_window_type_popup_menu: net_wm_window_type_popup_menu.reply()?.atom,
             net_wm_window_type_utility: net_wm_window_type_utility.reply()?.atom,
             utf8_string: utf8_string.reply()?.atom,
-            xdnd_selection: xdnd_selection.reply()?.atom,
         })
     }
 }
@@ -454,11 +443,6 @@ impl X11Client {
         &self.conn
     }
 
-    /// Root window ID.
-    pub fn root_window(&self) -> Window {
-        self.root
-    }
-
     /// Screen index.
     pub fn screen_num(&self) -> usize {
         self.screen_num
@@ -467,11 +451,6 @@ impl X11Client {
     /// Interned atoms.
     pub fn atoms(&self) -> &X11Atoms {
         &self.atoms
-    }
-
-    /// Resolved narrow keycodes.
-    pub fn narrow_keycodes(&self) -> &NarrowKeycodes {
-        &self.narrow_keycodes
     }
 
     /// Fast round-trip snapshot of root pointer coordinates, modifiers, buttons,
@@ -624,24 +603,6 @@ impl X11Client {
                 .map_err(|_| X11Error::MalformedProperty)?,
         );
         if pid == 0 { Ok(None) } else { Ok(Some(pid)) }
-    }
-
-    /// Checks whether an `XdndSelection` owner exists (active drag in progress).
-    pub fn xdnd_selection_owner(&self) -> Result<Option<Window>, X11Error> {
-        let reply = self
-            .conn
-            .get_selection_owner(self.atoms.xdnd_selection)?
-            .reply()?;
-        if reply.owner == x11rb::NONE {
-            Ok(None)
-        } else {
-            Ok(Some(reply.owner))
-        }
-    }
-
-    /// Returns true if an XDND drag operation is currently active.
-    pub fn is_xdnd_drag_active(&self) -> Result<bool, X11Error> {
-        Ok(self.xdnd_selection_owner()?.is_some())
     }
 
     /// Reads window title from `_NET_WM_NAME` (UTF8) falling back to `WM_NAME`.
@@ -1179,7 +1140,6 @@ mod tests {
         };
 
         assert_eq!(snapshot.point(), Point::new(250, 400));
-        assert_eq!(snapshot.root_coordinates(), (250, 400));
 
         let mod_snap = snapshot.modifier_snapshot();
         assert!(mod_snap.shift);

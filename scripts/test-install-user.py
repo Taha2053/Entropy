@@ -12,6 +12,7 @@ import sys
 import stat
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).with_name("install-user.py")
 SPEC = importlib.util.spec_from_file_location("entropy_install_user", SCRIPT)
@@ -69,10 +70,187 @@ def _fixture_appdir(root: Path) -> Path:
             + "\n"
         ).encode(),
     )
+    for directory, _, _ in os.walk(appdir):
+        os.chmod(directory, 0o755)
+    return appdir
+
+
+def _fixture_office_appdir(root: Path) -> Path:
+    appdir = _fixture_appdir(root)
+    manifest_path = appdir / "usr/share/entropy/engine-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    native = Path("/bin/true").read_bytes()
+    for relative, mode in (
+        ("engines/libreoffice/program/soffice.bin", 0o755),
+        ("engines/libreoffice/program/helpers/native-helper", 0o755),
+        ("engines/libreoffice/program/libfixture.so", 0o644),
+    ):
+        _write(appdir / "usr" / relative, native, mode)
+        entry = {"sha256": hashlib.sha256(native).hexdigest()}
+        if relative.endswith("/soffice.bin"):
+            manifest["engines"]["libreoffice"] = {
+                **entry, "path": relative, "executable": True, "libraries": [],
+            }
+        else:
+            manifest["libraries"][relative] = entry
+    for relative in (
+        "engines/libreoffice/program/fundamentalrc",
+        "engines/libreoffice/program/unorc",
+        "engines/libreoffice/program/bootstraprc",
+        "engines/libreoffice/program/sofficerc",
+        "engines/libreoffice/program/services.rdb",
+        "engines/libreoffice/program/types.rdb",
+        "engines/libreoffice/share/registry/main.xcd",
+        "share/entropy/fonts/fonts.conf",
+        "share/entropy/fonts/NotoSansCJK-Regular.ttc",
+    ):
+        content = b"private office fixture\n"
+        _write(appdir / "usr" / relative, content)
+        manifest.setdefault("resources", {})[relative] = {
+            "sha256": hashlib.sha256(content).hexdigest(),
+        }
+    manifest_path.write_text(json.dumps(manifest))
+    for directory, _, _ in os.walk(appdir):
+        os.chmod(directory, 0o755)
     return appdir
 
 
 class UserInstallerTests(unittest.TestCase):
+    def test_fixture_permissions_ignore_group_writable_umask(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            previous = os.umask(0o002)
+            try:
+                source = _fixture_appdir(Path(directory))
+            finally:
+                os.umask(previous)
+            installer.validate_appdir(source)
+            for root, _, _ in os.walk(source):
+                self.assertEqual(stat.S_IMODE(Path(root).stat().st_mode), 0o755)
+
+    def test_resource_and_private_library_inventory(self) -> None:
+        for relative in ("share/ghostscript/iccprofiles/test.icc", "lib/heif/plugins/test.so",
+                         "lib/engine-libraries/test.so", "engines/libreoffice/share/fixture",
+                         "share/entropy/fonts/fixture.ttf"):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as directory:
+                source = _fixture_appdir(Path(directory))
+                resource = source / "usr" / relative
+                _write(resource, b"verified bytes")
+                for root, _, _ in os.walk(source):
+                    os.chmod(root, 0o755)
+                manifest_path = source / "usr/share/entropy/engine-manifest.json"
+                manifest = json.loads(manifest_path.read_text())
+                section = "resources" if relative.startswith(("share/", "engines/")) else "libraries"
+                manifest.setdefault(section, {})[relative] = {
+                    "sha256": hashlib.sha256(resource.read_bytes()).hexdigest()
+                }
+                manifest_path.write_text(json.dumps(manifest))
+                installer.validate_appdir(source)
+                resource.write_bytes(b"tampered")
+                with self.assertRaisesRegex(installer.InstallError, "checksum mismatch"):
+                    installer.validate_appdir(source)
+                resource.write_bytes(b"verified bytes")
+                del manifest[section][relative]
+                manifest_path.write_text(json.dumps(manifest))
+                with self.assertRaisesRegex(installer.InstallError, "Unlisted private"):
+                    installer.validate_appdir(source)
+
+    def test_installs_complete_private_office_inventory_and_preserves_nested_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = _fixture_office_appdir(root / "source")
+            result = installer.install_user(source, root / "home")
+            installer.validate_appdir(result.install_root)
+            manifest = json.loads((source / "usr/share/entropy/engine-manifest.json").read_text())
+            for section in ("libraries", "resources"):
+                for relative, entry in manifest[section].items():
+                    installed = result.install_root / "usr" / relative
+                    original = source / "usr" / relative
+                    self.assertEqual(hashlib.sha256(installed.read_bytes()).hexdigest(), entry["sha256"])
+                    self.assertEqual(installed.read_bytes(), original.read_bytes())
+                    self.assertEqual(stat.S_IMODE(installed.stat().st_mode), stat.S_IMODE(original.stat().st_mode))
+            for relative in (
+                "engines/libreoffice/program/soffice.bin",
+                "engines/libreoffice/program/helpers/native-helper",
+            ):
+                self.assertEqual(stat.S_IMODE((result.install_root / "usr" / relative).stat().st_mode), 0o755)
+
+    def test_large_office_manifest_uses_runtime_eight_mib_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = _fixture_office_appdir(Path(directory))
+            manifest_path = source / "usr/share/entropy/engine-manifest.json"
+            manifest = json.loads(manifest_path.read_text())
+            manifest["provenance"] = "x" * (1024 * 1024)
+            manifest_path.write_text(json.dumps(manifest))
+            installer.validate_appdir(source)
+            manifest_path.write_text(" " * (8 * 1024 * 1024 + 1))
+            with self.assertRaisesRegex(installer.InstallError, "exceeds the 8 MiB"):
+                installer.validate_appdir(source)
+
+    def test_office_inventory_rejects_missing_required_resources(self) -> None:
+        for missing in (
+            "engines/libreoffice/program/fundamentalrc",
+            "engines/libreoffice/program/unorc",
+            "engines/libreoffice/program/bootstraprc",
+            "engines/libreoffice/program/sofficerc",
+            "engines/libreoffice/program/services.rdb",
+            "engines/libreoffice/program/types.rdb",
+            "engines/libreoffice/share/registry/main.xcd",
+            "share/entropy/fonts/fonts.conf",
+            "share/entropy/fonts/NotoSansCJK-Regular.ttc",
+        ):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source = _fixture_office_appdir(root / "source")
+                manifest_path = source / "usr/share/entropy/engine-manifest.json"
+                manifest = json.loads(manifest_path.read_text())
+                del manifest["resources"][missing]
+                (source / "usr" / missing).unlink()
+                manifest_path.write_text(json.dumps(manifest))
+                with self.assertRaisesRegex(installer.InstallError, "LibreOffice runtime resource inventory is incomplete"):
+                    installer.install_user(source, root / "home")
+                self.assertFalse((root / "home/.local/share/entropy/app").exists())
+
+    def test_office_resources_reject_unsafe_paths_native_code_and_inventory_overlap(self) -> None:
+        for relative in (
+            "engines/libreoffice-evil/settings",
+            "share/entropy/fonts-evil/font",
+            "share/ghostscript-evil/settings",
+            "engines/libreoffice/../../bin/other",
+            "share/entropy/fonts/./font",
+            "engines/libreoffice/program/disguised",
+            "engines/libreoffice/program/soffice.bin",
+        ):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as directory:
+                source = _fixture_office_appdir(Path(directory))
+                resource = source / "usr" / relative
+                if not resource.exists():
+                    _write(resource, b"\x7fELFnative" if relative.endswith("disguised") else b"resource")
+                manifest_path = source / "usr/share/entropy/engine-manifest.json"
+                manifest = json.loads(manifest_path.read_text())
+                manifest["resources"][relative] = {"sha256": hashlib.sha256(resource.read_bytes()).hexdigest()}
+                manifest_path.write_text(json.dumps(manifest))
+                with self.assertRaises(installer.InstallError):
+                    installer.validate_appdir(source)
+
+    def test_engine_entry_requires_explicit_path(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = _fixture_appdir(Path(directory))
+            # A file named like the engine kind must not satisfy an entry that omits its path.
+            _write(source / "usr/ffmpeg", (source / "usr/engines/ffmpeg").read_bytes(), 0o755)
+            manifest_path = source / "usr/share/entropy/engine-manifest.json"
+            manifest = json.loads(manifest_path.read_text())
+            del manifest["engines"]["ffmpeg"]["path"]
+            manifest_path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(installer.InstallError, "empty or non-string path"):
+                installer.validate_appdir(source)
+
+    def test_office_engine_must_remain_executable(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = _fixture_office_appdir(Path(directory))
+            (source / "usr/engines/libreoffice/program/soffice.bin").chmod(0o644)
+            with self.assertRaisesRegex(installer.InstallError, "lacks executable bits"):
+                installer.validate_appdir(source)
+
     def test_installs_native_desktop_surface_and_autostart(self) -> None:
         with tempfile.TemporaryDirectory(prefix="entropy-install-test-") as directory:
             root = Path(directory)
@@ -246,6 +424,148 @@ class UserInstallerTests(unittest.TestCase):
 
             # Sensitive file must remain untouched
             self.assertEqual(sensitive.read_text(), "original secret")
+
+    def test_rejects_group_or_world_writable_source_entries(self) -> None:
+        for entry in (".", "usr", "AppRun", "usr/bin/entropy", "io.entropy.Entropy.svg"):
+            for write_bit in (0o020, 0o002):
+                with self.subTest(entry=entry, write_bit=write_bit):
+                    with tempfile.TemporaryDirectory(prefix="entropy-install-test-") as directory:
+                        root = Path(directory)
+                        source = _fixture_appdir(root / "source")
+                        candidate = source / entry
+                        candidate.chmod(stat.S_IMODE(candidate.stat().st_mode) | write_bit)
+                        home = root / "home"
+                        with self.assertRaisesRegex(installer.InstallError, "writable by group/world"):
+                            installer.install_user(source, home)
+                        self.assertFalse((home / ".local/share/entropy/app").exists())
+
+    def test_revalidates_permissions_after_copy(self) -> None:
+        for entry in (".", "usr", "AppRun", "usr/bin/entropy"):
+            with self.subTest(entry=entry):
+                with tempfile.TemporaryDirectory(prefix="entropy-install-test-") as directory:
+                    root = Path(directory)
+                    source = _fixture_appdir(root / "source")
+                    copytree = installer.shutil.copytree
+
+                    def unsafe_copy(source_path, destination, *args, **kwargs):
+                        result = copytree(source_path, destination, *args, **kwargs)
+                        if Path(source_path) == source:
+                            candidate = Path(destination) / entry
+                            candidate.chmod(stat.S_IMODE(candidate.stat().st_mode) | 0o022)
+                        return result
+
+                    home = root / "home"
+                    with patch.object(installer.shutil, "copytree", side_effect=unsafe_copy):
+                        with self.assertRaisesRegex(installer.InstallError, "writable by group/world"):
+                            installer.install_user(source, home)
+                    self.assertFalse((home / ".local/share/entropy/app").exists())
+                    self.assertEqual(list((home / ".local/share/entropy").iterdir()), [])
+
+    def test_rejects_appdir_root_symlink_before_resolution(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="entropy-install-test-") as directory:
+            root = Path(directory)
+            source = _fixture_appdir(root / "source")
+            alias = root / "alias.AppDir"
+            alias.symlink_to(source, target_is_directory=True)
+            for validate in (
+                lambda: installer.validate_appdir(alias),
+                lambda: installer.install_user(alias, root / "home"),
+            ):
+                with self.assertRaisesRegex(installer.InstallError, "root is not a regular directory"):
+                    validate()
+            self.assertTrue(alias.is_symlink())
+            self.assertFalse((root / "home").exists())
+
+    def test_cli_conflicts_are_refused_without_replace(self) -> None:
+        for kind in ("file", "symlink", "dangling", "relative-launcher"):
+            with self.subTest(kind=kind):
+                with tempfile.TemporaryDirectory(prefix="entropy-install-test-") as directory:
+                    root = Path(directory)
+                    source = _fixture_appdir(root / "source")
+                    home = root / "home"
+                    cli = home / ".local/bin/entropy"
+                    cli.parent.mkdir(parents=True)
+                    target = root / "custom-wrapper"
+                    _write(target, b"custom launcher\n", 0o755)
+                    if kind == "file":
+                        _write(cli, b"user wrapper\n", 0o755)
+                    elif kind == "relative-launcher":
+                        cli.symlink_to("../share/entropy/app/AppRun")
+                    else:
+                        cli.symlink_to(target if kind == "symlink" else root / "missing")
+                    original = cli.lstat()
+                    original_target = os.readlink(cli) if cli.is_symlink() else None
+                    with self.assertRaisesRegex(installer.InstallError, "CLI launcher already exists"):
+                        installer.install_user(source, home)
+                    self.assertEqual(cli.lstat().st_ino, original.st_ino)
+                    if original_target is not None:
+                        self.assertEqual(os.readlink(cli), original_target)
+                    else:
+                        self.assertEqual(cli.read_bytes(), b"user wrapper\n")
+                    self.assertEqual(target.read_bytes(), b"custom launcher\n")
+                    self.assertFalse((home / ".local/share/entropy/app").exists())
+
+    def test_cli_replacement_preserves_files_and_links_and_backup_collisions(self) -> None:
+        for kind in ("file", "symlink", "dangling"):
+            with self.subTest(kind=kind):
+                with tempfile.TemporaryDirectory(prefix="entropy-install-test-") as directory:
+                    root = Path(directory)
+                    source = _fixture_appdir(root / "source")
+                    home = root / "home"
+                    cli = home / ".local/bin/entropy"
+                    cli.parent.mkdir(parents=True)
+                    sensitive = root / "sensitive"
+                    _write(sensitive, b"keep sensitive\n")
+                    if kind == "file":
+                        _write(cli, b"user wrapper\n", 0o751)
+                    else:
+                        cli.symlink_to(sensitive if kind == "symlink" else root / "missing")
+                    old_target = os.readlink(cli) if cli.is_symlink() else None
+                    collision = cli.with_name("entropy.backup-fixed")
+                    collision.symlink_to(sensitive)
+                    second_collision = cli.with_name("entropy.backup-fixed-1")
+                    _write(second_collision, b"older backup\n")
+                    race_collision = cli.with_name("entropy.backup-fixed-2")
+                    link = installer.os.link
+
+                    def collide_once(source_path, backup_path, **kwargs):
+                        if Path(backup_path) == race_collision:
+                            _write(race_collision, b"concurrent backup\n")
+                        return link(source_path, backup_path, **kwargs)
+
+                    with patch.object(installer.time, "strftime", return_value="fixed"):
+                        with patch.object(installer.os, "link", side_effect=collide_once):
+                            result = installer.install_user(source, home, replace=True)
+                    backup = cli.with_name("entropy.backup-fixed-3")
+                    if old_target is None:
+                        self.assertFalse(backup.is_symlink())
+                        self.assertEqual(backup.read_bytes(), b"user wrapper\n")
+                        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o751)
+                    else:
+                        self.assertTrue(backup.is_symlink())
+                        self.assertEqual(os.readlink(backup), old_target)
+                    self.assertEqual(os.readlink(cli), str(result.install_root / "AppRun"))
+                    self.assertTrue(collision.is_symlink())
+                    self.assertEqual(os.readlink(collision), str(sensitive))
+                    self.assertEqual(second_collision.read_bytes(), b"older backup\n")
+                    self.assertEqual(race_collision.read_bytes(), b"concurrent backup\n")
+                    self.assertEqual(sensitive.read_bytes(), b"keep sensitive\n")
+
+    def test_exact_cli_link_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="entropy-install-test-") as directory:
+            root = Path(directory)
+            source = _fixture_appdir(root / "source")
+            home = root / "home"
+            cli = home / ".local/bin/entropy"
+            cli.parent.mkdir(parents=True)
+            launcher = home / ".local/share/entropy/app/AppRun"
+            cli.symlink_to(launcher)
+            inode = cli.lstat().st_ino
+            installer.install_user(source, home)
+            installer.install_user(source, home, replace=True)
+            self.assertEqual(cli.lstat().st_ino, inode)
+            self.assertEqual(os.readlink(cli), str(launcher))
+            self.assertEqual(list(cli.parent.glob("entropy.backup-*")), [])
 
 
 if __name__ == "__main__":

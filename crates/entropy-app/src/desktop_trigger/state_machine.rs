@@ -31,10 +31,6 @@ impl ModifierSnapshot {
         alt: false,
     };
 
-    pub const fn new(shift: bool, ctrl: bool, alt: bool) -> Self {
-        Self { shift, ctrl, alt }
-    }
-
     /// Count of active modifier keys.
     pub const fn count(&self) -> u32 {
         let mut count = 0;
@@ -51,12 +47,14 @@ impl ModifierSnapshot {
     }
 
     /// Returns true if exactly one modifier is pressed.
+    #[cfg(test)]
     pub const fn is_single(&self) -> bool {
         self.count() == 1
     }
 
     /// Maps the modifier to its default WheelCategory if exactly one is active.
     /// Shift -> Conversion, Ctrl -> ProcessingTools, Alt -> FileActions.
+    #[cfg(test)]
     pub const fn single_category(&self) -> Option<WheelCategory> {
         self.resolve_category(&ModifierBindings::DEFAULT)
     }
@@ -145,6 +143,7 @@ pub struct ButtonCancelSnapshot {
 }
 
 impl ButtonCancelSnapshot {
+    #[cfg(test)]
     pub const CLEAN: Self = Self {
         any_pointer_button: false,
         key_c: false,
@@ -194,9 +193,7 @@ pub enum CancelReason {
     CancelKeyPressed,
     ActiveWindowLost,
     ModifierChanged,
-    ModifierReleasedOutside,
     EmptyOrStaleResolution,
-    ExplicitDismissal,
 }
 
 /// Outgoing command produced by state machine transitions.
@@ -293,19 +290,9 @@ impl HoldStateMachine {
         &self.state
     }
 
-    pub fn policy(&self) -> &CategoryPolicy {
-        &self.policy
-    }
-
+    #[cfg(test)]
     pub fn set_policy(&mut self, policy: CategoryPolicy) {
         self.policy = policy;
-    }
-    pub fn config(&self) -> &StateMachineConfig {
-        &self.config
-    }
-
-    pub fn set_config(&mut self, config: StateMachineConfig) {
-        self.config = config;
     }
 
     /// Reset state machine back to Idle without emitting commands.
@@ -504,17 +491,6 @@ impl HoldStateMachine {
             }
         }
     }
-    /// Explicit completion/cancellation from outside (e.g. center click / outside release).
-    pub fn dismiss_explicit(&mut self, reason: CancelReason) -> Option<TriggerCommand> {
-        match self.state {
-            State::Idle => None,
-            State::Armed { .. } | State::Shown { .. } => {
-                self.state = State::Idle;
-                Some(TriggerCommand::Dismiss { reason })
-            }
-        }
-    }
-
     /// Callback when asynchronous resolution resolves.
     ///
     /// Must be generation-safe. If generation matches and state is Armed:
@@ -869,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    fn test_shown_cancellation_by_button_or_escape_or_explicit() {
+    fn test_shown_cancellation_by_button_or_escape() {
         let mut sm =
             HoldStateMachine::new(StateMachineConfig::default(), CategoryPolicy::default());
 
@@ -891,26 +867,6 @@ mod tests {
             dismiss_cmd,
             Some(TriggerCommand::Dismiss {
                 reason: CancelReason::CancelKeyPressed
-            })
-        );
-        assert_eq!(*sm.state(), State::Idle);
-
-        // Test explicit dismissal (e.g. center / outside cancellation)
-        input.buttons_and_keys.key_escape = false;
-        sm.poll(input, Duration::from_millis(400));
-        let cmd2 = sm.poll(input, Duration::from_millis(750));
-        let generation_id2 = match cmd2 {
-            Some(TriggerCommand::RequestResolution { generation, .. }) => generation,
-            _ => panic!("Expected resolution request"),
-        };
-        sm.handle_resolution(generation_id2, vec![PathBuf::from("/file.txt")]);
-        assert!(matches!(sm.state(), State::Shown { .. }));
-
-        let explicit_cmd = sm.dismiss_explicit(CancelReason::ModifierReleasedOutside);
-        assert_eq!(
-            explicit_cmd,
-            Some(TriggerCommand::Dismiss {
-                reason: CancelReason::ModifierReleasedOutside
             })
         );
         assert_eq!(*sm.state(), State::Idle);

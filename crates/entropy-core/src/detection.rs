@@ -4,7 +4,7 @@
 //! file. Extension is only a fallback when content sniffing is inconclusive.
 
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -196,11 +196,11 @@ fn detect_with_metadata(
         });
     }
 
-    if is_wma(&header) {
+    if let Some((kind, mime)) = detect_asf(&header) {
         return Ok(DetectedFile {
             path: path.to_path_buf(),
-            kind: FileKind::Audio,
-            mime: "audio/x-ms-wma".to_owned(),
+            kind,
+            mime: mime.to_owned(),
             size,
         });
     }
@@ -222,17 +222,21 @@ fn detect_with_metadata(
             size,
         });
     }
-    if is_pptx(&header, path) {
+    if let Some((mut kind, mut mime)) = detect_zip_subtype(&header, path) {
+        if kind == FileKind::Archive
+            && let Some(subtype) = detect_zip_directory(path)?
+        {
+            (kind, mime) = subtype;
+        }
         return Ok(DetectedFile {
             path: path.to_path_buf(),
-            kind: FileKind::Slide,
-            mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-                .to_owned(),
+            kind,
+            mime: mime.to_owned(),
             size,
         });
     }
 
-    if is_ppt(&header, path) {
+    if is_ppt(&header) {
         return Ok(DetectedFile {
             path: path.to_path_buf(),
             kind: FileKind::Slide,
@@ -241,34 +245,7 @@ fn detect_with_metadata(
         });
     }
 
-    if is_docx(&header, path) {
-        return Ok(DetectedFile {
-            path: path.to_path_buf(),
-            kind: FileKind::Document,
-            mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                .to_owned(),
-            size,
-        });
-    }
-    if is_xlsx(&header, path) {
-        return Ok(DetectedFile {
-            path: path.to_path_buf(),
-            kind: FileKind::Spreadsheet,
-            mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".to_owned(),
-            size,
-        });
-    }
-
-    if is_ods(&header, path) {
-        return Ok(DetectedFile {
-            path: path.to_path_buf(),
-            kind: FileKind::Spreadsheet,
-            mime: "application/vnd.oasis.opendocument.spreadsheet".to_owned(),
-            size,
-        });
-    }
-
-    if is_xls(&header, path) {
+    if is_xls(&header) {
         return Ok(DetectedFile {
             path: path.to_path_buf(),
             kind: FileKind::Spreadsheet,
@@ -276,7 +253,7 @@ fn detect_with_metadata(
             size,
         });
     }
-    if is_vtt(&header, path) {
+    if is_vtt(&header) {
         return Ok(DetectedFile {
             path: path.to_path_buf(),
             kind: FileKind::Subtitle,
@@ -285,7 +262,7 @@ fn detect_with_metadata(
         });
     }
 
-    if is_srt(&header, path) {
+    if is_srt(&header) {
         return Ok(DetectedFile {
             path: path.to_path_buf(),
             kind: FileKind::Subtitle,
@@ -293,7 +270,7 @@ fn detect_with_metadata(
             size,
         });
     }
-    if is_rar(&header, path) {
+    if is_rar(&header) {
         return Ok(DetectedFile {
             path: path.to_path_buf(),
             kind: FileKind::Archive,
@@ -309,6 +286,16 @@ fn detect_with_metadata(
             path: path.to_path_buf(),
             kind,
             mime: mime_str.to_owned(),
+            size,
+        });
+    }
+
+    // An unidentified OLE container is not evidence for any Office subtype.
+    if header.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
+        return Ok(DetectedFile {
+            path: path.to_path_buf(),
+            kind: FileKind::Unknown,
+            mime: "application/x-ole-storage".to_owned(),
             size,
         });
     }
@@ -329,14 +316,6 @@ fn detect_with_metadata(
                     path: path.to_path_buf(),
                     kind: FileKind::Document,
                     mime: "text/markdown".to_owned(),
-                    size,
-                });
-            }
-            "pages" => {
-                return Ok(DetectedFile {
-                    path: path.to_path_buf(),
-                    kind: FileKind::Document,
-                    mime: "application/vnd.apple.pages".to_owned(),
                     size,
                 });
             }
@@ -539,12 +518,57 @@ fn is_aiff(buf: &[u8]) -> bool {
         && (&buf[8..12] == b"AIFF" || &buf[8..12] == b"AIFC")
 }
 
-/// Returns `true` if `buf` starts with ASF/WMA GUID header.
-fn is_wma(buf: &[u8]) -> bool {
-    buf.starts_with(&[
-        0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE,
-        0x6C,
-    ])
+/// Inspect bounded ASF header objects, rather than treating ASF as audio.
+fn detect_asf(buf: &[u8]) -> Option<(FileKind, &'static str)> {
+    const HEADER: &[u8] = b"\x30\x26\xB2\x75\x8E\x66\xCF\x11\xA6\xD9\x00\xAA\x00\x62\xCE\x6C";
+    const STREAM: &[u8] = b"\x91\x07\xDC\xB7\xB7\xA9\xCF\x11\x8E\xE6\x00\xC0\x0C\x20\x53\x65";
+    const AUDIO: &[u8] = b"\x40\x9E\x69\xF8\x4D\x5B\xCF\x11\xA8\xFD\x00\x80\x5F\x5C\x44\x2B";
+    const VIDEO: &[u8] = b"\xC0\xEF\x19\xBC\x4D\x5B\xCF\x11\xA8\xFD\x00\x80\x5F\x5C\x44\x2B";
+    if !buf.starts_with(HEADER) {
+        return None;
+    }
+    let unknown = Some((FileKind::Unknown, "application/vnd.ms-asf"));
+    if buf.len() < 30 {
+        return unknown;
+    }
+    let Ok(header_size) = usize::try_from(u64::from_le_bytes(buf[16..24].try_into().unwrap()))
+    else {
+        return unknown;
+    };
+    let count = u32::from_le_bytes(buf[24..28].try_into().unwrap());
+    let mut offset = 30usize;
+    let mut audio = false;
+    for _ in 0..count {
+        let Some(object_header) = buf.get(offset..offset.saturating_add(24)) else {
+            return unknown;
+        };
+        let Ok(size) = usize::try_from(u64::from_le_bytes(
+            object_header[16..24].try_into().unwrap(),
+        )) else {
+            return unknown;
+        };
+        let Some(end) = offset
+            .checked_add(size)
+            .filter(|&end| size >= 24 && end <= header_size)
+        else {
+            return unknown;
+        };
+        let Some(object) = buf.get(offset..end) else {
+            return unknown;
+        };
+        if &object[..16] == STREAM && size >= 78 {
+            if &object[24..40] == VIDEO {
+                return Some((FileKind::Video, "video/x-ms-wmv"));
+            }
+            audio |= &object[24..40] == AUDIO;
+        }
+        offset = end;
+    }
+    if audio && offset == header_size {
+        Some((FileKind::Audio, "audio/x-ms-wma"))
+    } else {
+        unknown
+    }
 }
 
 /// Returns `true` if `buf` starts with AVI RIFF magic bytes.
@@ -557,184 +581,302 @@ fn is_rtf(buf: &[u8]) -> bool {
     buf.starts_with(b"{\\rtf")
 }
 
-/// Returns `true` if `buf` starts with PKZip and indicates a PPTX presentation.
-fn is_pptx(buf: &[u8], path: &Path) -> bool {
-    if !buf.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
-        return false;
+/// Recognize ZIP subtypes only from bounded local-entry names and stored
+/// `mimetype` data. An extension cannot override another container subtype.
+fn detect_zip_subtype(buf: &[u8], path: &Path) -> Option<(FileKind, &'static str)> {
+    if !buf.starts_with(b"PK\x03\x04") && !buf.starts_with(b"PK\x05\x06") {
+        return None;
     }
-    if buf.windows(4).any(|w| w == b"ppt/") {
-        return true;
+    let mut offset = 0usize;
+    let mut subtype = None;
+    let mut ambiguous = false;
+    let mut legacy_pages = false;
+    let mut iwork_document = false;
+    let mut pages_metadata = false;
+    while let Some(header) = buf.get(offset..offset.saturating_add(30)) {
+        if !header.starts_with(b"PK\x03\x04") {
+            break;
+        }
+        let flags = u16::from_le_bytes(header[6..8].try_into().unwrap());
+        let method = u16::from_le_bytes(header[8..10].try_into().unwrap());
+        let size = u32::from_le_bytes(header[18..22].try_into().unwrap()) as usize;
+        let name_length = u16::from_le_bytes(header[26..28].try_into().unwrap()) as usize;
+        let extra_length = u16::from_le_bytes(header[28..30].try_into().unwrap()) as usize;
+        let name_start = offset + 30;
+        let Some(name) = buf.get(name_start..name_start + name_length) else {
+            break;
+        };
+        let data_start = name_start + name_length + extra_length;
+        if data_start > buf.len() || flags & 1 != 0 {
+            break;
+        }
+        let detected = if name.starts_with(b"word/") {
+            Some((
+                FileKind::Document,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ))
+        } else if name.starts_with(b"ppt/") {
+            Some((
+                FileKind::Slide,
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            ))
+        } else if name.starts_with(b"xl/") {
+            Some((
+                FileKind::Spreadsheet,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ))
+        } else if name == b"mimetype" && method == 0 {
+            match buf.get(data_start..data_start.saturating_add(size)) {
+                Some(b"application/vnd.oasis.opendocument.spreadsheet") => Some((
+                    FileKind::Spreadsheet,
+                    "application/vnd.oasis.opendocument.spreadsheet",
+                )),
+                Some(b"application/epub+zip") => Some((FileKind::Document, "application/epub+zip")),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(detected) = detected {
+            ambiguous |= subtype.is_some_and(|previous| previous != detected);
+            subtype = Some(detected);
+        }
+        legacy_pages |= name == b"index.xml" || name == b"index.xml.gz";
+        iwork_document |= name == b"Index/Document.iwa";
+        pages_metadata |= name == b"Metadata/Properties.plist";
+        // With a data descriptor the local size may be absent. Do not scan
+        // compressed payload bytes for plausible filenames.
+        if flags & 8 != 0 {
+            break;
+        }
+        let Some(next) = data_start
+            .checked_add(size)
+            .filter(|&next| next <= buf.len())
+        else {
+            break;
+        };
+        offset = next;
     }
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        e.eq_ignore_ascii_case("pptx")
-            || e.eq_ignore_ascii_case("ppsx")
-            || e.eq_ignore_ascii_case("potx")
-    })
+    if ambiguous {
+        return Some((FileKind::Archive, "application/zip"));
+    }
+    if let Some(subtype) = subtype {
+        return Some(subtype);
+    }
+    let pages_extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pages"));
+    // iWork's internal document name is shared by Pages, Numbers and Keynote;
+    // require the Pages hint as well as container evidence in that case.
+    if pages_extension && (legacy_pages || (pages_metadata && iwork_document)) {
+        return Some((FileKind::Document, "application/vnd.apple.pages"));
+    }
+    Some((FileKind::Archive, "application/zip"))
+}
+/// Consult a bounded central directory when a large first ZIP member hides the
+/// remaining names from header sniffing. Never decompress a member for detection.
+fn detect_zip_directory(path: &Path) -> Result<Option<(FileKind, &'static str)>, DetectionError> {
+    let inspect = || -> io::Result<Option<(FileKind, &'static str)>> {
+        let mut file = fs::File::open(path)?;
+        let length = file.metadata()?.len();
+        let tail_length = length.min(65_557) as usize;
+        if tail_length < 22 {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::End(-(tail_length as i64)))?;
+        let mut tail = vec![0; tail_length];
+        file.read_exact(&mut tail)?;
+        let Some(end) = (0..=tail.len() - 22).rev().find(|&offset| {
+            tail[offset..].starts_with(b"PK\x05\x06")
+                && offset
+                    + 22
+                    + usize::from(u16::from_le_bytes(
+                        tail[offset + 20..offset + 22].try_into().unwrap(),
+                    ))
+                    == tail.len()
+        }) else {
+            return Ok(None);
+        };
+        let eocd = &tail[end..end + 22];
+        let entries = u16::from_le_bytes(eocd[10..12].try_into().unwrap());
+        let size = u32::from_le_bytes(eocd[12..16].try_into().unwrap()) as usize;
+        let start = u64::from(u32::from_le_bytes(eocd[16..20].try_into().unwrap()));
+        // Bound directory memory/iteration and reject split or ZIP64 metadata.
+        if eocd[4..8] != [0; 4]
+            || eocd[8..10] != eocd[10..12]
+            || entries > 4096
+            || size > 256 * 1024
+            || start.checked_add(size as u64) != Some(length - tail_length as u64 + end as u64)
+        {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(start))?;
+        let mut directory = vec![0; size];
+        file.read_exact(&mut directory)?;
+        let mut offset = 0usize;
+        let mut subtype = None;
+        let mut legacy_pages = false;
+        let mut modern_pages = false;
+        let mut metadata = false;
+        for _ in 0..entries {
+            let Some(header) = directory.get(offset..offset.saturating_add(46)) else {
+                return Ok(None);
+            };
+            if !header.starts_with(b"PK\x01\x02") {
+                return Ok(None);
+            }
+            let name_length = usize::from(u16::from_le_bytes(header[28..30].try_into().unwrap()));
+            let extra_length = usize::from(u16::from_le_bytes(header[30..32].try_into().unwrap()));
+            let comment_length =
+                usize::from(u16::from_le_bytes(header[32..34].try_into().unwrap()));
+            let Some(name) = directory.get(offset + 46..offset + 46 + name_length) else {
+                return Ok(None);
+            };
+            let detected = if name.starts_with(b"word/") {
+                Some((
+                    FileKind::Document,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                ))
+            } else if name.starts_with(b"ppt/") {
+                Some((
+                    FileKind::Slide,
+                    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                ))
+            } else if name.starts_with(b"xl/") {
+                Some((
+                    FileKind::Spreadsheet,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                ))
+            } else {
+                None
+            };
+            if let Some(detected) = detected {
+                if subtype.is_some_and(|previous| previous != detected) {
+                    return Ok(Some((FileKind::Archive, "application/zip")));
+                }
+                subtype = Some(detected);
+            }
+            legacy_pages |= name == b"index.xml" || name == b"index.xml.gz";
+            modern_pages |= name == b"Index/Document.iwa";
+            metadata |= name == b"Metadata/Properties.plist";
+            offset += 46 + name_length + extra_length + comment_length;
+            if offset > directory.len() {
+                return Ok(None);
+            }
+        }
+        if offset != directory.len() {
+            return Ok(None);
+        }
+        if subtype.is_some() {
+            return Ok(subtype);
+        }
+        if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("pages"))
+            && (legacy_pages || (modern_pages && metadata))
+        {
+            return Ok(Some((FileKind::Document, "application/vnd.apple.pages")));
+        }
+        Ok(None)
+    };
+    inspect().map_err(|error| io_to_detection(path, error))
 }
 
-/// Returns `true` if `buf` starts with OLE2 Compound Document and indicates a PPT presentation.
-fn is_ppt(buf: &[u8], path: &Path) -> bool {
-    if !buf.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
-        return false;
-    }
-    let has_ppt_marker = buf
-        .windows(10)
-        .any(|w| w == [b'P', 0, b'o', 0, b'w', 0, b'e', 0, b'r', 0]);
-    if has_ppt_marker {
-        return true;
-    }
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        e.eq_ignore_ascii_case("ppt")
-            || e.eq_ignore_ascii_case("pps")
-            || e.eq_ignore_ascii_case("pot")
-    })
+/// OLE stream-name evidence for a legacy PowerPoint presentation.
+fn is_ppt(buf: &[u8]) -> bool {
+    buf.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1")
+        && buf
+            .windows(38)
+            .any(|window| window == b"P\0o\0w\0e\0r\0P\0o\0i\0n\0t\0 \0D\0o\0c\0u\0m\0e\0n\0t\0")
 }
 
-/// Returns `true` if `buf` starts with PKZip and indicates a DOCX document.
-fn is_docx(buf: &[u8], path: &Path) -> bool {
-    if !buf.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
-        return false;
-    }
-    if buf.windows(5).any(|w| w == b"word/") {
-        return true;
-    }
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("docx"))
+/// OLE stream-name evidence for a legacy Excel workbook.
+fn is_xls(buf: &[u8]) -> bool {
+    buf.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1")
+        && (buf
+            .windows(16)
+            .any(|window| window == b"W\0o\0r\0k\0b\0o\0o\0k\0")
+            || buf.windows(10).any(|window| window == b"B\0o\0o\0k\0\0\0"))
 }
 
-/// Returns `true` if `buf` starts with PKZip and indicates an XLSX spreadsheet.
-fn is_xlsx(buf: &[u8], path: &Path) -> bool {
-    if !buf.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
-        return false;
-    }
-    if buf.windows(3).any(|w| w == b"xl/") {
-        return true;
-    }
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        e.eq_ignore_ascii_case("xlsx")
-            || e.eq_ignore_ascii_case("xlsm")
-            || e.eq_ignore_ascii_case("xltx")
-    })
+/// Content-only WebVTT signature recognition.
+fn is_vtt(buf: &[u8]) -> bool {
+    buf.starts_with(b"WEBVTT") || buf.starts_with(b"\xEF\xBB\xBFWEBVTT")
 }
 
-/// Returns `true` if `buf` starts with PKZip and indicates an ODS spreadsheet.
-fn is_ods(buf: &[u8], path: &Path) -> bool {
-    if !buf.starts_with(&[0x50, 0x4B, 0x03, 0x04]) {
-        return false;
-    }
-    if buf.windows(25).any(|w| w == b"opendocument.spreadsheet") {
-        return true;
-    }
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("ods") || e.eq_ignore_ascii_case("ots"))
-}
-
-/// Returns `true` if `buf` starts with OLE2 Compound Document and indicates an XLS spreadsheet.
-fn is_xls(buf: &[u8], path: &Path) -> bool {
-    if !buf.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
-        return false;
-    }
-    let has_book_marker = buf.windows(8).any(|w| {
-        w == [b'W', 0, b'o', 0, b'r', 0, b'k', 0] || w == [b'B', 0, b'o', 0, b'o', 0, b'k', 0]
-    });
-    if has_book_marker {
-        return true;
-    }
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("xls") || e.eq_ignore_ascii_case("xlt"))
-}
-
-/// Returns `true` if `buf` starts with WebVTT signature or path is a .vtt file.
-fn is_vtt(buf: &[u8], path: &Path) -> bool {
-    if buf.starts_with(b"WEBVTT") || buf.starts_with(b"\xEF\xBB\xBFWEBVTT") {
-        return true;
-    }
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("vtt"))
-}
-
-/// Returns `true` if `buf` contains SubRip cues (`-->`) or path is an .srt file.
-fn is_srt(buf: &[u8], path: &Path) -> bool {
-    let has_arrow = buf.windows(3).any(|w| w == b"-->");
-    if has_arrow
+/// Content-only SubRip cue recognition.
+fn is_srt(buf: &[u8]) -> bool {
+    buf.windows(3).any(|window| window == b"-->")
         && (buf.starts_with(b"1\n")
             || buf.starts_with(b"1\r\n")
             || buf.starts_with(b"\xEF\xBB\xBF1"))
-    {
-        return true;
-    }
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("srt"))
 }
 
-/// Returns `true` if `buf` starts with RAR magic bytes (v4 or v5) or path is a .rar file.
-fn is_rar(buf: &[u8], path: &Path) -> bool {
-    if buf.starts_with(b"Rar!\x1A\x07") {
-        return true;
-    }
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("rar"))
+/// Content-only RAR v4/v5 signature recognition.
+fn is_rar(buf: &[u8]) -> bool {
+    buf.starts_with(b"Rar!\x1A\x07")
 }
 
-/// Map a MIME type string to a [`FileKind`].
+/// Map only implemented input MIME types to actionable categories.
+/// Unsupported recognized content keeps its MIME but is not actionable.
 fn mime_to_kind(mime: &str) -> FileKind {
-    // Primary type is the part before the slash.
-    let primary = mime.split('/').next().unwrap_or("");
-    match primary {
-        "image" => FileKind::Image,
-        "video" => FileKind::Video,
-        "audio" => FileKind::Audio,
-        "text" => FileKind::Document,
-        _ => {
-            // Specific subtypes that don't follow the primary-type convention.
-            match mime {
-                "application/pdf" => FileKind::Pdf,
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                | "application/msword"
-                | "application/epub+zip"
-                | "application/rtf"
-                | "application/x-rtf"
-                | "application/vnd.apple.pages" => FileKind::Document,
-                "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-                | "application/vnd.openxmlformats-officedocument.presentationml.slideshow"
-                | "application/vnd.ms-powerpoint"
-                | "application/powerpoint"
-                | "application/x-mspowerpoint" => FileKind::Slide,
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                | "application/vnd.openxmlformats-officedocument.spreadsheetml.template"
-                | "application/vnd.ms-excel.sheet.macroEnabled.12"
-                | "application/vnd.oasis.opendocument.spreadsheet"
-                | "application/x-vnd.oasis.opendocument.spreadsheet"
-                | "application/vnd.ms-excel"
-                | "application/msexcel"
-                | "application/x-msexcel"
-                | "text/csv"
-                | "text/tab-separated-values" => FileKind::Spreadsheet,
-                "text/vtt"
-                | "application/x-subrip"
-                | "text/x-subrip"
-                | "application/x-srt"
-                | "text/srt" => FileKind::Subtitle,
-                // The bundled archive backend supports ZIP, TAR, and gzip/TAR.GZ.
-                // Other archive MIME types stay unknown so the wheel never
-                // advertises an extraction operation that cannot execute.
-                "application/zip"
-                | "application/x-zip-compressed"
-                | "application/gzip"
-                | "application/x-gzip"
-                | "application/x-tar"
-                | "application/vnd.rar"
-                | "application/x-rar-compressed"
-                | "application/x-rar" => FileKind::Archive,
-                _ => FileKind::Unknown,
-            }
+    match mime {
+        "application/pdf" => FileKind::Pdf,
+        "image/jpeg" | "image/png" | "image/webp" | "image/avif" | "image/tiff" | "image/bmp"
+        | "image/x-ms-bmp" | "image/svg+xml" | "image/heic" | "image/heif" => FileKind::Image,
+        // GIF decoding belongs to FFmpeg, not the configured image decoders.
+        "image/gif" => FileKind::Video,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        | "application/epub+zip"
+        | "application/rtf"
+        | "application/x-rtf"
+        | "application/vnd.apple.pages" => FileKind::Document,
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        | "application/vnd.openxmlformats-officedocument.presentationml.slideshow"
+        | "application/vnd.ms-powerpoint"
+        | "application/powerpoint"
+        | "application/x-mspowerpoint" => FileKind::Slide,
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        | "application/vnd.openxmlformats-officedocument.spreadsheetml.template"
+        | "application/vnd.ms-excel.sheet.macroEnabled.12"
+        | "application/vnd.oasis.opendocument.spreadsheet"
+        | "application/x-vnd.oasis.opendocument.spreadsheet"
+        | "application/vnd.ms-excel"
+        | "application/msexcel"
+        | "application/x-msexcel"
+        | "text/csv"
+        | "text/tab-separated-values" => FileKind::Spreadsheet,
+        "text/vtt"
+        | "application/x-subrip"
+        | "text/x-subrip"
+        | "application/x-srt"
+        | "text/srt" => FileKind::Subtitle,
+        // Do not advertise extraction for other recognized archive formats.
+        "application/zip"
+        | "application/x-zip-compressed"
+        | "application/gzip"
+        | "application/x-gzip"
+        | "application/x-tar"
+        | "application/vnd.rar"
+        | "application/x-rar-compressed"
+        | "application/x-rar" => FileKind::Archive,
+        "video/mp4" | "video/quicktime" | "video/x-matroska" | "video/webm" | "video/x-msvideo"
+        | "video/avi" | "video/msvideo" | "video/x-ms-wmv" | "video/x-ms-asf" | "video/mpeg"
+        | "video/ogg" => FileKind::Video,
+        "audio/mpeg" | "audio/mp3" | "audio/mp4" | "audio/x-m4a" | "audio/aac" | "audio/x-aac"
+        | "audio/flac" | "audio/x-flac" | "audio/ogg" | "audio/opus" | "audio/wav"
+        | "audio/x-wav" | "audio/vnd.wave" | "audio/aiff" | "audio/x-aiff" | "audio/x-ms-wma" => {
+            FileKind::Audio
         }
+        "text/plain"
+        | "text/markdown"
+        | "text/x-markdown"
+        | "text/html"
+        | "text/rtf"
+        | "application/x-rtfd"
+        | "application/x-textclipping" => FileKind::Document,
+        _ => FileKind::Unknown,
     }
 }
 
@@ -1211,19 +1353,60 @@ mod tests {
         assert_eq!(det.kind, FileKind::Audio);
         assert_eq!(det.mime, "audio/x-aiff");
     }
+    fn asf_header(streams: &[bool]) -> Vec<u8> {
+        let header: &[u8] = b"\x30\x26\xB2\x75\x8E\x66\xCF\x11\xA6\xD9\x00\xAA\x00\x62\xCE\x6C";
+        let stream: &[u8] = b"\x91\x07\xDC\xB7\xB7\xA9\xCF\x11\x8E\xE6\x00\xC0\x0C\x20\x53\x65";
+        let audio: &[u8] = b"\x40\x9E\x69\xF8\x4D\x5B\xCF\x11\xA8\xFD\x00\x80\x5F\x5C\x44\x2B";
+        let video: &[u8] = b"\xC0\xEF\x19\xBC\x4D\x5B\xCF\x11\xA8\xFD\x00\x80\x5F\x5C\x44\x2B";
+
+        let obj_size = 78u64;
+        let header_size = 30u64 + (streams.len() as u64) * obj_size;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(header);
+        buf.extend_from_slice(&header_size.to_le_bytes());
+        buf.extend_from_slice(&(streams.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&[0u8, 0u8]);
+
+        for &is_video in streams {
+            buf.extend_from_slice(stream);
+            buf.extend_from_slice(&obj_size.to_le_bytes());
+            let stream_type = if is_video { video } else { audio };
+            buf.extend_from_slice(stream_type);
+            buf.resize(buf.len() + 38, 0);
+        }
+        buf
+    }
 
     #[test]
-    fn detect_wma_by_content() {
+    fn asf_stream_types_override_misleading_extensions() {
         let dir = TempDir::new().unwrap();
-        let mut asf_bytes = vec![0u8; 32];
-        asf_bytes[0..16].copy_from_slice(&[
-            0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
-            0xCE, 0x6C,
-        ]);
-        let p = write_file(dir.path(), "song.dat", &asf_bytes);
-        let det = detect_file(&p).unwrap();
-        assert_eq!(det.kind, FileKind::Audio);
-        assert_eq!(det.mime, "audio/x-ms-wma");
+        for (name, streams, expected_kind, expected_mime) in [
+            ("audio.wmv", vec![false], FileKind::Audio, "audio/x-ms-wma"),
+            ("video.wma", vec![true], FileKind::Video, "video/x-ms-wmv"),
+            (
+                "both.wma",
+                vec![false, true],
+                FileKind::Video,
+                "video/x-ms-wmv",
+            ),
+        ] {
+            let p = write_file(dir.path(), name, &asf_header(&streams));
+            let detected = detect_file(&p).unwrap();
+            assert_eq!(detected.kind, expected_kind);
+            assert_eq!(detected.mime, expected_mime);
+        }
+    }
+
+    #[test]
+    fn shared_or_truncated_asf_header_is_not_proof_of_audio() {
+        let dir = TempDir::new().unwrap();
+        let complete = asf_header(&[false, true]);
+        for (index, bytes) in [&complete[..16], &complete[..108]].into_iter().enumerate() {
+            let p = write_file(dir.path(), &format!("unknown{index}.wma"), bytes);
+            let detected = detect_file(&p).unwrap();
+            assert_eq!(detected.kind, FileKind::Unknown);
+            assert_eq!(detected.mime, "application/vnd.ms-asf");
+        }
     }
 
     #[test]
@@ -1236,5 +1419,138 @@ mod tests {
         let det = detect_file(&p).unwrap();
         assert_eq!(det.kind, FileKind::Video);
         assert_eq!(det.mime, "video/x-msvideo");
+    }
+
+    #[test]
+    fn subtitle_and_archive_extensions_never_override_known_content() {
+        let dir = TempDir::new().unwrap();
+        for extension in ["srt", "vtt", "rar", "pages", "pptx", "xlsx"] {
+            let path = write_file(dir.path(), &format!("document.{extension}"), b"%PDF-1.7\n");
+            let detected = detect_file(&path).unwrap();
+            assert_eq!(detected.kind, FileKind::Pdf, "{extension}");
+            assert_eq!(detected.mime, "application/pdf");
+        }
+    }
+
+    #[test]
+    fn recognized_unsupported_inputs_keep_mime_without_actions() {
+        let dir = TempDir::new().unwrap();
+        // Photoshop signature is recognized by infer but no PSD decoder exists.
+        let mut psd = [0u8; 32];
+        psd[..6].copy_from_slice(b"8BPS\0\x01");
+        let path = write_file(dir.path(), "renamed.png", &psd);
+        let detected = detect_file(&path).unwrap();
+        assert_eq!(detected.mime, "image/vnd.adobe.photoshop");
+        assert_eq!(detected.kind, FileKind::Unknown);
+        for mime in [
+            "application/msword",
+            "image/x-icon",
+            "text/css",
+            "text/javascript",
+            "video/x-unimplemented",
+            "audio/x-unimplemented",
+        ] {
+            assert_eq!(mime_to_kind(mime), FileKind::Unknown, "{mime}");
+        }
+    }
+
+    /// Build stored ZIP members and their central directory, including CRC32.
+    fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut output = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let mut crc = !0u32;
+            for &byte in data {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
+                }
+            }
+            let crc = !crc;
+            let offset = output.len() as u32;
+            let mut header = [0u8; 30];
+            header[..4].copy_from_slice(b"PK\x03\x04");
+            header[4..6].copy_from_slice(&20u16.to_le_bytes());
+            header[14..18].copy_from_slice(&crc.to_le_bytes());
+            header[18..22].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            header[22..26].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            header[26..28].copy_from_slice(&(name.len() as u16).to_le_bytes());
+            output.extend_from_slice(&header);
+            output.extend_from_slice(name.as_bytes());
+            output.extend_from_slice(data);
+            let mut header = [0u8; 46];
+            header[..4].copy_from_slice(b"PK\x01\x02");
+            header[4..6].copy_from_slice(&20u16.to_le_bytes());
+            header[6..8].copy_from_slice(&20u16.to_le_bytes());
+            header[16..20].copy_from_slice(&crc.to_le_bytes());
+            header[20..24].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            header[24..28].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            header[28..30].copy_from_slice(&(name.len() as u16).to_le_bytes());
+            header[42..46].copy_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(&header);
+            central.extend_from_slice(name.as_bytes());
+        }
+        let offset = output.len() as u32;
+        output.extend_from_slice(&central);
+        let mut end = [0u8; 22];
+        end[..4].copy_from_slice(b"PK\x05\x06");
+        end[8..10].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+        end[10..12].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+        end[12..16].copy_from_slice(&(central.len() as u32).to_le_bytes());
+        end[16..20].copy_from_slice(&offset.to_le_bytes());
+        output.extend_from_slice(&end);
+        output
+    }
+
+    #[test]
+    fn pages_detection_uses_real_container_members_not_renamed_text_zip() {
+        let dir = TempDir::new().unwrap();
+        let padding = vec![0u8; SNIFF_LIMIT * 2];
+        for entries in [
+            vec![("index.xml", b"<sl:document/>".as_slice())],
+            vec![
+                ("preview.jpg", padding.as_slice()),
+                ("index.xml.gz", b"gzip"),
+            ],
+            vec![
+                ("preview.jpg", padding.as_slice()),
+                ("Index/Document.iwa", b"iwa"),
+                ("Metadata/Properties.plist", b"plist"),
+            ],
+        ] {
+            let path = write_file(dir.path(), "real.pages", &stored_zip(&entries));
+            let detected = detect_file(&path).unwrap();
+            assert_eq!(detected.kind, FileKind::Document);
+            assert_eq!(detected.mime, "application/vnd.apple.pages");
+        }
+        for entries in [
+            vec![
+                ("Document.txt", b"not a Pages document".as_slice()),
+                ("Metadata/Properties.plist", b"plist"),
+            ],
+            vec![("ordinary.txt", b"text".as_slice())],
+        ] {
+            let path = write_file(dir.path(), "impostor.pages", &stored_zip(&entries));
+            assert_eq!(detect_file(&path).unwrap().kind, FileKind::Archive);
+        }
+    }
+
+    #[test]
+    fn office_container_subtypes_win_over_pages_extension() {
+        let dir = TempDir::new().unwrap();
+        for (name, kind) in [
+            ("word/document.xml", FileKind::Document),
+            ("ppt/presentation.xml", FileKind::Slide),
+            ("xl/workbook.xml", FileKind::Spreadsheet),
+        ] {
+            let path = write_file(
+                dir.path(),
+                "renamed.pages",
+                &stored_zip(&[(name, b"<xml/>")]),
+            );
+            let detected = detect_file(&path).unwrap();
+            assert_eq!(detected.kind, kind);
+            assert_ne!(detected.mime, "application/vnd.apple.pages");
+        }
     }
 }

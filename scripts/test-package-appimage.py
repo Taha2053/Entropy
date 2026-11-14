@@ -67,10 +67,23 @@ def create_minimal_manifest(engines_dir: Path, lib_dir: Path) -> dict:
         "libraries": [],
     }
 
+    resources = {}
+    for relative in (
+        "share/ghostscript/Resource/Init/gs_init.ps",
+        "share/ghostscript/Resource/Font/fixture",
+        "share/ghostscript/iccprofiles/default_rgb.icc",
+    ):
+        resource = engines_dir.parent / relative
+        resource.parent.mkdir(parents=True, exist_ok=True)
+        resource.write_bytes(b"fixture resource\n")
+        resource.chmod(0o644)
+        resources[relative] = {"sha256": packager.compute_sha256(resource)}
+
     return {
         "schema_version": 1,
         "engines": engines_data,
         "libraries": {},
+        "resources": resources,
     }
 
 
@@ -95,10 +108,186 @@ def create_mock_staged_root(root_dir: Path) -> Path:
         f.write("License test content\n")
     os.chmod(lic_file, 0o644)
 
+    secure_fixture_tree(root_dir)
     return root_dir
 
 
+def secure_fixture_tree(root: Path) -> None:
+    """Give every fixture directory, including the root, mode 0755 regardless of the host umask."""
+    root.chmod(0o755)
+    for directory, _, _ in os.walk(root):
+        os.chmod(directory, 0o755)
+
+
+def add_office_runtime(root: Path) -> dict:
+    """Add the complete private office fixture, including nested native helpers."""
+    manifest_path = root / "share/entropy/engine-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    native = Path("/bin/true").read_bytes()
+    for relative, executable in (
+        ("engines/libreoffice/program/soffice.bin", True),
+        ("engines/libreoffice/program/helpers/native-helper", True),
+        ("engines/libreoffice/program/libfixture.so", False),
+    ):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(native)
+        path.chmod(0o755 if executable else 0o644)
+        entry = {"sha256": packager.compute_sha256(path)}
+        if relative.endswith("/soffice.bin"):
+            manifest["engines"]["libreoffice"] = {
+                **entry, "path": relative, "executable": True, "libraries": [],
+            }
+        else:
+            manifest["libraries"][relative] = entry
+    for relative in (
+        "engines/libreoffice/program/fundamentalrc",
+        "engines/libreoffice/program/unorc",
+        "engines/libreoffice/program/bootstraprc",
+        "engines/libreoffice/program/sofficerc",
+        "engines/libreoffice/program/services.rdb",
+        "engines/libreoffice/program/types.rdb",
+        "engines/libreoffice/share/registry/main.xcd",
+        "share/entropy/fonts/fonts.conf",
+        "share/entropy/fonts/NotoSansCJK-Regular.ttc",
+    ):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"private office fixture\n")
+        path.chmod(0o644)
+        manifest["resources"][relative] = {"sha256": packager.compute_sha256(path)}
+    manifest_path.write_text(json.dumps(manifest))
+    secure_fixture_tree(root)
+    return manifest
+
+
 class TestPackageAppImage(unittest.TestCase):
+    def test_apprun_prefers_engine_libraries_and_restricts_heif_plugins(self) -> None:
+        appdir = self.tmp_path / "AppDir"
+        binary = appdir / "usr/bin/entropy"
+        binary.parent.mkdir(parents=True)
+        binary.write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$LD_LIBRARY_PATH\" \"$LIBHEIF_PLUGIN_PATH\"\n"
+        )
+        binary.chmod(0o755)
+        loaders = appdir / "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders"
+        loaders.mkdir(parents=True)
+        launcher = Path(__file__).resolve().parents[1] / "packaging/appimage/AppRun"
+        result = subprocess.run(
+            ["/bin/sh", str(launcher)], check=True, text=True, capture_output=True,
+            env={**os.environ, "APPDIR": str(appdir), "LD_LIBRARY_PATH": "/untrusted",
+                 "LIBHEIF_PLUGIN_PATH": "/untrusted"},
+        )
+        libraries, plugins = result.stdout.splitlines()
+        self.assertEqual(libraries.split(":")[0], str(appdir / "usr/lib/engine-libraries"))
+        self.assertNotIn("/untrusted", libraries)
+        self.assertEqual(plugins, str(appdir / "usr/lib/heif/plugins"))
+
+    def test_manifest_resource_integrity_and_private_inventory(self) -> None:
+        appdir = self.tmp_path / "AppDir"
+        create_mock_staged_root(appdir / "usr")
+        packager.validate_manifest_and_engines(appdir)
+        resource = appdir / "usr/share/ghostscript/Resource/Init/gs_init.ps"
+        original = resource.read_bytes()
+        resource.write_bytes(b"tampered")
+        with self.assertRaisesRegex(PackagingError, "SHA-256 mismatch"):
+            packager.validate_manifest_and_engines(appdir)
+        resource.write_bytes(original)
+        for relative in ("lib/engine-libraries/unlisted.so", "lib/heif/plugins/unlisted.so",
+                         "share/ghostscript/Resource/unlisted",
+                         "engines/libreoffice/share/unlisted", "share/entropy/fonts/unlisted"):
+            candidate = appdir / "usr" / relative
+            candidate.parent.mkdir(parents=True, exist_ok=True)
+            candidate.write_bytes(b"unverified")
+            candidate.chmod(0o644)
+            secure_fixture_tree(appdir / "usr")
+            with self.assertRaisesRegex(PackagingError, "Unlisted or unsafe"):
+                packager.validate_manifest_and_engines(appdir)
+            candidate.unlink()
+
+    def test_large_office_manifest_uses_runtime_eight_mib_limit(self) -> None:
+        appdir = self.tmp_path / "AppDir"
+        create_mock_staged_root(appdir / "usr")
+        manifest = add_office_runtime(appdir / "usr")
+        manifest_path = appdir / "usr/share/entropy/engine-manifest.json"
+        manifest["provenance"] = "x" * (1024 * 1024)
+        manifest_path.write_text(json.dumps(manifest))
+        packager.validate_manifest_and_engines(appdir)
+        manifest_path.write_text(" " * (8 * 1024 * 1024 + 1))
+        with self.assertRaisesRegex(PackagingError, "exceeds the 8 MiB"):
+            packager.validate_manifest_and_engines(appdir)
+
+    def test_office_inventory_requires_bootstrap_registry_and_private_fonts(self) -> None:
+        for missing in (
+            "engines/libreoffice/program/fundamentalrc",
+            "engines/libreoffice/program/unorc",
+            "engines/libreoffice/program/bootstraprc",
+            "engines/libreoffice/program/sofficerc",
+            "engines/libreoffice/program/services.rdb",
+            "engines/libreoffice/program/types.rdb",
+            "engines/libreoffice/share/registry/main.xcd",
+            "share/entropy/fonts/fonts.conf",
+            "share/entropy/fonts/NotoSansCJK-Regular.ttc",
+        ):
+            with self.subTest(missing=missing):
+                appdir = self.tmp_path / Path(missing).name
+                create_mock_staged_root(appdir / "usr")
+                manifest = add_office_runtime(appdir / "usr")
+                packager.validate_manifest_and_engines(appdir)
+                del manifest["resources"][missing]
+                (appdir / "usr" / missing).unlink()
+                (appdir / "usr/share/entropy/engine-manifest.json").write_text(json.dumps(manifest))
+                with self.assertRaisesRegex(PackagingError, "LibreOffice runtime resource inventory is incomplete"):
+                    packager.validate_manifest_and_engines(appdir)
+
+    def test_resource_prefixes_cannot_escape_or_disguise_native_code(self) -> None:
+        for relative in (
+            "engines/libreoffice-evil/settings",
+            "share/entropy/fonts-evil/font",
+            "share/ghostscript-evil/config",
+            "engines/libreoffice/../../bin/other",
+            "share/entropy/fonts/./font",
+            "engines/libreoffice/program/disguised",
+        ):
+            with self.subTest(relative=relative):
+                appdir = self.tmp_path / str(len(list(self.tmp_path.iterdir())))
+                create_mock_staged_root(appdir / "usr")
+                path = appdir / "usr" / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"\x7fELFnative" if relative.endswith("disguised") else b"resource")
+                path.chmod(0o644)
+                secure_fixture_tree(appdir / "usr")
+                manifest_path = appdir / "usr/share/entropy/engine-manifest.json"
+                manifest = json.loads(manifest_path.read_text())
+                manifest["resources"][relative] = {"sha256": packager.compute_sha256(path)}
+                manifest_path.write_text(json.dumps(manifest))
+                with self.assertRaises(PackagingError):
+                    packager.validate_manifest_and_engines(appdir)
+
+    def test_office_resources_reject_tampering_links_and_writable_ancestors(self) -> None:
+        appdir = self.tmp_path / "AppDir"
+        create_mock_staged_root(appdir / "usr")
+        add_office_runtime(appdir / "usr")
+        resource = appdir / "usr/engines/libreoffice/program/fundamentalrc"
+        original = resource.read_bytes()
+        resource.write_bytes(b"tampered")
+        with self.assertRaisesRegex(PackagingError, "SHA-256 mismatch"):
+            packager.validate_manifest_and_engines(appdir)
+        resource.unlink()
+        outside = self.tmp_path / "outside"
+        outside.write_bytes(original)
+        resource.symlink_to(outside)
+        with self.assertRaisesRegex(PackagingError, "Symlink"):
+            packager.validate_manifest_and_engines(appdir)
+        resource.unlink()
+        resource.write_bytes(original)
+        resource.chmod(0o644)
+        resource.parent.chmod(0o777)
+        with self.assertRaisesRegex(PackagingError, "writable by group/world"):
+            packager.validate_manifest_and_engines(appdir)
+        resource.parent.chmod(0o755)
+        packager.validate_manifest_and_engines(appdir)
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="test-entropy-pkg-")
         self.tmp_path = Path(self.tmp.name)
@@ -158,6 +347,8 @@ class TestPackageAppImage(unittest.TestCase):
         }
         with open(manifest_dir / "engine-manifest.json", "w") as f:
             json.dump(bad_manifest, f)
+        os.chmod(manifest_dir / "engine-manifest.json", 0o644)
+        secure_fixture_tree(appdir)
 
         with self.assertRaises(PackagingError) as ctx:
             packager.validate_manifest_and_engines(appdir)
@@ -269,6 +460,9 @@ class TestPackageAppImage(unittest.TestCase):
     def test_deterministic_layout_and_permissions(self) -> None:
         """Full mock build verifies deterministic layout, regular file .DirIcon, and safe permissions."""
         staged_root = create_mock_staged_root(self.tmp_path / "staged")
+        office_manifest = add_office_runtime(staged_root)
+        # The manifest, not the staged mode or a filename heuristic, makes the nested engine executable.
+        (staged_root / "engines/libreoffice/program/soffice.bin").chmod(0o644)
 
         # Mock binary
         bin_dir = self.tmp_path / "bin"
@@ -343,6 +537,21 @@ class TestPackageAppImage(unittest.TestCase):
 
         # Timestamp check
         self.assertEqual(int(diricon.stat().st_mtime), 1700000000)
+        for relative, mode in (
+            ("engines/libreoffice/program/soffice.bin", 0o755),
+            ("engines/libreoffice/program/helpers/native-helper", 0o755),
+            ("engines/libreoffice/program/libfixture.so", 0o644),
+            ("engines/libreoffice/program/fundamentalrc", 0o644),
+            ("share/entropy/fonts/NotoSansCJK-Regular.ttc", 0o644),
+        ):
+            packaged = appdir / "usr" / relative
+            self.assertEqual(stat.S_IMODE(packaged.stat().st_mode), mode)
+            self.assertEqual(packaged.read_bytes(), (staged_root / relative).read_bytes())
+            self.assertEqual(int(packaged.stat().st_mtime), 1700000000)
+        self.assertEqual(
+            packager.validate_manifest_and_engines(appdir)["resources"],
+            office_manifest["resources"],
+        )
 
     def test_transactional_rollback_on_failure(self) -> None:
         """Verify that failure during packaging cleans up without creating or modifying final AppDir."""
@@ -402,6 +611,53 @@ class TestPackageAppImage(unittest.TestCase):
         os.chmod(apprun, 0o755)
 
         packager.validate_offline_smoke(appdir, smoke_engines=True)
+
+    def test_offline_smoke_uses_engine_specific_flags_and_runtime_environment(self) -> None:
+        appdir = self.tmp_path / "AppDir"
+        create_mock_staged_root(appdir / "usr")
+        usr = appdir.resolve() / "usr"
+        manifest_path = appdir / "usr/share/entropy/engine-manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["libraries"]["lib/engine-libraries/libfixture.so.1"] = {}
+        expected_flags = {
+            "ffmpeg": "-version", "ffprobe": "-version", "qpdf": "--version",
+            "ghostscript": "--version", "jpegtran": "-version",
+            "heif-dec": "-v", "heif-enc": "-v", "bsdtar": "--version",
+            "libreoffice": "--version",
+        }
+        for kind, flag in expected_flags.items():
+            relative = (f"engines/{kind}" if kind != "libreoffice"
+                        else "engines/libreoffice/program/soffice.bin")
+            path = appdir / "usr" / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            checks = (
+                f'[ "$LD_LIBRARY_PATH" = "{usr / "lib/engine-libraries"}" ] || exit 12\n'
+                f'[ "$LIBHEIF_PLUGIN_PATH" = "{usr / "lib/heif/plugins"}" ] || exit 13\n'
+            )
+            if kind == "libreoffice":
+                checks += (
+                    f'[ "$URE_BOOTSTRAP" = "vnd.sun.star.pathname:{usr / "engines/libreoffice/program/fundamentalrc"}" ] || exit 21\n'
+                    '[ "$SAL_USE_VCLPLUGIN" = "svp" ] || exit 22\n'
+                    f'[ "$FONTCONFIG_FILE" = "{usr / "share/entropy/fonts/fonts.conf"}" ] || exit 23\n'
+                )
+            else:
+                # Office bootstrap must not leak into other engines.
+                checks += '[ -z "${URE_BOOTSTRAP+x}${FONTCONFIG_FILE+x}" ] || exit 24\n'
+            if kind == "ghostscript":
+                checks += f'[ "$GS_FONTPATH" = "{usr / "share/ghostscript/Resource/Font"}" ] || exit 25\n'
+            path.write_text(
+                f'#!/bin/sh\n[ "$#" = 1 ] && [ "$1" = "{flag}" ] || exit 10\n'
+                '[ "$PATH" = "" ] || exit 11\n' + checks + "exit 0\n"
+            )
+            path.chmod(0o755)
+            manifest["engines"][kind] = {"path": relative, "executable": True}
+        manifest_path.write_text(json.dumps(manifest))
+        (appdir / "AppRun").write_text("#!/bin/sh\nexit 0\n")
+        (appdir / "AppRun").chmod(0o755)
+        packager.validate_offline_smoke(appdir)
+        (appdir / "usr/engines/heif-enc").write_text("#!/bin/sh\nexit 17\n")
+        with self.assertRaisesRegex(PackagingError, "heif-enc.*failed execution"):
+            packager.validate_offline_smoke(appdir)
 
     def test_appimagetool_reproducible_call(self) -> None:
         """Verify appimagetool is invoked with SOURCE_DATE_EPOCH and --no-appstream."""
@@ -482,6 +738,27 @@ exit 0
                 packager.validate_rpaths_and_closure(appdir, packager.DEFAULT_EXCLUDED_DEPENDENCIES)
             self.assertIn("unsafe hardcoded external RPATH", str(ctx.exception))
 
+    def test_validate_rpaths_closure_resolves_only_private_origin_paths(self) -> None:
+        """An office dependency resolves through a private $ORIGIN path, never one escaping the AppDir."""
+        from unittest.mock import patch
+        appdir = self.tmp_path / "AppDir"
+        library = appdir / "usr/lib/engine-libraries/libbridge.so.1"
+        library.parent.mkdir(parents=True)
+        library.write_bytes(b"\x7fELFfake")
+        program = appdir / "usr/engines/libreoffice/program"
+        program.mkdir(parents=True)
+        (program / "libuno_sal.so.3").write_bytes(b"not consulted as ELF")
+        outside = self.tmp_path / "outside"
+        outside.mkdir()
+        (outside / "libhost.so.1").write_bytes(b"host library")
+        private = (["libuno_sal.so.3"], ["$ORIGIN", "$ORIGIN/../../engines/libreoffice/program"])
+        with patch.object(packager, "get_elf_needed_and_rpaths", return_value=private):
+            packager.validate_rpaths_and_closure(appdir, packager.DEFAULT_EXCLUDED_DEPENDENCIES)
+        escaping = (["libhost.so.1"], ["$ORIGIN/../../../../outside"])
+        with patch.object(packager, "get_elf_needed_and_rpaths", return_value=escaping):
+            with self.assertRaisesRegex(PackagingError, "Unresolved library dependency 'libhost.so.1'"):
+                packager.validate_rpaths_and_closure(appdir, packager.DEFAULT_EXCLUDED_DEPENDENCIES)
+
     def test_no_engine_path_discovery(self) -> None:
         """Verify that engines are never discovered from PATH or downloaded if staged dir missing."""
         mock_bin = self.tmp_path / "entropy"
@@ -500,6 +777,133 @@ exit 0
             )
         self.assertIn("does not exist", str(ctx.exception))
 
+
+    def test_rejects_unsafe_staged_entries_before_copying(self) -> None:
+        cases = (
+            "root-link", "engines-link", "lib-link", "share-link",
+            "directory-link", "file-link", "dangling-link", "fifo", "top-level-file",
+        )
+        for kind in cases:
+            with self.subTest(kind=kind):
+                root = self.tmp_path / kind
+                staged = create_mock_staged_root(root / "staged")
+                binary = root / "entropy"
+                binary.write_text("#!/bin/sh\nexit 0\n")
+                binary.chmod(0o755)
+                secret = root / "secret"
+                secret.write_bytes(b"private bytes must not enter the package\n")
+                secret.chmod(0o600)
+                if kind == "root-link":
+                    alias = root / "staged-alias"
+                    alias.symlink_to(staged, target_is_directory=True)
+                    staged = alias
+                elif kind in ("engines-link", "lib-link", "share-link"):
+                    name = kind.removesuffix("-link")
+                    original = staged / name
+                    outside = root / name
+                    original.rename(outside)
+                    original.symlink_to(outside, target_is_directory=True)
+                elif kind == "directory-link":
+                    original = staged / "share/licenses/entropy"
+                    outside = root / "licenses"
+                    original.rename(outside)
+                    original.symlink_to(outside, target_is_directory=True)
+                elif kind == "top-level-file":
+                    shutil.rmtree(staged / "lib")
+                    (staged / "lib").write_bytes(b"not a directory")
+                else:
+                    entry = staged / "share/licenses/notice"
+                    if kind == "fifo":
+                        os.mkfifo(entry)
+                    else:
+                        entry.symlink_to(secret if kind == "file-link" else root / "missing")
+                output = root / "dist"
+                with self.assertRaises(PackagingError):
+                    packager.build_appdir(binary, staged, output, skip_smoke=True)
+                self.assertFalse(output.exists())
+                self.assertEqual(secret.read_bytes(), b"private bytes must not enter the package\n")
+                self.assertEqual(stat.S_IMODE(secret.stat().st_mode), 0o600)
+
+    def test_appimage_publication_refuses_destination_created_during_validation(self) -> None:
+        from unittest.mock import patch
+
+        for kind in ("file", "symlink", "dangling", "directory"):
+            with self.subTest(kind=kind):
+                root = self.tmp_path / kind
+                root.mkdir()
+                appdir = root / "Entropy.AppDir"
+                appdir.mkdir()
+                tool = root / "appimagetool"
+                tool.write_text("#!/bin/sh\nexit 0\n")
+                tool.chmod(0o755)
+                output = root / "Entropy.AppImage"
+                target = root / "existing-artifact"
+                target.write_bytes(b"existing publication\n")
+                temporary = output.with_name(f".{output.name}.tmp-{os.getpid()}")
+
+                def generate_or_validate(argv, **kwargs):
+                    if argv[0] == str(tool):
+                        Path(argv[-1]).write_bytes(b"new AppImage\n")
+                    elif kind == "file":
+                        output.write_bytes(b"concurrent artifact\n")
+                    elif kind == "symlink":
+                        output.symlink_to(target)
+                    elif kind == "dangling":
+                        output.symlink_to(root / "missing")
+                    else:
+                        output.mkdir()
+                        (output / "keep").write_bytes(b"keep directory\n")
+                    return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+                with patch.object(packager.subprocess, "run", side_effect=generate_or_validate):
+                    with self.assertRaisesRegex(PackagingError, "AppImage output already exists"):
+                        packager.create_appimage(appdir, output, tool, 1700000000)
+                if kind == "file":
+                    self.assertEqual(output.read_bytes(), b"concurrent artifact\n")
+                elif kind in ("symlink", "dangling"):
+                    self.assertTrue(output.is_symlink())
+                    self.assertEqual(os.readlink(output), str(target if kind == "symlink" else root / "missing"))
+                else:
+                    self.assertEqual((output / "keep").read_bytes(), b"keep directory\n")
+                self.assertEqual(target.read_bytes(), b"existing publication\n")
+                self.assertFalse(os.path.lexists(temporary))
+
+    def test_appimage_publication_preserves_preexisting_dangling_link(self) -> None:
+        from unittest.mock import patch
+
+        tool = self.tmp_path / "appimagetool"
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+        output = self.tmp_path / "Entropy.AppImage"
+        target = self.tmp_path / "missing"
+        output.symlink_to(target)
+        with patch.object(packager.subprocess, "run") as run:
+            with self.assertRaisesRegex(PackagingError, "AppImage output already exists"):
+                packager.create_appimage(self.tmp_path, output, tool, 1700000000)
+        run.assert_not_called()
+        self.assertTrue(output.is_symlink())
+        self.assertEqual(os.readlink(output), str(target))
+
+    def test_appimage_publication_publishes_complete_executable_and_removes_temporary(self) -> None:
+        from unittest.mock import patch
+
+        tool = self.tmp_path / "appimagetool"
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+        output = self.tmp_path / "Entropy.AppImage"
+        temporary = output.with_name(f".{output.name}.tmp-{os.getpid()}")
+
+        def generate_or_validate(argv, **kwargs):
+            if argv[0] == str(tool):
+                Path(argv[-1]).write_bytes(b"complete AppImage\n")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        with patch.object(packager.subprocess, "run", side_effect=generate_or_validate):
+            result = packager.create_appimage(self.tmp_path, output, tool, 1700000000)
+        self.assertEqual(result, output)
+        self.assertEqual(output.read_bytes(), b"complete AppImage\n")
+        self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o755)
+        self.assertFalse(os.path.lexists(temporary))
 
     def test_dolphin_and_nautilus_integration_artifacts_and_permissions(self) -> None:
         """Verify that Dolphin service menus and Nautilus scripts are packaged into standard usr/share locations."""
