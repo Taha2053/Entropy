@@ -53,6 +53,13 @@ MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 OFFICE_PREFIX = "engines/libreoffice"
 OFFICE_PROGRAM = f"{OFFICE_PREFIX}/program"
 FONT_SUFFIXES = (".ttf", ".ttc", ".otf", ".otc", ".woff", ".woff2", ".pfa", ".pfb")
+# Modules loaded with dlopen() by a staged library, invisible to ldd. Each is resolved from the
+# directory holding the triggering library's reviewed source and staged with its own closure.
+# Found by tracing LibreOffice PDF export with LD_DEBUG=files in a clean Ubuntu container:
+# NSS (pulled by libmergedlo) dlopens its softoken, which dlopens freebl.
+DLOPEN_COMPANIONS = {
+    "libnss3.so": ("libsoftokn3.so", "libfreeblpriv3.so"),
+}
 
 # Documented Ubuntu requirements: glibc, dynamic loader, and kernel runtime libraries.
 DEFAULT_EXCLUDED_DEPENDENCIES = {
@@ -542,6 +549,7 @@ def stage_engines(
     explicit_libraries: Optional[Dict[str, Path]] = None,
     libreoffice_root: Optional[Path] = None,
     office_fonts_dir: Optional[Path] = None,
+    liblangtag_data_dir: Optional[Path] = None,
     patchelf_path: Optional[Path] = None,
     libreoffice_resource_sources: Optional[List[Path]] = None,
     component_metadata: Optional[Dict[str, Dict]] = None,
@@ -696,6 +704,17 @@ def stage_engines(
                     companion_libraries[destination] = (soname, source)
                 required.add(destination)
                 pending.append(source)
+                for module in DLOPEN_COMPANIONS.get(soname, ()):
+                    module_destination = f"lib/engine-libraries/{module}"
+                    if module_destination in companion_libraries:
+                        continue
+                    module_source = validated_target(source.parent / module, f"dlopen module {module} of {soname}")
+                    if not is_elf_file(module_source):
+                        raise StageError(f"dlopen module '{module_source}' of '{soname}' is not ELF")
+                    register_destination(module_destination, module_source)
+                    companion_libraries[module_destination] = (module, module_source)
+                    required.add(module_destination)
+                    pending.append(module_source)
         return sorted(required)
 
     for soname, source in (explicit_libraries or {}).items():
@@ -738,6 +757,23 @@ def stage_engines(
             required + [destination for _, destination, native in libreoffice_files
                         if native and destination != DEFAULT_ENGINE_CONFIG["libreoffice"]["dest_rel"]]
         ))
+        # liblangtag reads its subtag registry from a compiled-in host path unless LibreOffice
+        # points it at $BRAND_BASE_DIR/share/liblangtag, which it does when that directory exists.
+        if any(Path(name).name.startswith("liblangtag.so") for name in required):
+            if not liblangtag_data_dir:
+                raise StageError("LibreOffice links liblangtag; supply its data with --liblangtag-data")
+            langtag_tree, langtag_directories = office_files(liblangtag_data_dir, [])
+            if not any(relative == Path("language-subtag-registry.xml") for _, relative in langtag_tree):
+                raise StageError("liblangtag data lacks language-subtag-registry.xml")
+            langtag_prefix = "engines/libreoffice/share/liblangtag"
+            directories_to_create.append(langtag_prefix)
+            directories_to_create.extend(f"{langtag_prefix}/{relative}" for relative in langtag_directories)
+            for source, relative in langtag_tree:
+                if is_elf_file(source):
+                    raise StageError(f"liblangtag data contains native code: '{source}'")
+                destination = f"{langtag_prefix}/{relative}"
+                register_destination(destination, source)
+                libreoffice_files.append((source, destination, False))
 
     def private_rpath(relative: str) -> str:
         parent = Path(relative).parent
@@ -1075,6 +1111,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--libarchive", help="Absolute path to private libarchive.so shared library.")
     parser.add_argument("--libreoffice-root", help="Absolute path to LibreOffice runtime root.")
     parser.add_argument("--office-fonts", help="Absolute path to directory containing Noto fonts for office rendering.")
+    parser.add_argument("--liblangtag-data", help="Absolute path to liblangtag data (language-subtag-registry.xml) "
+                                                  "for LibreOffice; staged under engines/libreoffice/share/liblangtag.")
     parser.add_argument("--patchelf", help="Absolute path to patchelf utility binary.")
     parser.add_argument("--libreoffice-resource-source", action="append", default=[], metavar="PATH",
                         help="Explicit reviewed file/directory permitted as an external office link/configuration source.")
@@ -1271,6 +1309,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         office_fonts_dir = None
         if args.office_fonts:
             office_fonts_dir = validate_input_path(args.office_fonts, "Office fonts directory", allow_dir=True)
+        liblangtag_data_dir = None
+        if args.liblangtag_data:
+            liblangtag_data_dir = validate_input_path(args.liblangtag_data, "liblangtag data directory", allow_dir=True)
 
         component_metadata = {}
         if args.component_metadata:
@@ -1302,6 +1343,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             explicit_libraries=explicit_libraries,
             libreoffice_root=libreoffice_root,
             office_fonts_dir=office_fonts_dir,
+            liblangtag_data_dir=liblangtag_data_dir,
             patchelf_path=patchelf_path,
             libreoffice_resource_sources=[Path(path) for path in args.libreoffice_resource_source],
             component_metadata=component_metadata,

@@ -334,10 +334,35 @@ def _publish_cli_link(path: Path, launcher: Path, replace: bool, suffix: str) ->
         os.replace(temporary, path)
 
 
+def _ensure_trusted_parent(directory: Path) -> None:
+    """Create missing directories 0755 regardless of umask and reject ancestors the runtime
+    bundle check refuses (group/world-writable without sticky bit, setuid/setgid, foreign owner)."""
+    missing = [path for path in (directory, *directory.parents) if not os.path.lexists(path)]
+    existing = directory.parents[len(missing) - 1] if missing else directory
+    for path in (existing, *existing.parents):
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise InstallError(f"Install path ancestor is not a real directory: {path}")
+        mode = stat.S_IMODE(info.st_mode)
+        if (
+            info.st_uid not in (0, os.geteuid())
+            or (mode & 0o022 and not mode & stat.S_ISVTX)
+            or mode & 0o6000
+        ):
+            raise InstallError(
+                f"Install path ancestor {path} (mode {mode:o}) is writable by other users or "
+                "not owned by you or root; Entropy refuses to load engines beneath it. "
+                "Fix it (e.g. chmod go-w) or choose --install-root elsewhere."
+            )
+    for path in reversed(missing):
+        path.mkdir(mode=0o755)
+        os.chmod(path, 0o755)
+
+
 def _copy_and_publish_appdir(
     source: Path, destination: Path, replace: bool, suffix: str
 ) -> Path | None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_trusted_parent(destination.parent)
     if destination.exists():
         if destination.is_symlink() or not destination.is_dir():
             raise InstallError(f"Refusing to replace non-directory install path: {destination}")

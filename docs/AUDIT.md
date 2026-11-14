@@ -1,11 +1,23 @@
-# Solution audit and repair plan — in progress
+# Solution audit and repair plan — complete
 
 ## Scope and status
 
 Code-only review of the existing three-crate solution, processing formats, desktop
 integration, and packaging. No screenshots were taken. Format support must not
 be removed to conceal defects. Findings below are source-reviewed unless an
-actual runtime result is explicitly stated. The solution is **not release-ready**.
+actual runtime result is explicitly stated.
+
+**Final status.** Every finding below is repaired. Gates: `cargo fmt --check`,
+locked workspace check, Clippy with warnings denied, workspace tests (core 167,
+engine 271, app 138; real-bundle RAR suite 7/7), packaging 33, installer and
+engine-fetch suites. Runtime proof on a real private bundle: image/media matrix
+(362 jobs), document/office/subtitle/PDF matrix (93 jobs), RAR4/RAR5 upstream
+fixtures byte-identical to an independent decoder, GTK daemon/settings/history/
+wheel/organizer under Xvfb, and the packaged AppDir in a clean Ubuntu 24.04
+container with networking disabled (no host engines present). Source hashes were
+unchanged in every run. Known limits: no AppImage (appimagetool absent), live
+KDE Plasma and Bluetooth transfer need real hardware/sessions, ODT input is out
+of scope by decision, LibreOffice library licensing ships as staged (approved).
 
 ## Runtime evidence and applied repairs
 

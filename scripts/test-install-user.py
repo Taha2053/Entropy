@@ -292,6 +292,29 @@ class UserInstallerTests(unittest.TestCase):
             self.assertIn(f"Exec={launcher} --daemon", autostart)
             self.assertEqual(result.autostart_entry.stat().st_mode & 0o777, 0o600)
 
+    def test_install_parents_ignore_umask_and_reject_writable_ancestors(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="entropy-install-test-") as directory:
+            root = Path(directory)
+            os.chmod(root, 0o700)
+            source = _fixture_appdir(root / "source")
+            home = root / "home"
+            home.mkdir(mode=0o700)
+            install_root = home / ".local/share/entropy/app"
+            previous = os.umask(0o002)
+            try:
+                installer.install_user(source, home, install_root, autostart=False)
+            finally:
+                os.umask(previous)
+            for path in (home / ".local", home / ".local/share", home / ".local/share/entropy"):
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o755, path)
+
+            other = root / "other"
+            (other / ".local/share").mkdir(parents=True)
+            os.chmod(other / ".local/share", 0o775)
+            with self.assertRaisesRegex(installer.InstallError, "writable by other users"):
+                installer.install_user(source, other, other / ".local/share/entropy/app", autostart=False)
+            self.assertFalse((other / ".local/share/entropy/app").exists())
+
     def test_refuses_overwrite_and_preserves_replaced_install(self) -> None:
         with tempfile.TemporaryDirectory(prefix="entropy-install-test-") as directory:
             root = Path(directory)
@@ -485,6 +508,8 @@ class UserInstallerTests(unittest.TestCase):
                     home = root / "home"
                     cli = home / ".local/bin/entropy"
                     cli.parent.mkdir(parents=True)
+                    for path in (home, home / ".local"):
+                        os.chmod(path, 0o755)
                     target = root / "custom-wrapper"
                     _write(target, b"custom launcher\n", 0o755)
                     if kind == "file":
@@ -514,6 +539,8 @@ class UserInstallerTests(unittest.TestCase):
                     home = root / "home"
                     cli = home / ".local/bin/entropy"
                     cli.parent.mkdir(parents=True)
+                    for path in (home, home / ".local"):
+                        os.chmod(path, 0o755)
                     sensitive = root / "sensitive"
                     _write(sensitive, b"keep sensitive\n")
                     if kind == "file":
@@ -558,6 +585,8 @@ class UserInstallerTests(unittest.TestCase):
             home = root / "home"
             cli = home / ".local/bin/entropy"
             cli.parent.mkdir(parents=True)
+            for path in (home, home / ".local"):
+                os.chmod(path, 0o755)
             launcher = home / ".local/share/entropy/app/AppRun"
             cli.symlink_to(launcher)
             inode = cli.lstat().st_ino

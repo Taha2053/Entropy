@@ -40,7 +40,16 @@ Copies every input (never mutating sources), rewrites ELF `DT_RPATH` with
   required by the CLI), `--jpegtran`, `--heif-dec`, `--heif-enc`, `--bsdtar`,
   `--libreoffice-root`.
 - Libraries/resources: `--libheif`, `--libarchive`, `--heif-plugins`,
-  `--ghostscript-resources`, `--office-fonts`.
+  `--ghostscript-resources`, `--office-fonts`, `--liblangtag-data` (required
+  when LibreOffice links liblangtag; Ubuntu: `/usr/share/liblangtag`, staged to
+  `engines/libreoffice/share/liblangtag`, which LibreOffice hands to liblangtag
+  instead of the compiled-in host path).
+- `dlopen()` modules invisible to `ldd` are listed in `DLOPEN_COMPANIONS` and
+  staged (with their own closure) next to the library that loads them:
+  `libnss3.so` → `libsoftokn3.so`, `libfreeblpriv3.so`. Without them
+  LibreOffice PDF export fails with `Io Write Code 16` on hosts lacking NSS.
+  They were found by tracing a clean Ubuntu 24.04 container with
+  `LD_DEBUG=files`; repeat that trace when adding engines.
 - `--component-metadata JSON`: object keyed by engine, component, SONAME, or
   bundle path; each entry needs version, SPDX license, source, and optional
   `license_component` matching `--license` evidence.
