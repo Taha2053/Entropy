@@ -14,3 +14,6 @@ __pycache__/
 /engines/
 /lib/engine-libraries/
 /lib/libpdfium.so
+/dist*/
+/*bundle*/
+/temp_*/
