@@ -158,6 +158,14 @@
     letter-spacing: 0;
 }
 
+.wheel-wedge-content.file-action .wheel-wedge-label {
+    font-size: 8px;
+}
+
+.wheel-wedge-content.file-action.compact .wheel-wedge-label {
+    font-size: 8px;
+}
+
 .wheel-hub {
     padding: 0;
 }
@@ -202,11 +210,11 @@
 
 .wheel-keycap {
     min-width: 0;
-    padding: 1px 5px;
+    padding: 1px 6px;
     border-radius: 4px;
     background: alpha(@window_fg_color, 0.08);
     color: alpha(@window_fg_color, 0.8);
-    font-size: 9px;
+    font-size: 10px;
     font-weight: 700;
 }
 
@@ -216,7 +224,7 @@
 }
 
 .wheel-keycap-desc {
-    font-size: 9.5px;
+    font-size: 11px;
     font-weight: 600;
     color: alpha(@window_fg_color, 0.7);
 }

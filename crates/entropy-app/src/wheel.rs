@@ -1120,7 +1120,7 @@ const FORMAT_VARIANTS: [PetalVariant; 4] = [
     },
 ];
 
-const ICON_VARIANTS: [PetalVariant; 4] = [
+const ICON_VARIANTS: [PetalVariant; 5] = [
     PetalVariant {
         icon_px: Some(20),
         lines: 2,
@@ -1136,6 +1136,12 @@ const ICON_VARIANTS: [PetalVariant; 4] = [
     PetalVariant {
         icon_px: Some(16),
         lines: 1,
+        compact: true,
+        min_chars: 4,
+    },
+    PetalVariant {
+        icon_px: Some(14),
+        lines: 2,
         compact: true,
         min_chars: 4,
     },
@@ -1205,6 +1211,9 @@ fn rebuild_entry_widgets(inner: &Rc<WheelInner>) {
         if entry.is_format() {
             button.add_css_class("format");
         }
+        if matches!(entry.action(), Some(WheelAction::FileAction(_))) {
+            button.add_css_class("file-action");
+        }
         button.update_property(&[
             gtk::accessible::Property::Label(entry.label()),
             gtk::accessible::Property::Description(&entry.accessible_description()),
@@ -1252,6 +1261,14 @@ fn rebuild_entry_widgets(inner: &Rc<WheelInner>) {
         // Prefer any variant that shows the full name; ellipsize only when
         // no variant fits untruncated.
         let full_chars = entry.label().chars().count() as i32;
+        // Narrowing a wrapped label breaks it at spaces rather than cutting
+        // text, as long as every word still fits on its own line.
+        let words: Vec<i32> = entry
+            .label()
+            .split_whitespace()
+            .map(|w| w.chars().count() as i32)
+            .collect();
+        let longest_word = words.iter().copied().max().unwrap_or(full_chars);
         let mut size = (0.0, 0.0);
         'fit: for truncate in [false, true] {
             for &variant in variants {
@@ -1259,6 +1276,10 @@ fn rebuild_entry_widgets(inner: &Rc<WheelInner>) {
                 let (measured, ok) = if variant.lines > 0 {
                     let min_chars = if truncate {
                         variant.min_chars
+                    } else if variant.lines as usize >= words.len() {
+                        // `max-width-chars` counts average glyphs; leave
+                        // headroom so wide letters are not ellipsized.
+                        (longest_word + 2).min(full_chars)
                     } else {
                         full_chars
                     };
