@@ -68,6 +68,36 @@ impl OutputValidator for NonEmptyValidator {
     }
 }
 
+/// Compression must make the file meaningfully smaller: a result that saves
+/// less than [`ShrinkValidator::MIN_SAVING`] is discarded, so "compress" never
+/// publishes a larger or equal copy. Runs `inner` first so format checks still
+/// apply.
+pub struct ShrinkValidator<'a, V: OutputValidator + ?Sized> {
+    pub inner: &'a V,
+    pub source: &'a Path,
+}
+
+impl<V: OutputValidator + ?Sized> ShrinkValidator<'_, V> {
+    /// Minimum fraction of the original size a result must save.
+    pub const MIN_SAVING: f64 = 0.02;
+}
+
+impl<V: OutputValidator + ?Sized> OutputValidator for ShrinkValidator<'_, V> {
+    fn validate(&self, output: &Path) -> Result<(), EngineError> {
+        self.inner.validate(output)?;
+        let original = fs::metadata(self.source).map_err(EngineError::Io)?.len();
+        let produced = fs::symlink_metadata(output).map_err(EngineError::Io)?.len();
+        if (produced as f64) > (original as f64) * (1.0 - Self::MIN_SAVING) {
+            return Err(EngineError::NotSmaller {
+                path: self.source.to_path_buf(),
+                original,
+                produced,
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Atomic transaction for staging, validating, and publishing an output file.
 #[derive(Debug)]
 pub struct OutputTransaction {

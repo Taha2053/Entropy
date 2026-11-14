@@ -131,6 +131,28 @@ impl FfprobeOutput {
     }
 }
 
+/// Lossy audio (MP3, AAC, Opus, Vorbis, WMA) at or below 256 kbps.
+fn is_modest_lossy_audio(path: &Path, probe: &FfprobeOutput) -> bool {
+    let audio_file = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(format_from_extension)
+        .is_some_and(|f| f.is_audio());
+    let lossy = probe.streams.iter().any(|s| {
+        s.codec_type.as_deref() == Some("audio")
+            && matches!(
+                s.codec_name.as_deref(),
+                Some("mp3" | "aac" | "opus" | "vorbis" | "wmav1" | "wmav2")
+            )
+    });
+    let bitrate = probe
+        .format
+        .as_ref()
+        .and_then(|f| f.bit_rate.as_deref())
+        .and_then(|b| b.parse::<u64>().ok());
+    audio_file && lossy && bitrate.is_some_and(|b| b <= 256_000)
+}
+
 /// Parse raw probe output bytes into typed [`FfprobeOutput`].
 pub fn parse_probe_json(data: &[u8]) -> Result<FfprobeOutput, EngineError> {
     serde_json::from_slice::<FfprobeOutput>(data).map_err(|err| EngineError::ValidationFailed {
@@ -758,7 +780,7 @@ fn append_media_convert_args(
                 }
                 MediaPreset::Balanced => {
                     args.extend(
-                        ["-preset", "medium", "-crf", "23", "-pix_fmt", "yuv420p"]
+                        ["-preset", "slow", "-crf", "23", "-pix_fmt", "yuv420p"]
                             .iter()
                             .map(OsString::from),
                     );
@@ -832,7 +854,7 @@ fn append_media_convert_args(
                 }
                 MediaPreset::Balanced => {
                     args.extend(
-                        ["-preset", "medium", "-crf", "23", "-pix_fmt", "yuv420p"]
+                        ["-preset", "slow", "-crf", "23", "-pix_fmt", "yuv420p"]
                             .iter()
                             .map(OsString::from),
                     );
@@ -1213,17 +1235,9 @@ fn append_media_convert_args(
         ConvertFormat::Flac => {
             args.push(OsString::from("-vn"));
             args.extend(["-c:a", "flac"].iter().map(OsString::from));
-            match preset {
-                MediaPreset::HighQuality => {
-                    args.extend(["-compression_level", "12"].iter().map(OsString::from));
-                }
-                MediaPreset::SmallFile => {
-                    args.extend(["-compression_level", "8"].iter().map(OsString::from));
-                }
-                _ => {
-                    args.extend(["-compression_level", "5"].iter().map(OsString::from));
-                }
-            }
+            // FLAC levels only trade encode time for size; output audio is
+            // bit-identical, so always use the smallest.
+            args.extend(["-compression_level", "12"].iter().map(OsString::from));
         }
         ConvertFormat::Ogg => {
             args.push(OsString::from("-vn"));
@@ -1999,6 +2013,17 @@ impl Backend for MediaBackend {
                 }
             };
 
+            // Re-encoding lossy audio that is already at a typical bitrate only
+            // stacks generation loss for a few percent; keep the original.
+            if matches!(request.options, OperationOptions::MediaCompress(_))
+                && is_modest_lossy_audio(input_path, &input_probe)
+            {
+                errors.push(JobError::AlreadyCompact {
+                    path: input_path.clone(),
+                });
+                continue;
+            }
+
             // 2. Inspect special operation branch
             if matches!(request.options, OperationOptions::Inspect) {
                 let dest_path =
@@ -2375,8 +2400,21 @@ impl Backend for MediaBackend {
                 break;
             }
 
-            // 6. Commit transaction with no-clobber and collision handling
-            match tx.commit(&NonEmptyValidator) {
+            // 6. Commit transaction with no-clobber and collision handling.
+            // Compression must actually shrink the file.
+            let shrinks = matches!(
+                request.options,
+                OperationOptions::Compress(_) | OperationOptions::MediaCompress(_)
+            );
+            let committed = if shrinks {
+                tx.commit(&crate::output::ShrinkValidator {
+                    inner: &NonEmptyValidator,
+                    source: input_path,
+                })
+            } else {
+                tx.commit(&NonEmptyValidator)
+            };
+            match committed {
                 Ok(published) => {
                     if let Ok(m) = fs::metadata(&published) {
                         total_output_bytes += m.len();

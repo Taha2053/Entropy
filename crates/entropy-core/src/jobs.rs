@@ -694,6 +694,11 @@ pub enum JobError {
 
     #[error("invalid request: {message}")]
     InvalidRequest { message: String },
+
+    /// Compression could not make the file meaningfully smaller; nothing was
+    /// written and the original is already the best version.
+    #[error("{} is already well compressed", path.display())]
+    AlreadyCompact { path: PathBuf },
 }
 
 /// Full outcome of a completed (or failed) job.

@@ -44,6 +44,18 @@ impl NotificationController {
                     outputs => format!("{} validated outputs are ready", outputs.len()),
                 },
             ),
+            JobStatus::Failed
+                if !result.errors.is_empty()
+                    && result.errors.iter().all(|e| {
+                        matches!(e, entropy_core::jobs::JobError::AlreadyCompact { .. })
+                    }) =>
+            {
+                (
+                    "Already well compressed",
+                    "No smaller version was possible without losing quality; the original was kept"
+                        .to_string(),
+                )
+            }
             JobStatus::Failed => (
                 "Entropy could not process the selection",
                 result

@@ -153,6 +153,7 @@ impl ProcessingService {
             BackendRegistry::require_engines(&bundle)?;
             let runner = Arc::new(ProcessRunner::new(Arc::clone(&bundle)));
             let mut registry = BackendRegistry::new();
+            registry.register(entropy_engine::office_compress::OfficeCompressBackend::new());
             registry.register(ImageBackend::new_with_runner(Arc::clone(&runner)));
             registry.register(MediaBackend::new(Arc::clone(&runner)));
             registry.register(PdfBackend::new(Arc::clone(&runner)));

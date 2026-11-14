@@ -1413,14 +1413,28 @@ pub(crate) fn execute_wheel_action(
                             | entropy_core::detection::FileKind::Audio
                     )
                 });
+            // The Settings compression preset sets strength. Every level keeps
+            // files visually equivalent; results that do not shrink are
+            // discarded by the engine.
+            let preset = settings.borrow().compression_preset;
             let options = if is_media {
                 OperationOptions::MediaCompress(MediaCompressOptions {
-                    preset: MediaPreset::Balanced,
+                    preset: match preset {
+                        entropy_core::config::CompressionPreset::Fast => MediaPreset::HighQuality,
+                        entropy_core::config::CompressionPreset::Balanced => MediaPreset::Balanced,
+                        entropy_core::config::CompressionPreset::Max => MediaPreset::SmallFile,
+                    },
                     custom: None,
                 })
             } else {
                 OperationOptions::Compress(CompressOptions {
-                    mode: CompressionMode::Lossless,
+                    mode: CompressionMode::Lossy {
+                        quality: match preset {
+                            entropy_core::config::CompressionPreset::Fast => 90,
+                            entropy_core::config::CompressionPreset::Balanced => 80,
+                            entropy_core::config::CompressionPreset::Max => 65,
+                        },
+                    },
                 })
             };
             let out_spec = settings_output_spec(&settings.borrow(), &options, false);

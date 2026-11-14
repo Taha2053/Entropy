@@ -37,6 +37,25 @@ engines for HEIF-family and lossless JPEG transforms.
 Proven: PNG→JPEG/WebP/TIFF/BMP/AVIF/HEIC, HEIC→PNG (primary only), animated
 WebP lossless compress, JPEG rotate 90°.
 
+## Compression
+
+Compress uses only bundled engines and never publishes a file unless it is at
+least 2 % smaller than the original; otherwise the job reports *already well
+compressed* and writes nothing (`ShrinkValidator`, `JobError::AlreadyCompact`).
+The wheel strength comes from Settings → Compression strength: Light (image
+quality 90 / PDF `/printer` / CRF 18), Balanced (80 / `/ebook` / CRF 23),
+Strong (65 / `/ebook` / CRF 28).
+
+| Input | Method | Measured (Balanced, real files) |
+|---|---|---|
+| JPEG, WebP | Re-encode at the strength's quality (orientation baked in) | 1.4 MB JPEG −92 % (PSNR 41 dB); WebP −89 % (SSIM 0.98) |
+| PNG, BMP, TIFF | Lossless `oxipng` level 4; pixels unchanged | PNG −16 %, pixel-identical |
+| HEIC, AVIF | Skipped unless quality < 70: camera originals only grew when re-encoded | reported already compact |
+| PDF | Ghostscript profile by quality | −18 % … −59 %, page counts preserved |
+| DOCX, XLSX, PPTX, ODT, ODS, ODP, EPUB | Repack at deflate 9; embedded PNG optimized losslessly, JPEG re-encoded only when smaller; part names and order preserved | DOCX −10 %, PPTX −21 %, ODS −23 % |
+| Video | x264 at the preset CRF | iPhone HEVC MOV 42.7 MB → 10.4 MB (−76 %, SSIM 0.99); already-efficient web videos skipped |
+| Audio | FLAC level 12 (lossless); lossy audio ≤ 256 kbps skipped to avoid generation loss | FLAC −12 %, decoded audio identical |
+
 ---
 
 ## 2. Video
@@ -48,7 +67,8 @@ Private FFmpeg/FFprobe, explicit argument vectors, FFprobe output validation.
 | MP4, MOV, MKV, WebM, AVI | MP4, MOV, MKV, WebM, AVI, WMV, GIF, MP3 | Compress presets, trim, extract audio, remove audio, extract frames |
 
 Presets (`crates/entropy-engine/src/media.rs`): High Quality (x264 CRF 18,
-`slow`), Balanced (CRF 23, `medium`), Small File (CRF 28, `fast`), Web Optimized.
+`slow`), Balanced (CRF 23, `slow`), Small File (CRF 28, `fast`), Web Optimized.
+FLAC always encodes at `-compression_level 12` (bit-identical audio).
 
 Proven: MP4→WebM (VP9/Opus), MP4 trim, MP4 extract audio.
 
@@ -70,8 +90,8 @@ Proven: WAV→FLAC, WAV→MP3.
 | Operation / target | Engine | Notes |
 |---|---|---|
 | Merge, split, extract pages, rotate, organizer export | in-process `lopdf` | Structural, lossless. Proven: merge, split, rotate. |
-| Lossless optimize | QPDF when bundled, else `lopdf` stream compression | QPDF is optional (not in `REQUIRED_ENGINES`). |
-| Lossy compress | Ghostscript `pdfwrite` | Proven. |
+| Compress (lossless) | QPDF when bundled, else `lopdf` stream compression | QPDF is optional (not in `REQUIRED_ENGINES`). |
+| Compress (quality) | Ghostscript `pdfwrite` | Quality ≥ 85 → `/printer` (300 dpi), ≥ 50 → `/ebook` (150 dpi), lower → `/screen`. Text and vectors stay sharp; only embedded images are resampled. |
 | Render to PNG / JPEG | Ghostscript | Proven (PNG). |
 | → PPTX | LibreOffice `impress_pdf_import` | Proven (3-slide PPTX). |
 | → DOCX | LibreOffice `writer_pdf_import` | Not in recorded proof. |

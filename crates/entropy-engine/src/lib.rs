@@ -23,6 +23,7 @@ pub mod heif;
 pub mod image_backend;
 pub mod media;
 pub mod office;
+pub mod office_compress;
 pub mod output;
 pub mod pdf;
 pub mod pdf_organizer;
@@ -127,6 +128,13 @@ pub enum EngineError {
     #[error("output validation failed: {message}")]
     ValidationFailed { message: String },
 
+    #[error("{} is already compact: best result {produced} B vs {original} B", path.display())]
+    NotSmaller {
+        path: PathBuf,
+        original: u64,
+        produced: u64,
+    },
+
     #[error("scheduler error: {0}")]
     Scheduler(String),
 
@@ -144,6 +152,9 @@ impl From<EngineError> for entropy_core::jobs::JobError {
                 entropy_core::jobs::JobError::OutputCollision { path }
             }
             EngineError::ProcessCancelled => entropy_core::jobs::JobError::Cancelled,
+            EngineError::NotSmaller { path, .. } => {
+                entropy_core::jobs::JobError::AlreadyCompact { path }
+            }
             EngineError::ValidationFailed { message } => {
                 entropy_core::jobs::JobError::ValidationFailed { message }
             }

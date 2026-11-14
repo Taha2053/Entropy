@@ -1103,11 +1103,11 @@ pub fn present_settings(
     let processing_group = adw::PreferencesGroup::builder().title("Processing").build();
 
     let compression_row = adw::ComboRow::builder()
-        .title("Compression preset")
-        .subtitle("Balance between execution speed and file size")
+        .title("Compression strength")
+        .subtitle("Light keeps the most detail; Strong saves the most space")
         .can_focus(true)
         .build();
-    let compression_model = gtk::StringList::new(&["Fast", "Balanced", "Maximum"]);
+    let compression_model = gtk::StringList::new(&["Light", "Balanced", "Strong"]);
     compression_row.set_model(Some(&compression_model));
     compression_row.set_selected(match current.compression_preset {
         CompressionPreset::Fast => 0,

@@ -1103,6 +1103,21 @@ fn conversion_loss(
     }
 }
 
+/// ZIP-based office formats whose parts can be repacked without changing
+/// content.
+fn is_zip_office_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            | "application/vnd.oasis.opendocument.spreadsheet"
+            | "application/vnd.oasis.opendocument.text"
+            | "application/vnd.oasis.opendocument.presentation"
+            | "application/epub+zip"
+    )
+}
+
 /// Generate contextual items for the Processing Tools Wheel (Ctrl + Drag).
 /// Displays operations such as compression, resizing, cropping, trimming, and PDF organization.
 pub fn processing_tools_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
@@ -1255,10 +1270,10 @@ pub fn processing_tools_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
                 },
                 WheelItem {
                     action: WheelAction::Tool(OperationId::Compress),
-                    label: "Optimize",
+                    label: "Compress",
                     icon: "view-dual-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Lossless PDF structure optimization",
+                    loss: LossClass::Configurable,
+                    description: "Shrink images inside the PDF; text stays sharp",
                 },
                 WheelItem {
                     action: WheelAction::Tool(OperationId::Rotate),
@@ -1289,27 +1304,30 @@ pub fn processing_tools_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
             }
             items
         }
-        FileKind::Document => vec![WheelItem {
-            action: WheelAction::Tool(OperationId::Inspect),
-            label: "Inspect",
-            icon: "dialog-information-symbolic",
-            loss: LossClass::Lossless,
-            description: "Inspect document metadata and structure",
-        }],
-        FileKind::Slide => vec![WheelItem {
-            action: WheelAction::Tool(OperationId::Inspect),
-            label: "Inspect",
-            icon: "dialog-information-symbolic",
-            loss: LossClass::Lossless,
-            description: "Inspect presentation slides and metadata",
-        }],
-        FileKind::Spreadsheet => vec![WheelItem {
-            action: WheelAction::Tool(OperationId::Inspect),
-            label: "Inspect",
-            icon: "dialog-information-symbolic",
-            loss: LossClass::Lossless,
-            description: "Inspect spreadsheet structure and sheets",
-        }],
+        FileKind::Document | FileKind::Slide | FileKind::Spreadsheet => {
+            let mut items = Vec::new();
+            if is_zip_office_mime(&files[0].mime) {
+                items.push(WheelItem {
+                    action: WheelAction::Tool(OperationId::Compress),
+                    label: "Compress",
+                    icon: "view-dual-symbolic",
+                    loss: LossClass::Configurable,
+                    description: "Shrink embedded images and repack the document",
+                });
+            }
+            items.push(WheelItem {
+                action: WheelAction::Tool(OperationId::Inspect),
+                label: "Inspect",
+                icon: "dialog-information-symbolic",
+                loss: LossClass::Lossless,
+                description: match files[0].kind {
+                    FileKind::Slide => "Inspect presentation slides and metadata",
+                    FileKind::Spreadsheet => "Inspect spreadsheet structure and sheets",
+                    _ => "Inspect document metadata and structure",
+                },
+            });
+            items
+        }
         FileKind::Subtitle => vec![WheelItem {
             action: WheelAction::Tool(OperationId::Inspect),
             label: "Inspect",
@@ -1889,7 +1907,7 @@ mod tests {
         let pdf = make_file(FileKind::Pdf);
         let pdf_items = processing_tools_wheel_items(std::slice::from_ref(&pdf));
         assert!(pdf_items.iter().any(|i| i.label == "Organize PDF"));
-        assert!(pdf_items.iter().any(|i| i.label == "Optimize"));
+        assert!(pdf_items.iter().any(|i| i.label == "Compress"));
         assert!(pdf_items.iter().any(|i| i.label == "Split"));
 
         // When multiple PDFs selected, Merge is included

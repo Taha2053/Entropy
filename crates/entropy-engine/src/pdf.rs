@@ -1884,20 +1884,35 @@ impl PdfBackend {
                     }
 
                     let validator = PdfOutputValidator::new().with_pages(expected_pages);
-                    match tx.commit(&validator) {
+                    match tx.commit(&crate::output::ShrinkValidator {
+                        inner: &validator,
+                        source: input,
+                    }) {
                         Ok(published) => outputs.push(published),
                         Err(e) => errors.push(e.into()),
                     }
                 }
-                CompressionMode::Lossy { .. } => {
+                CompressionMode::Lossy { quality } => {
                     let runner = self.runner.as_ref().unwrap();
                     let out_arg = format!("-sOutputFile={}", tx.staging_path().display());
+                    // Ghostscript image-resolution profiles: /printer keeps
+                    // 300 dpi, /ebook 150 dpi (readable on screen and in
+                    // print), /screen 72 dpi.
+                    let profile = if quality >= 85 {
+                        "-dPDFSETTINGS=/printer"
+                    } else if quality >= 50 {
+                        "-dPDFSETTINGS=/ebook"
+                    } else {
+                        "-dPDFSETTINGS=/screen"
+                    };
                     let spec = ProcessSpec::new(
                         EngineKind::Ghostscript,
                         vec![
                             OsString::from("-sDEVICE=pdfwrite"),
-                            OsString::from("-dCompatibilityLevel=1.4"),
-                            OsString::from("-dPDFSETTINGS=/screen"),
+                            OsString::from("-dCompatibilityLevel=1.5"),
+                            OsString::from(profile),
+                            OsString::from("-dDetectDuplicateImages=true"),
+                            OsString::from("-dCompressFonts=true"),
                             OsString::from("-dNOPAUSE"),
                             OsString::from("-dQUIET"),
                             OsString::from("-dBATCH"),
@@ -1925,7 +1940,10 @@ impl PdfBackend {
                     }
 
                     let validator = PdfOutputValidator::new().with_pages(expected_pages);
-                    match tx.commit(&validator) {
+                    match tx.commit(&crate::output::ShrinkValidator {
+                        inner: &validator,
+                        source: input,
+                    }) {
                         Ok(published) => outputs.push(published),
                         Err(e) => errors.push(e.into()),
                     }
@@ -3262,11 +3280,10 @@ mod tests {
     async fn test_lossless_compression_lopdf_fallback() {
         let temp = tempdir().unwrap();
         let pdf_path = temp.path().join("uncompressed.pdf");
-        fs::write(
-            &pdf_path,
-            create_test_pdf(&["STREAM_TEXT_1", "STREAM_TEXT_2"]),
-        )
-        .unwrap();
+        // Uncompressed, highly repetitive content streams so lossless stream
+        // compression must shrink the file.
+        let long = "STREAM_TEXT ".repeat(400);
+        fs::write(&pdf_path, create_test_pdf(&[long.as_str(), long.as_str()])).unwrap();
 
         let backend = PdfBackend::without_runner();
         let (ctx, _rx) = make_context();
@@ -3291,6 +3308,50 @@ mod tests {
             .with_pages(2)
             .validate(&res.outputs[0])
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn compression_that_cannot_shrink_publishes_nothing() {
+        let temp = tempdir().unwrap();
+        let pdf_path = temp.path().join("tiny.pdf");
+        fs::write(&pdf_path, create_test_pdf(&["A"])).unwrap();
+        let out = temp.path().join("out");
+        fs::create_dir(&out).unwrap();
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Compress,
+            inputs: vec![pdf_path.clone()],
+            output: make_output_spec(&out, CollisionPolicy::Fail),
+            options: OperationOptions::Compress(entropy_core::jobs::CompressOptions {
+                mode: CompressionMode::Lossless,
+            }),
+        };
+        let (ctx, _rx) = make_context();
+        let before = fs::read(&pdf_path).unwrap();
+        let res = PdfBackend::without_runner().execute(req, ctx).await;
+        // Either it shrank (valid output) or it was reported as already compact
+        // with no file written — never a same-size or larger "compressed" copy.
+        if res.outputs.is_empty() {
+            assert_eq!(
+                res.errors,
+                vec![JobError::AlreadyCompact {
+                    path: pdf_path.clone()
+                }]
+            );
+            let produced: Vec<_> = walkdir::WalkDir::new(temp.path())
+                .into_iter()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_type().is_file() && e.path() != pdf_path)
+                .map(|e| e.path().to_path_buf())
+                .collect();
+            assert!(
+                produced.is_empty(),
+                "no file may be published: {produced:?}"
+            );
+        } else {
+            assert!(fs::metadata(&res.outputs[0]).unwrap().len() < before.len() as u64);
+        }
+        assert_eq!(fs::read(&pdf_path).unwrap(), before, "source untouched");
     }
 
     #[tokio::test]

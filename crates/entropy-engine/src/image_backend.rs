@@ -484,6 +484,21 @@ fn process_single_image(
             let input_fmt = detect_input_target(input)?;
             let ext = image_target_extension(input_fmt);
             let q = match opts.mode {
+                // HEIC/AVIF are already efficient: a lossless re-encode stores
+                // the photo's artifacts losslessly (measured 9x larger), and
+                // re-encoding at moderate quality still came out larger than
+                // camera originals. Only strong lossy settings can shrink them;
+                // skip before spending seconds on a doomed HEVC/AV1 encode.
+                CompressionMode::Lossless | CompressionMode::Lossy { quality: 70.. }
+                    if matches!(
+                        input_fmt,
+                        ImageTarget::Heic | ImageTarget::Raster(ImageFormat::Avif)
+                    ) =>
+                {
+                    return Err(JobError::AlreadyCompact {
+                        path: input.to_path_buf(),
+                    });
+                }
                 CompressionMode::Lossless => None,
                 CompressionMode::Lossy { quality } => {
                     if quality == 0 || quality > 100 {
@@ -491,18 +506,19 @@ fn process_single_image(
                             message: format!("quality must be 1-100, got {quality}"),
                         });
                     }
-                    if !matches!(
+                    // PNG, BMP and TIFF have no quality dial; they are
+                    // optimized losslessly so pixels never change.
+                    if matches!(
                         input_fmt,
                         ImageTarget::Heic
                             | ImageTarget::Raster(
                                 ImageFormat::Jpeg | ImageFormat::Avif | ImageFormat::WebP
                             )
                     ) {
-                        return Err(JobError::InvalidRequest {
-                            message: "lossy compression requires JPEG, WebP, AVIF or HEIC".into(),
-                        });
+                        Some(quality)
+                    } else {
+                        None
                     }
-                    Some(quality)
                 }
             };
             (input_fmt, Some(ext), q, false)
@@ -585,18 +601,13 @@ fn process_single_image(
             cancellation,
         )?;
     } else if target_format == ImageTarget::Raster(ImageFormat::Png)
-        && matches!(
-            options,
-            OperationOptions::Compress(CompressOptions {
-                mode: CompressionMode::Lossless
-            })
-        )
+        && operation == OperationId::Compress
     {
         // Lossless PNG recompression: optimize directly from input bytes
         let input_bytes = fs::read(input).map_err(|e| JobError::EngineFailed {
             message: format!("failed to read input file: {e}"),
         })?;
-        let optimized = optimize_png_data(&input_bytes, false)?;
+        let optimized = optimize_png_with(&input_bytes, false, true)?;
         fs::write(tx.staging_path(), optimized).map_err(|e| JobError::EngineFailed {
             message: format!("failed to write staged file: {e}"),
         })?;
@@ -686,7 +697,15 @@ fn process_single_image(
         cancellation,
     };
     check_cancelled(cancellation)?;
-    let published_path = tx.commit(&validator).map_err(JobError::from)?;
+    let published_path = if operation == OperationId::Compress {
+        tx.commit(&crate::output::ShrinkValidator {
+            inner: &validator,
+            source: input,
+        })
+    } else {
+        tx.commit(&validator)
+    }
+    .map_err(JobError::from)?;
     Ok(published_path)
 }
 
@@ -1684,7 +1703,17 @@ fn write_image_to_staging(
     Ok(())
 }
 
+/// Lossless PNG optimization. `compress` spends more effort and drops
+/// rendering-irrelevant chunks (colour-relevant chunks such as ICC are kept).
 fn optimize_png_data(data: &[u8], strip_metadata: bool) -> Result<Vec<u8>, JobError> {
+    optimize_png_with(data, strip_metadata, false)
+}
+
+pub(crate) fn optimize_png_with(
+    data: &[u8],
+    strip_metadata: bool,
+    compress: bool,
+) -> Result<Vec<u8>, JobError> {
     let decoder = image::codecs::png::PngDecoder::with_limits(Cursor::new(data), image_limits())
         .map_err(|error| JobError::ValidationFailed {
             message: format!("PNG preflight: {error}"),
@@ -1692,9 +1721,11 @@ fn optimize_png_data(data: &[u8], strip_metadata: bool) -> Result<Vec<u8>, JobEr
     let (width, height) = decoder.dimensions();
     // oxipng may retain both 16-bit filtered scanlines and decoded pixels.
     checked_image_bytes(width, height, 16)?;
-    let mut options = OxipngOptions::from_preset(2);
+    let mut options = OxipngOptions::from_preset(if compress { 4 } else { 2 });
     if strip_metadata {
         options.strip = OxipngStripChunks::All;
+    } else if compress {
+        options.strip = OxipngStripChunks::Safe;
     }
     oxipng::optimize_from_memory(data, &options).map_err(|e| JobError::EngineFailed {
         message: format!("oxipng optimization failed: {e}"),
