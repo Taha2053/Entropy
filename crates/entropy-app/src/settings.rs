@@ -634,6 +634,39 @@ fn find_header_bar(widget: &gtk::Widget) -> Option<adw::HeaderBar> {
     None
 }
 
+/// First descendant of type `T` in a widget hierarchy.
+fn find_descendant<T: IsA<gtk::Widget>>(widget: &gtk::Widget) -> Option<T> {
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        if let Ok(found) = c.clone().downcast::<T>() {
+            return Some(found);
+        }
+        if let Some(found) = find_descendant::<T>(&c) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+fn hex_to_rgba(color: HexColor) -> gtk::gdk::RGBA {
+    gtk::gdk::RGBA::new(
+        f32::from(color.r) / 255.0,
+        f32::from(color.g) / 255.0,
+        f32::from(color.b) / 255.0,
+        1.0,
+    )
+}
+
+fn rgba_to_hex(rgba: &gtk::gdk::RGBA) -> HexColor {
+    let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    HexColor {
+        r: channel(rgba.red()),
+        g: channel(rgba.green()),
+        b: channel(rgba.blue()),
+    }
+}
+
 // ── Public API ──────────────────────────────────────────────────────
 
 /// Present a preferences window with every persisted setting editable.
@@ -675,12 +708,6 @@ pub fn present_settings(
     window.add_css_class("entropy-preferences");
 
     // ── Action Buttons ──────────────────────────────────────────────
-    let cancel_btn = gtk::Button::builder()
-        .label("Cancel")
-        .tooltip_text("Discard changes and close")
-        .can_focus(true)
-        .build();
-
     let save_btn = gtk::Button::builder()
         .label("Save")
         .tooltip_text("Save settings")
@@ -734,17 +761,31 @@ pub fn present_settings(
     // Colors group
     let color_group = adw::PreferencesGroup::builder()
         .title("Colors")
-        .description(
-            "Custom accent and text colors in #RRGGBB hex format. Validated for WCAG AA contrast.",
-        )
+        .description("Validated for WCAG AA contrast.")
         .build();
 
-    let accent_row = adw::EntryRow::builder()
-        .title("Accent color")
-        .text(current.accent_color.to_string())
-        .can_focus(true)
-        .build();
-    color_group.add(&accent_row);
+    let color_picker = |title: &str, color: HexColor| {
+        let dialog = gtk::ColorDialog::builder()
+            .title(title)
+            .with_alpha(false)
+            .modal(true)
+            .build();
+        let button = gtk::ColorDialogButton::builder()
+            .dialog(&dialog)
+            .rgba(&hex_to_rgba(color))
+            .valign(gtk::Align::Center)
+            .tooltip_text(format!("Choose {}", title.to_lowercase()))
+            .build();
+        let row = adw::ActionRow::builder()
+            .title(title)
+            .activatable_widget(&button)
+            .build();
+        row.add_suffix(&button);
+        (row, button)
+    };
+
+    let (accent_action_row, accent_row) = color_picker("Accent color", current.accent_color);
+    color_group.add(&accent_action_row);
 
     let accent_error_label = gtk::Label::builder()
         .css_classes(["error"])
@@ -754,12 +795,8 @@ pub fn present_settings(
         .build();
     color_group.add(&accent_error_label);
 
-    let text_color_row = adw::EntryRow::builder()
-        .title("Text color")
-        .text(current.text_color.to_string())
-        .can_focus(true)
-        .build();
-    color_group.add(&text_color_row);
+    let (text_action_row, text_color_row) = color_picker("Text color", current.text_color);
+    color_group.add(&text_action_row);
 
     let text_error_label = gtk::Label::builder()
         .css_classes(["error"])
@@ -1173,8 +1210,8 @@ pub fn present_settings(
     window.add(&shortcuts_page);
     window.add(&advanced_page);
 
-    // ── Header bar: Cancel (start) + Save (end); Reset lives in a content footer
-    // so it never competes with the title or search in the header.
+    // ── Header bar: title (start), search + Save (end); Reset lives in a
+    // content footer so it never competes with the header.
     let reset_group = adw::PreferencesGroup::builder()
         .title("Reset")
         .description("Restore every preference to its default value. Changes still require Save.")
@@ -1183,19 +1220,27 @@ pub fn present_settings(
     advanced_page.add(&reset_group);
 
     if let Some(header) = find_header_bar(window.upcast_ref()) {
-        header.pack_start(&cancel_btn);
+        // Title on the left; search and Save together on the right.
+        header.set_show_title(false);
+        let title = gtk::Label::builder()
+            .label("Settings")
+            .css_classes(["title"])
+            .margin_start(6)
+            .build();
+        header.pack_start(&title);
         header.pack_end(&save_btn);
+        if let Some(search) = find_descendant::<gtk::ToggleButton>(header.upcast_ref()) {
+            search.unparent();
+            header.pack_end(&search);
+        }
     } else {
-        // Fallback: append Save/Cancel group to appearance page
         let save_group = adw::PreferencesGroup::new();
         let save_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(12)
             .halign(gtk::Align::End)
             .margin_top(12)
             .margin_bottom(12)
             .build();
-        save_box.append(&cancel_btn);
         save_box.append(&save_btn);
         save_group.add(&save_box);
         appearance_page.add(&save_group);
@@ -1204,9 +1249,9 @@ pub fn present_settings(
     // ── Struct for UI callbacks ─────────────────────────────────────
     struct Widgets {
         theme_row: adw::ComboRow,
-        accent_row: adw::EntryRow,
+        accent_row: gtk::ColorDialogButton,
         accent_error_label: gtk::Label,
-        text_color_row: adw::EntryRow,
+        text_color_row: gtk::ColorDialogButton,
         text_error_label: gtk::Label,
         contrast_info_label: gtk::Label,
         animations_row: adw::SwitchRow,
@@ -1308,8 +1353,8 @@ pub fn present_settings(
                 2 => ThemeMode::Dark,
                 _ => ThemeMode::System,
             };
-            s.accent_color = widgets.accent_row.text().to_string();
-            s.text_color = widgets.text_color_row.text().to_string();
+            s.accent_color = rgba_to_hex(&widgets.accent_row.rgba()).to_string();
+            s.text_color = rgba_to_hex(&widgets.text_color_row.rgba()).to_string();
             s.animations_enabled = widgets.animations_row.is_active();
 
             s.wheel_mode = match widgets.wheel_mode_row.selected() {
@@ -1499,11 +1544,11 @@ pub fn present_settings(
     }
     {
         let f = Rc::clone(&sync_fn);
-        accent_row.connect_changed(move |_| f());
+        accent_row.connect_rgba_notify(move |_| f());
     }
     {
         let f = Rc::clone(&sync_fn);
-        text_color_row.connect_changed(move |_| f());
+        text_color_row.connect_rgba_notify(move |_| f());
     }
     {
         let f = Rc::clone(&sync_fn);
@@ -1623,10 +1668,10 @@ pub fn present_settings(
             widgets.theme_row.set_selected(0);
             widgets
                 .accent_row
-                .set_text(&defaults.accent_color.to_string());
+                .set_rgba(&hex_to_rgba(defaults.accent_color));
             widgets
                 .text_color_row
-                .set_text(&defaults.text_color.to_string());
+                .set_rgba(&hex_to_rgba(defaults.text_color));
             widgets
                 .animations_row
                 .set_active(defaults.animations_enabled);
@@ -1703,17 +1748,6 @@ pub fn present_settings(
                 on_save(settings);
                 win.close();
             }
-        });
-    }
-
-    // ── Cancel Button ───────────────────────────────────────────────
-    {
-        let original = original_for_cancel.clone();
-        let provider = css_provider.clone();
-        let win = window.clone();
-        cancel_btn.connect_clicked(move |_| {
-            restore_preview(&original, &provider);
-            win.close();
         });
     }
 
@@ -1814,12 +1848,14 @@ mod tests {
         let hw: &gtk::Widget = header.upcast_ref();
         let mut items = Vec::new();
         descendants(hw, &mut items);
+        settle(300);
         for label in items.iter().filter_map(|w| w.downcast_ref::<gtk::Label>()) {
             if label.is_mapped() && !label.text().is_empty() {
-                let (_, natural, _, _) = label.measure(gtk::Orientation::Horizontal, -1);
+                // Allocation excludes CSS padding; compare the text itself.
+                let (text_width, _) = label.layout().pixel_size();
                 assert!(
-                    label.width() >= natural,
-                    "header label {:?} truncated: {} < {natural}",
+                    label.width() >= text_width,
+                    "header label {:?} truncated: {} < {text_width}",
                     label.text(),
                     label.width()
                 );
@@ -1841,20 +1877,28 @@ mod tests {
             }
         }
 
-        // Change a value, then Cancel: no callback.
+        // Change a value, then close without saving: no callback.
         wheel_size(&win).set_value(f64::from(custom.wheel_size + 20));
         settle(100);
-        button(&win, "Cancel").emit_clicked();
+        win.close();
         settle(300);
         assert!(!win.is_visible());
         assert!(saved.borrow().is_empty(), "cancel must not save");
 
-        // Invalid input blocks Save.
-        let win = open(custom.clone());
-        let accent: adw::EntryRow = find(win.upcast_ref(), |r: &adw::EntryRow| {
-            r.title() == "Accent color"
+        // Low-contrast colors on a Light surface block Save.
+        let win = open(Settings {
+            theme: ThemeMode::Light,
+            ..custom.clone()
         });
-        accent.set_text("not-a-color");
+        let white = gtk::gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
+        let mut pickers = Vec::new();
+        descendants(win.upcast_ref(), &mut pickers);
+        for picker in pickers
+            .iter()
+            .filter_map(|w| w.downcast_ref::<gtk::ColorDialogButton>())
+        {
+            picker.set_rgba(&white);
+        }
         settle(100);
         let save = button(&win, "Save");
         assert!(!save.is_sensitive(), "invalid input must disable Save");

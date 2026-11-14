@@ -294,8 +294,6 @@ struct WheelInner {
     on_action_activate: RefCell<Option<ActionActivateCallback>>,
     /// Cancellation callback.
     on_cancel: RefCell<Option<Box<dyn Fn() + 'static>>>,
-    /// Whether keyboard focus ring should render.
-    focus_visible: Cell<bool>,
     wheel_size: Cell<i32>,
 }
 
@@ -455,7 +453,6 @@ impl RadialWheel {
             pointer_held: Cell::new(false),
             is_dark: Cell::new(false),
             accent: Cell::new((0.192, 0.341, 0.835)), // #3157D5
-            focus_visible: Cell::new(false),
             on_action_activate: RefCell::new(None),
             on_cancel: RefCell::new(None),
             wheel_size: Cell::new(DEFAULT_WHEEL_SIZE),
@@ -624,25 +621,6 @@ impl RadialWheel {
                 }
             });
             area.add_controller(key_ctrl);
-        }
-
-        {
-            let focus = gtk::EventControllerFocus::new();
-            let weak = Rc::downgrade(&inner);
-            focus.connect_enter(move |_| {
-                if let Some(inner) = weak.upgrade() {
-                    inner.focus_visible.set(true);
-                    inner.area.queue_draw();
-                }
-            });
-            let weak = Rc::downgrade(&inner);
-            focus.connect_leave(move |_| {
-                if let Some(inner) = weak.upgrade() {
-                    inner.focus_visible.set(false);
-                    inner.area.queue_draw();
-                }
-            });
-            area.add_controller(focus);
         }
 
         Self { inner }
@@ -1727,16 +1705,6 @@ fn draw_wheel(inner: &WheelInner, cr: &gtk::cairo::Context, _width: f64, _height
     }
     let _ = cr.fill_preserve();
     edge(cr);
-
-    // ── Focus ring ──────────────────────────────────────────────
-    if inner.focus_visible.get() {
-        cr.new_path();
-        cr.arc(cx, cy, outer + 9.0, 0.0, TAU);
-        let (r, g, b) = accent;
-        cr.set_source_rgba(r, g, b, 0.6);
-        cr.set_line_width(2.0);
-        let _ = cr.stroke();
-    }
 
     let _ = cr.restore();
 }

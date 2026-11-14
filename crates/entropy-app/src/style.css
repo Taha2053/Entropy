@@ -4,13 +4,6 @@
  */
 
 
-/* ── Focus visibility ────────────────────────────────────── */
-
-:focus-visible {
-    outline: 2px solid @accent_bg_color;
-    outline-offset: 2px;
-}
-
 /* ── Window and workspace ────────────────────────────────── */
 
 .entropy-window {
@@ -133,9 +126,10 @@
     color: white;
 }
 
+/* The accent-filled selected petal already marks keyboard focus; an extra
+   outline reads as stray layout lines. */
 .wheel-wedge-content:focus-visible {
-    outline: 2px solid alpha(@accent_bg_color, 0.85);
-    outline-offset: 0;
+    outline: none;
 }
 
 .wheel-wedge-label {
