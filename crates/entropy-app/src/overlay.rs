@@ -164,7 +164,7 @@ impl OverlaySession {
         self.detected_files.borrow_mut().extend_from_slice(detected);
 
         self.current_category.set(category);
-        let items = wheel_items_for_category(category, detected);
+        let items = self.items_for(category, detected);
         self.wheel.set_wheel_items(category, items);
         let first_name = paths
             .first()
@@ -225,7 +225,7 @@ impl OverlaySession {
         self.detected_files.replace(detected.clone());
         self.paths_ready.set(true);
         self.wheel
-            .set_wheel_items(category, wheel_items_for_category(category, &detected));
+            .set_wheel_items(category, self.items_for(category, &detected));
         let first_name = paths
             .first()
             .and_then(|path| path.file_name())
@@ -240,11 +240,9 @@ impl OverlaySession {
     /// current category; otherwise keep every overlay surface hidden.
     fn sync_drag_visibility(&self) {
         let has_actions = self.paths_ready.get()
-            && !wheel_items_for_category(
-                self.current_category.get(),
-                &self.detected_files.borrow(),
-            )
-            .is_empty();
+            && !self
+                .items_for(self.current_category.get(), &self.detected_files.borrow())
+                .is_empty();
         if has_actions {
             if !self.window.is_visible() {
                 let (x, y) = self.anchor.get();
@@ -256,6 +254,19 @@ impl OverlaySession {
             self.wheel.close();
             self.window.set_visible(false);
         }
+    }
+
+    /// Wheel items for `files`, minus actions the user hid in settings.
+    fn items_for(
+        &self,
+        category: WheelCategory,
+        files: &[entropy_core::detection::DetectedFile],
+    ) -> Vec<entropy_core::capabilities::WheelItem> {
+        wheel_items_for_category(
+            category,
+            files,
+            &self.settings.borrow().hidden_wheel_actions,
+        )
     }
 
     /// Update highlighted wedge from current root coordinates.
@@ -272,7 +283,7 @@ impl OverlaySession {
         }
         self.current_category.set(category);
         let items = if self.paths_ready.get() {
-            wheel_items_for_category(category, &self.detected_files.borrow())
+            self.items_for(category, &self.detected_files.borrow())
         } else {
             Vec::new()
         };
@@ -584,7 +595,11 @@ pub fn build_overlay_window(
     wheel.set_selection_context(first_name, paths.len(), size_str.as_deref());
     let current_category = Rc::new(Cell::new(initial_category));
 
-    let items = wheel_items_for_category(initial_category, &detected);
+    let items = wheel_items_for_category(
+        initial_category,
+        &detected,
+        &settings.borrow().hidden_wheel_actions,
+    );
     wheel.set_wheel_items(initial_category, items);
 
     let container = gtk::Box::builder()
@@ -647,6 +662,7 @@ pub fn build_overlay_window(
     let switch_category = {
         let cat_cell = current_category.clone();
         let det_clone = detected.clone();
+        let hidden_clone = settings.borrow().hidden_wheel_actions.clone();
         let wh_clone = wheel.clone();
         move |modifiers: gdk::ModifierType, keyval: Option<gdk::Key>| {
             let mut new_cat = None;
@@ -669,7 +685,7 @@ pub fn build_overlay_window(
 
             if let Some(cat) = new_cat.filter(|&c| c != cat_cell.get()) {
                 cat_cell.set(cat);
-                let items = wheel_items_for_category(cat, &det_clone);
+                let items = wheel_items_for_category(cat, &det_clone, &hidden_clone);
                 wh_clone.set_wheel_items(cat, items);
             }
         }

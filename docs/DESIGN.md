@@ -50,6 +50,11 @@ Left-align instructional copy. Center only the drop target and wheel because the
 - Drawing, labels, hover, and pointer activation share the configured wheel geometry. Rectangular label bounds do not override wedge selection. X11 placement and drag targets account for display scale; sampled root coordinates map through the actual window origin into logical widget coordinates.
 - Petals are separated rounded segments; labels are measured and fitted inside their petal (ellipsized with full name in tooltip and caption), never overlapping. The center shows the selected item; a caption below names the action. Modifier hints sit above the ring as compact pills.
 - Drags show nothing until a fully validated local file selection with available actions exists. Sources that do not offer `text/uri-list` (browser text, tabs) release the target immediately.
+- Settings → Actions lets users hide individual wedges per file type; a mixed selection hides an action if any selected type hides it.
+
+## Output naming
+
+Every produced file is named `<original>_<action>.<ext>`: `photo_converted_png.png`, `photo_compressed.jpg`, `clip_trimmed.mp4`, `doc_metadata_removed.pdf`, `report_split_part_2.pdf`, `notes_duplicated.txt`. Collisions append ` (2)`. The suffix comes from `OperationOptions::output_suffix` in `entropy-core`.
 
 ## Accessibility
 

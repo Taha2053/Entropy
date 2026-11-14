@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::capabilities::HiddenWheelAction;
+
 // ---------------------------------------------------------------------------
 // Domain enums
 // ---------------------------------------------------------------------------
@@ -200,6 +202,11 @@ pub struct Settings {
     /// Maximum number of history entries to retain (1–100_000).
     pub history_limit: u32,
     pub notifications_enabled: bool,
+
+    // -- Wheel customization --
+    /// Wheel actions hidden per file kind.
+    #[serde(deserialize_with = "deserialize_hidden_actions")]
+    pub hidden_wheel_actions: Vec<HiddenWheelAction>,
 }
 
 /// Cobalt accessible defaults matching the bundled icon and wheel identity.
@@ -246,6 +253,7 @@ impl Default for Settings {
             history_enabled: true,
             history_limit: 1000,
             notifications_enabled: true,
+            hidden_wheel_actions: Vec::new(),
         }
     }
 }
@@ -258,6 +266,29 @@ fn default_shortcuts() -> HashMap<String, String> {
     m.insert("wheel_toggle".into(), "space".into());
     m.insert("history".into(), "<Ctrl>h".into());
     m
+}
+
+/// Keep valid hidden-action entries; drop any an older or newer build cannot
+/// recognize instead of rejecting the whole settings file.
+fn deserialize_hidden_actions<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<HiddenWheelAction>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Valid(HiddenWheelAction),
+        Unknown(serde::de::IgnoredAny),
+    }
+    let entries = Vec::<Entry>::deserialize(deserializer)?;
+    let mut hidden: Vec<HiddenWheelAction> = Vec::new();
+    for entry in entries {
+        if let Entry::Valid(h) = entry
+            && !hidden.contains(&h)
+        {
+            hidden.push(h);
+        }
+    }
+    Ok(hidden)
 }
 
 // ---------------------------------------------------------------------------
@@ -886,6 +917,29 @@ mod tests {
         let toml_str = toml::to_string_pretty(&original).expect("serialize");
         let loaded: Settings = toml::from_str(&toml_str).expect("deserialize");
         assert_eq!(original, loaded);
+    }
+
+    #[test]
+    fn hidden_wheel_actions_round_trip_and_skip_unknown_entries() {
+        use crate::capabilities::{FileManagementAction, WheelAction};
+        use crate::detection::FileKind;
+        let s = Settings {
+            hidden_wheel_actions: vec![HiddenWheelAction {
+                kind: FileKind::Image,
+                action: WheelAction::FileAction(FileManagementAction::Copy),
+            }],
+            ..Settings::default()
+        };
+        let text = toml::to_string_pretty(&s).expect("serialize");
+        let loaded: Settings = toml::from_str(&text).expect("deserialize");
+        assert_eq!(loaded, s);
+
+        // An entry from another build must not invalidate the whole file.
+        let mixed = format!(
+            "{text}\n[[hidden_wheel_actions]]\nkind = \"Hologram\"\naction = {{ FileAction = \"Copy\" }}\n"
+        );
+        let loaded: Settings = toml::from_str(&mixed).expect("tolerant load");
+        assert_eq!(loaded.hidden_wheel_actions, s.hidden_wheel_actions);
     }
 
     #[test]

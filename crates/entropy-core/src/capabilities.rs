@@ -1430,13 +1430,72 @@ pub fn file_actions_wheel_items(_files: &[DetectedFile]) -> Vec<WheelItem> {
     ]
 }
 
-/// Return the wheel items for the given category and selection.
-pub fn wheel_items_for_category(category: WheelCategory, files: &[DetectedFile]) -> Vec<WheelItem> {
-    match category {
+/// A wheel action the user chose to hide for one file kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HiddenWheelAction {
+    pub kind: FileKind,
+    pub action: WheelAction,
+}
+
+/// Return the wheel items for the given category and selection, minus any
+/// action the user hid for a file kind present in the selection.
+pub fn wheel_items_for_category(
+    category: WheelCategory,
+    files: &[DetectedFile],
+    hidden: &[HiddenWheelAction],
+) -> Vec<WheelItem> {
+    let mut items = match category {
         WheelCategory::Conversion => conversion_wheel_items(files),
         WheelCategory::ProcessingTools => processing_tools_wheel_items(files),
         WheelCategory::FileActions => file_actions_wheel_items(files),
+    };
+    items.retain(|item| {
+        !hidden
+            .iter()
+            .any(|h| h.action == item.action && files.iter().any(|f| f.kind == h.kind))
+    });
+    items
+}
+
+/// Every wheel item a file kind can offer in `category`, for configuring
+/// which actions are shown. Uses representative MIME types for the kind.
+pub fn configurable_wheel_items(kind: FileKind, category: WheelCategory) -> Vec<WheelItem> {
+    let mimes: &[&str] = match kind {
+        FileKind::Image => &["image/png", "image/jpeg"],
+        FileKind::Video => &["video/mp4", "video/webm"],
+        FileKind::Audio => &["audio/mpeg", "audio/flac"],
+        FileKind::Pdf => &["application/pdf"],
+        FileKind::Document => &[
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "text/plain",
+        ],
+        FileKind::Slide => {
+            &["application/vnd.openxmlformats-officedocument.presentationml.presentation"]
+        }
+        FileKind::Spreadsheet => &[
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "text/csv",
+        ],
+        FileKind::Subtitle => &["application/x-subrip", "text/vtt"],
+        FileKind::Archive => &["application/zip", "application/gzip"],
+        FileKind::Directory => &["inode/directory"],
+        FileKind::Unknown => &[],
+    };
+    let mut items: Vec<WheelItem> = Vec::new();
+    for mime in mimes {
+        let file = DetectedFile {
+            path: std::path::PathBuf::new(),
+            kind,
+            mime: (*mime).to_owned(),
+            size: 0,
+        };
+        for item in wheel_items_for_category(category, std::slice::from_ref(&file), &[]) {
+            if !items.iter().any(|i| i.action == item.action) {
+                items.push(item);
+            }
+        }
     }
+    items
 }
 
 // ---------------------------------------------------------------------------
@@ -1854,17 +1913,45 @@ mod tests {
     #[test]
     fn test_wheel_items_for_category_dispatch() {
         let img = make_file(FileKind::Image);
-        let conv = wheel_items_for_category(WheelCategory::Conversion, std::slice::from_ref(&img));
-        let tools =
-            wheel_items_for_category(WheelCategory::ProcessingTools, std::slice::from_ref(&img));
-        let actions =
-            wheel_items_for_category(WheelCategory::FileActions, std::slice::from_ref(&img));
+        let img = std::slice::from_ref(&img);
+        let conv = wheel_items_for_category(WheelCategory::Conversion, img, &[]);
+        let tools = wheel_items_for_category(WheelCategory::ProcessingTools, img, &[]);
+        let actions = wheel_items_for_category(WheelCategory::FileActions, img, &[]);
 
         assert_ne!(conv, tools);
         assert_ne!(tools, actions);
         assert_eq!(WheelCategory::Conversion.title(), "CONVERT (Shift)");
         assert_eq!(WheelCategory::ProcessingTools.title(), "TOOLS (Ctrl)");
         assert_eq!(WheelCategory::FileActions.title(), "FILE ACTIONS (Alt)");
+    }
+
+    #[test]
+    fn hidden_actions_apply_only_to_their_kind_and_any_kind_in_mixed_selection() {
+        let copy = WheelAction::FileAction(FileManagementAction::Copy);
+        let hidden = [HiddenWheelAction {
+            kind: FileKind::Image,
+            action: copy,
+        }];
+        let img = make_file(FileKind::Image);
+        let pdf = make_file(FileKind::Pdf);
+        let has_copy = |files: &[DetectedFile]| {
+            wheel_items_for_category(WheelCategory::FileActions, files, &hidden)
+                .iter()
+                .any(|i| i.action == copy)
+        };
+        assert!(!has_copy(std::slice::from_ref(&img)));
+        assert!(has_copy(std::slice::from_ref(&pdf)));
+        assert!(!has_copy(&[img, pdf]), "hidden for any kind present");
+    }
+
+    #[test]
+    fn configurable_items_cover_every_kind_with_actions() {
+        let png = WheelAction::Convert(ConvertFormat::Png);
+        let jpg = WheelAction::Convert(ConvertFormat::Jpeg);
+        let image = configurable_wheel_items(FileKind::Image, WheelCategory::Conversion);
+        assert!(image.iter().any(|i| i.action == png));
+        assert!(image.iter().any(|i| i.action == jpg));
+        assert!(!configurable_wheel_items(FileKind::Pdf, WheelCategory::FileActions).is_empty());
     }
 
     #[test]

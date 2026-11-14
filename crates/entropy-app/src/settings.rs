@@ -11,9 +11,11 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 
+use entropy_core::capabilities::{HiddenWheelAction, WheelCategory, configurable_wheel_items};
 use entropy_core::config::{
     CollisionPolicy, CompressionPreset, HexColor, ModifierKey, Settings, ThemeMode, WheelMode,
 };
+use entropy_core::detection::FileKind;
 
 // ── WCAG Contrast Constants ──────────────────────────────────────────
 
@@ -171,6 +173,9 @@ pub struct SettingsState {
     pub history_limit: u32,
     pub notifications_enabled: bool,
 
+    // Wheel customization
+    pub hidden_wheel_actions: Vec<HiddenWheelAction>,
+
     // Validation state
     pub accent_error: Option<String>,
     pub text_error: Option<String>,
@@ -266,6 +271,7 @@ impl SettingsState {
             history_enabled: s.history_enabled,
             history_limit: s.history_limit,
             notifications_enabled: s.notifications_enabled,
+            hidden_wheel_actions: s.hidden_wheel_actions.clone(),
             accent_error: None,
             text_error: None,
             shortcut_errors: Vec::new(),
@@ -360,6 +366,7 @@ impl SettingsState {
             history_enabled: self.history_enabled,
             history_limit: self.history_limit,
             notifications_enabled: self.notifications_enabled,
+            hidden_wheel_actions: self.hidden_wheel_actions.clone(),
         })
     }
 
@@ -1168,9 +1175,61 @@ pub fn present_settings(
     data_group.add(&autostart_row);
     advanced_page.add(&data_group);
 
+    // ── Page: Wheel actions (hide wedges per file type) ─────────────
+    let hidden_actions = Rc::new(RefCell::new(current.hidden_wheel_actions.clone()));
+    let actions_page = adw::PreferencesPage::builder()
+        .title("Actions")
+        .icon_name("entropy-convert-symbolic")
+        .build();
+    let actions_group = adw::PreferencesGroup::builder()
+        .title("Wheel actions")
+        .description("Choose which actions appear on the wheel for each file type.")
+        .build();
+    let mut action_switches: Vec<(HiddenWheelAction, adw::SwitchRow)> = Vec::new();
+    for (kind, kind_label) in [
+        (FileKind::Image, "Images"),
+        (FileKind::Video, "Video"),
+        (FileKind::Audio, "Audio"),
+        (FileKind::Pdf, "PDF"),
+        (FileKind::Document, "Documents"),
+        (FileKind::Slide, "Presentations"),
+        (FileKind::Spreadsheet, "Spreadsheets"),
+        (FileKind::Subtitle, "Subtitles"),
+        (FileKind::Archive, "Archives"),
+        (FileKind::Directory, "Folders"),
+    ] {
+        let expander = adw::ExpanderRow::builder().title(kind_label).build();
+        let mut any = false;
+        for (category, category_label) in [
+            (WheelCategory::Conversion, "Convert"),
+            (WheelCategory::ProcessingTools, "Tools"),
+            (WheelCategory::FileActions, "Actions"),
+        ] {
+            for item in configurable_wheel_items(kind, category) {
+                any = true;
+                let entry = HiddenWheelAction {
+                    kind,
+                    action: item.action,
+                };
+                let row = adw::SwitchRow::builder()
+                    .title(item.label)
+                    .subtitle(category_label)
+                    .active(!hidden_actions.borrow().contains(&entry))
+                    .build();
+                expander.add_row(&row);
+                action_switches.push((entry, row));
+            }
+        }
+        if any {
+            actions_group.add(&expander);
+        }
+    }
+    actions_page.add(&actions_group);
+
     // ── Add pages ───────────────────────────────────────────────────
     window.add(&appearance_page);
     window.add(&input_page);
+    window.add(&actions_page);
     window.add(&output_page);
     window.add(&shortcuts_page);
     window.add(&advanced_page);
@@ -1302,6 +1361,7 @@ pub fn present_settings(
     let sync_and_validate = {
         let state = Rc::clone(&state);
         let widgets = Rc::clone(&widgets);
+        let hidden_actions = Rc::clone(&hidden_actions);
         let provider = css_provider.clone();
 
         move || {
@@ -1347,6 +1407,7 @@ pub fn present_settings(
             s.shortcut_cancel = widgets.shortcut_cancel_row.text().to_string();
 
             s.output_directory = widgets.output_dir_row.text().to_string();
+            s.hidden_wheel_actions = hidden_actions.borrow().clone();
 
             s.collision_policy = match widgets.collision_row.selected() {
                 1 => CollisionPolicy::Skip,
@@ -1485,6 +1546,21 @@ pub fn present_settings(
     let sync_fn = Rc::new(sync_and_validate);
 
     // ── Signal Connections ──────────────────────────────────────────
+    for (entry, row) in &action_switches {
+        let f = Rc::clone(&sync_fn);
+        let hidden = Rc::clone(&hidden_actions);
+        let entry = *entry;
+        row.connect_active_notify(move |row| {
+            {
+                let mut hidden = hidden.borrow_mut();
+                hidden.retain(|h| *h != entry);
+                if !row.is_active() {
+                    hidden.push(entry);
+                }
+            }
+            f();
+        });
+    }
     {
         let f = Rc::clone(&sync_fn);
         theme_row.connect_selected_notify(move |_| f());
@@ -1606,6 +1682,7 @@ pub fn present_settings(
     {
         let widgets = Rc::clone(&widgets);
         let f = Rc::clone(&sync_fn);
+        let reset_switches = action_switches.clone();
         reset_btn.connect_clicked(move |_| {
             let defaults = Settings::default();
             widgets.theme_row.set_selected(0);
@@ -1643,6 +1720,9 @@ pub fn present_settings(
             widgets.shortcut_settings_row.set_text("<Ctrl>comma");
             widgets.shortcut_cancel_row.set_text("Escape");
             widgets.output_dir_row.set_text("");
+            for (_, row) in &reset_switches {
+                row.set_active(true);
+            }
             widgets.collision_row.set_selected(0);
             widgets.compression_row.set_selected(1);
             widgets
@@ -1853,14 +1933,37 @@ mod tests {
         save.emit_clicked();
         settle(300);
         assert!(!win.is_visible());
+        {
+            let saved = saved.borrow();
+            assert_eq!(saved.len(), 1, "exactly one save callback");
+            let defaults = Settings::default();
+            assert_eq!(saved[0].wheel_size, defaults.wheel_size);
+            assert_eq!(saved[0].accent_color, defaults.accent_color);
+            assert!(
+                saved[0].validate().is_empty(),
+                "saved settings must validate"
+            );
+        }
+
+        // Turning off an action for Images saves it as hidden for Images only.
+        let win = open(custom.clone());
+        let row: adw::SwitchRow = find(win.upcast_ref(), |r: &adw::SwitchRow| {
+            r.title() == "Copy" && r.subtitle().is_some_and(|s| s == "Actions")
+        });
+        row.set_active(false);
+        settle(100);
+        button(&win, "Save").emit_clicked();
+        settle(300);
         let saved = saved.borrow();
-        assert_eq!(saved.len(), 1, "exactly one save callback");
-        let defaults = Settings::default();
-        assert_eq!(saved[0].wheel_size, defaults.wheel_size);
-        assert_eq!(saved[0].accent_color, defaults.accent_color);
-        assert!(
-            saved[0].validate().is_empty(),
-            "saved settings must validate"
+        assert_eq!(saved.len(), 2);
+        assert_eq!(
+            saved[1].hidden_wheel_actions,
+            vec![HiddenWheelAction {
+                kind: FileKind::Image,
+                action: entropy_core::capabilities::WheelAction::FileAction(
+                    entropy_core::capabilities::FileManagementAction::Copy
+                ),
+            }]
         );
     }
 
