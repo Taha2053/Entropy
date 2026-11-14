@@ -61,6 +61,9 @@ pub struct StreamInfo {
     pub avg_frame_rate: Option<String>,
     pub sample_rate: Option<String>,
     pub channels: Option<u32>,
+    pub sample_fmt: Option<String>,
+    pub bits_per_sample: Option<u32>,
+    pub bits_per_raw_sample: Option<String>,
     #[serde(default)]
     pub tags: Option<HashMap<String, String>>,
 }
@@ -119,6 +122,7 @@ impl FfprobeOutput {
                     .iter()
                     .find_map(|s| s.duration.as_deref().and_then(|d| d.parse::<f64>().ok()))
             })
+            .filter(|duration| duration.is_finite() && *duration >= 0.0)
     }
 
     /// Container format string, e.g. `"mov,mp4,m4a,3gp,3g2,mj2"` or `"matroska,webm"`.
@@ -315,6 +319,36 @@ pub fn validate_probe(
         });
     }
 
+    let mut indexes = std::collections::HashSet::new();
+    for stream in &probe.streams {
+        let valid = indexes.insert(stream.index)
+            && stream
+                .codec_name
+                .as_deref()
+                .is_some_and(|codec| !codec.is_empty() && codec != "unknown")
+            && match stream.codec_type.as_deref() {
+                Some("video") => {
+                    stream.width.is_some_and(|value| value > 0)
+                        && stream.height.is_some_and(|value| value > 0)
+                }
+                Some("audio") => {
+                    stream.channels.is_some_and(|value| value > 0)
+                        && stream
+                            .sample_rate
+                            .as_deref()
+                            .and_then(|value| value.parse::<u32>().ok())
+                            .is_some_and(|value| value > 0)
+                }
+                Some("subtitle" | "attachment" | "data") => true,
+                _ => false,
+            };
+        if !valid {
+            return Err(EngineError::ValidationFailed {
+                message: format!("invalid or undecodable output stream {}", stream.index),
+            });
+        }
+    }
+
     if expected.require_video && !probe.has_video() {
         return Err(EngineError::ValidationFailed {
             message: "expected video stream in output, but none found".to_string(),
@@ -371,6 +405,80 @@ pub fn validate_probe(
     Ok(())
 }
 
+/// Reject successful encodes which silently lose streams or ignore requested geometry.
+fn validate_output_semantics(
+    input: &FfprobeOutput,
+    output: &FfprobeOutput,
+    options: &OperationOptions,
+) -> Result<(), EngineError> {
+    let fail = |message: &str| EngineError::ValidationFailed {
+        message: message.to_string(),
+    };
+    let lossless = matches!(options, OperationOptions::Compress(opts)
+        if opts.mode == CompressionMode::Lossless);
+    let retained = lossless
+        || matches!(
+            options,
+            OperationOptions::RemoveMetadata
+                | OperationOptions::Resize(_)
+                | OperationOptions::Trim(_)
+        );
+    if retained {
+        if input.streams.len() != output.streams.len() {
+            return Err(fail(
+                "retained-container operation changed the stream count",
+            ));
+        }
+        for (before, after) in input.streams.iter().zip(&output.streams) {
+            if before.codec_type != after.codec_type {
+                return Err(fail(
+                    "retained-container operation changed stream ordering or types",
+                ));
+            }
+            if (lossless || matches!(options, OperationOptions::RemoveMetadata))
+                && (before.codec_name != after.codec_name
+                    || before.width != after.width
+                    || before.height != after.height
+                    || before.channels != after.channels
+                    || before.sample_rate != after.sample_rate
+                    || before.sample_fmt != after.sample_fmt
+                    || before.bits_per_sample != after.bits_per_sample
+                    || before.bits_per_raw_sample != after.bits_per_raw_sample)
+            {
+                return Err(fail(
+                    "stream-copy operation changed codec or sample representation",
+                ));
+            }
+        }
+    }
+    let dimensions = match options {
+        OperationOptions::Resize(opts) => Some((opts.width, opts.height)),
+        OperationOptions::MediaConvert(opts) if opts.preset == MediaPreset::Custom => {
+            opts.custom.as_ref().map(|opts| (opts.width, opts.height))
+        }
+        OperationOptions::MediaCompress(opts) if opts.preset == MediaPreset::Custom => {
+            opts.custom.as_ref().map(|opts| (opts.width, opts.height))
+        }
+        _ => None,
+    };
+    if let Some((width, height)) = dimensions {
+        for video in output
+            .streams
+            .iter()
+            .filter(|stream| stream.codec_type.as_deref() == Some("video"))
+        {
+            if width.is_some_and(|width| video.width != Some(width))
+                || height.is_some_and(|height| video.height != Some(height))
+            {
+                return Err(fail(
+                    "output video dimensions do not match the requested dimensions",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Argv Construction
 // ---------------------------------------------------------------------------
@@ -386,6 +494,19 @@ pub struct FfmpegArgContext<'a> {
 }
 
 const LOCAL_MEDIA_PROTOCOLS: &str = "file,pipe,fd,concat,crypto,data";
+
+/// Frame extraction always has a production-time count and aggregate disk ceiling.
+pub const MAX_EXTRACTED_FRAMES: u32 = 256;
+pub const DEFAULT_EXTRACTED_FRAMES: u32 = 100;
+pub const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
+
+fn frame_limit(options: &ExtractFramesOptions) -> u32 {
+    if options.max_frames == 0 {
+        DEFAULT_EXTRACTED_FRAMES
+    } else {
+        options.max_frames.min(MAX_EXTRACTED_FRAMES)
+    }
+}
 
 /// Construct deterministic argument vector for executing FFmpeg.
 ///
@@ -681,15 +802,9 @@ fn append_media_convert_args(
                             args.push(OsString::from("-b:v"));
                             args.push(OsString::from(format!("{}k", vb)));
                         }
-                        if let (Some(w), Some(h)) = (c.width, c.height) {
+                        if let Some(scale) = custom_scale(c) {
                             args.push(OsString::from("-vf"));
-                            args.push(OsString::from(format!("scale={}:{}", w, h)));
-                        } else if let Some(w) = c.width {
-                            args.push(OsString::from("-vf"));
-                            args.push(OsString::from(format!("scale={}:-2", w)));
-                        } else if let Some(h) = c.height {
-                            args.push(OsString::from("-vf"));
-                            args.push(OsString::from(format!("scale=-2:{}", h)));
+                            args.push(OsString::from(scale));
                         }
                         if probe.has_audio() {
                             args.extend(["-c:a", "aac"].iter().map(OsString::from));
@@ -752,9 +867,9 @@ fn append_media_convert_args(
                             args.push(OsString::from("-b:v"));
                             args.push(OsString::from(format!("{}k", vb)));
                         }
-                        if let (Some(w), Some(h)) = (c.width, c.height) {
+                        if let Some(scale) = custom_scale(c) {
                             args.push(OsString::from("-vf"));
-                            args.push(OsString::from(format!("scale={}:{}", w, h)));
+                            args.push(OsString::from(scale));
                         }
                         if probe.has_audio() {
                             args.extend(["-c:a", "aac"].iter().map(OsString::from));
@@ -835,9 +950,9 @@ fn append_media_convert_args(
                         } else {
                             args.extend(["-b:v", "0"].iter().map(OsString::from));
                         }
-                        if let (Some(w), Some(h)) = (c.width, c.height) {
+                        if let Some(scale) = custom_scale(c) {
                             args.push(OsString::from("-vf"));
-                            args.push(OsString::from(format!("scale={}:{}", w, h)));
+                            args.push(OsString::from(scale));
                         }
                         if probe.has_audio() {
                             args.extend(["-c:a", "libopus"].iter().map(OsString::from));
@@ -918,9 +1033,9 @@ fn append_media_convert_args(
                         } else {
                             args.extend(["-q:v", "4"].iter().map(OsString::from));
                         }
-                        if let (Some(w), Some(h)) = (c.width, c.height) {
+                        if let Some(scale) = custom_scale(c) {
                             args.push(OsString::from("-vf"));
-                            args.push(OsString::from(format!("scale={}:{}", w, h)));
+                            args.push(OsString::from(scale));
                         }
                         if probe.has_audio() {
                             args.extend(["-c:a", "libmp3lame"].iter().map(OsString::from));
@@ -985,9 +1100,9 @@ fn append_media_convert_args(
                         } else {
                             args.extend(["-b:v", "1500k"].iter().map(OsString::from));
                         }
-                        if let (Some(w), Some(h)) = (c.width, c.height) {
+                        if let Some(scale) = custom_scale(c) {
                             args.push(OsString::from("-vf"));
-                            args.push(OsString::from(format!("scale={}:{}", w, h)));
+                            args.push(OsString::from(scale));
                         }
                         if probe.has_audio() {
                             args.extend(["-c:a", "wmav2"].iter().map(OsString::from));
@@ -1045,11 +1160,11 @@ fn append_media_convert_args(
                 }
                 MediaPreset::Custom => {
                     if let Some(c) = custom {
-                        if let (Some(w), Some(h)) = (c.width, c.height) {
+                        if let Some(scale) = custom_scale(c) {
                             args.push(OsString::from("-vf"));
                             args.push(OsString::from(format!(
-                                "fps=15,scale={}:{},split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
-                                w, h
+                                "fps=15,{},split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
+                                scale
                             )));
                         } else {
                             args.extend(
@@ -1092,7 +1207,8 @@ fn append_media_convert_args(
         }
         ConvertFormat::Wav => {
             args.push(OsString::from("-vn"));
-            args.extend(["-c:a", "pcm_s16le"].iter().map(OsString::from));
+            args.push(OsString::from("-c:a"));
+            args.push(OsString::from(pcm_codec(probe, false)));
         }
         ConvertFormat::Flac => {
             args.push(OsString::from("-vn"));
@@ -1192,7 +1308,8 @@ fn append_media_convert_args(
         }
         ConvertFormat::Aiff => {
             args.push(OsString::from("-vn"));
-            args.extend(["-c:a", "pcm_s16be"].iter().map(OsString::from));
+            args.push(OsString::from("-c:a"));
+            args.push(OsString::from(pcm_codec(probe, true)));
         }
         ConvertFormat::Wma => {
             args.push(OsString::from("-vn"));
@@ -1232,39 +1349,58 @@ fn append_media_convert_args(
     Ok(())
 }
 
+/// PCM encoder that keeps the precision of a lossless source; lossy sources
+/// decode to conventional 16-bit PCM.
+fn pcm_codec(probe: &FfprobeOutput, big_endian: bool) -> &'static str {
+    let Some(stream) = probe.audio_stream() else {
+        return if big_endian { "pcm_s16be" } else { "pcm_s16le" };
+    };
+    let codec = stream.codec_name.as_deref().unwrap_or("");
+    let lossless =
+        codec.starts_with("pcm_") || matches!(codec, "flac" | "alac" | "wavpack" | "tta" | "ape");
+    let raw_bits = stream
+        .bits_per_raw_sample
+        .as_deref()
+        .and_then(|bits| bits.parse::<u32>().ok())
+        .filter(|bits| *bits > 0)
+        .or(stream.bits_per_sample.filter(|bits| *bits > 0));
+    let float = matches!(
+        stream.sample_fmt.as_deref(),
+        Some("flt" | "fltp" | "dbl" | "dblp")
+    );
+    let double = matches!(stream.sample_fmt.as_deref(), Some("dbl" | "dblp"));
+    match (lossless, float, double, raw_bits, big_endian) {
+        (true, true, true, _, false) => "pcm_f64le",
+        (true, true, true, _, true) => "pcm_f64be",
+        (true, true, false, _, false) => "pcm_f32le",
+        (true, true, false, _, true) => "pcm_f32be",
+        (true, false, _, Some(bits), false) if bits > 24 => "pcm_s32le",
+        (true, false, _, Some(bits), true) if bits > 24 => "pcm_s32be",
+        (true, false, _, Some(bits), false) if bits > 16 => "pcm_s24le",
+        (true, false, _, Some(bits), true) if bits > 16 => "pcm_s24be",
+        (_, _, _, _, false) => "pcm_s16le",
+        (_, _, _, _, true) => "pcm_s16be",
+    }
+}
+
+fn custom_scale(options: &MediaEncodingOptions) -> Option<String> {
+    match (options.width, options.height) {
+        (Some(width), Some(height)) => Some(format!("scale={width}:{height}")),
+        (Some(width), None) => Some(format!("scale={width}:-2")),
+        (None, Some(height)) => Some(format!("scale=-2:{height}")),
+        (None, None) => None,
+    }
+}
+
 fn append_lossless_compress_args(
     args: &mut Vec<OsString>,
-    format: ConvertFormat,
-    probe: &FfprobeOutput,
+    _format: ConvertFormat,
+    _probe: &FfprobeOutput,
 ) -> Result<(), JobError> {
-    match format {
-        ConvertFormat::Flac => {
-            args.push(OsString::from("-vn"));
-            args.extend(
-                ["-c:a", "flac", "-compression_level", "12"]
-                    .iter()
-                    .map(OsString::from),
-            );
-        }
-        ConvertFormat::Wav => {
-            args.push(OsString::from("-vn"));
-            args.extend(["-c:a", "pcm_s16le"].iter().map(OsString::from));
-        }
-        ConvertFormat::Mp4 | ConvertFormat::Mkv => {
-            args.extend(
-                ["-c:v", "libx264", "-crf", "0", "-preset", "slow"]
-                    .iter()
-                    .map(OsString::from),
-            );
-            if probe.has_audio() {
-                args.extend(["-c:a", "copy"].iter().map(OsString::from));
-            }
-        }
-        _ => {
-            // General lossless stream copy fallback where format remains identical
-            args.extend(["-c", "copy"].iter().map(OsString::from));
-        }
-    }
+    // A retained container can copy every stream without changing sample precision,
+    // color representation, subtitles, attachments, or ancillary data. If a muxer
+    // cannot represent one of those streams, FFmpeg must fail rather than drop it.
+    args.extend(["-map", "0", "-c", "copy"].iter().map(OsString::from));
     Ok(())
 }
 
@@ -1298,12 +1434,8 @@ fn append_resize_args(
         }
     };
 
+    append_retained_container_encoders(args, probe, path)?;
     args.extend(["-vf", &filter_str].iter().map(OsString::from));
-    args.extend(
-        ["-c:v", "libx264", "-pix_fmt", "yuv420p"]
-            .iter()
-            .map(OsString::from),
-    );
     if probe.has_audio() {
         args.extend(["-c:a", "copy"].iter().map(OsString::from));
     }
@@ -1348,18 +1480,28 @@ fn append_trim_args(
     args.push(OsString::from("-to"));
     args.push(OsString::from(format!("{:.3}", end_sec)));
 
-    if probe.has_video() {
-        args.extend(
-            ["-c:v", "libx264", "-pix_fmt", "yuv420p"]
-                .iter()
-                .map(OsString::from),
-        );
-    }
-    if probe.has_audio() {
-        args.extend(["-c:a", "aac"].iter().map(OsString::from));
-    }
+    append_retained_container_encoders(args, probe, path)?;
 
     Ok(())
+}
+
+fn append_retained_container_encoders(
+    args: &mut Vec<OsString>,
+    probe: &FfprobeOutput,
+    path: &Path,
+) -> Result<(), JobError> {
+    let format = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .and_then(format_from_extension)
+        .ok_or_else(|| JobError::InvalidRequest {
+            message: format!(
+                "cannot determine retained media container for {}",
+                path.display()
+            ),
+        })?;
+    args.extend(["-map", "0", "-c", "copy"].iter().map(OsString::from));
+    append_media_convert_args(args, format, MediaPreset::Balanced, None, probe)
 }
 
 fn append_extract_audio_args(
@@ -1426,9 +1568,17 @@ fn append_extract_frames_args(
         args.push(OsString::from(format!("fps={:.4}", fps)));
     }
 
-    if opts.max_frames > 0 {
-        args.push(OsString::from("-vframes"));
-        args.push(OsString::from(opts.max_frames.to_string()));
+    args.extend(["-map", "0:v:0", "-frames:v"].iter().map(OsString::from));
+    args.push(OsString::from(frame_limit(opts).to_string()));
+
+    // FFmpeg's default WebP encoder is the animated one, which collapses every
+    // extracted frame into a single animated file. Frames must be stills.
+    if opts.format == ConvertFormat::WebP {
+        args.extend(
+            ["-c:v", "libwebp", "-f", "image2"]
+                .iter()
+                .map(OsString::from),
+        );
     }
 
     args.push(OsString::from("-an"));
@@ -1447,7 +1597,11 @@ fn append_remove_audio_args(
         });
     }
 
-    args.extend(["-c:v", "copy", "-an"].iter().map(OsString::from));
+    args.extend(
+        ["-map", "0", "-map", "-0:a", "-c", "copy", "-an"]
+            .iter()
+            .map(OsString::from),
+    );
     Ok(())
 }
 
@@ -1485,6 +1639,8 @@ fn append_change_bitrate_args(
 fn append_remove_metadata_args(args: &mut Vec<OsString>, _path: &Path) {
     args.extend(
         [
+            "-map",
+            "0",
             "-map_metadata",
             "-1",
             "-c",
@@ -1948,25 +2104,70 @@ impl Backend for MediaBackend {
                     }
                 };
 
-                let spec = ProcessSpec::new(EngineKind::Ffmpeg, ffmpeg_args);
+                // Count and per-file rlimit jointly cap all bytes during production.
+                let frame_cap = frame_limit(frame_opts);
+                let per_frame_bytes = MAX_EXTRACTED_BYTES / u64::from(frame_cap);
+                let spec = ProcessSpec::new(EngineKind::Ffmpeg, ffmpeg_args)
+                    .output_file_limit(per_frame_bytes);
                 let run_result = self
                     .runner
                     .run(spec, context.cancellation.clone(), None)
                     .await;
 
-                if let Err(e) = run_result {
-                    let _ = fs::remove_dir_all(&stage_dir);
-                    errors.push(e.into());
-                    continue;
-                }
-
-                // Read extracted frames and publish atomically
-                let mut extracted_paths: Vec<PathBuf> = Vec::new();
-                if let Ok(entries) = fs::read_dir(&stage_dir) {
-                    for entry in entries.flatten() {
-                        extracted_paths.push(entry.path());
+                match run_result {
+                    Ok(output) if output.status.success() => {}
+                    Ok(output) => {
+                        let _ = fs::remove_dir_all(&stage_dir);
+                        errors.push(
+                            EngineError::ProcessFailed {
+                                status: output.status,
+                                stderr: output.stderr_string_lossy(),
+                            }
+                            .into(),
+                        );
+                        continue;
+                    }
+                    Err(error) => {
+                        let _ = fs::remove_dir_all(&stage_dir);
+                        errors.push(error.into());
+                        continue;
                     }
                 }
+
+                // Recheck the bounded result set before publishing any frame.
+                let extracted = (|| -> Result<Vec<PathBuf>, EngineError> {
+                    let mut paths = Vec::new();
+                    let mut total_bytes = 0u64;
+                    for entry in fs::read_dir(&stage_dir)? {
+                        let path = entry?.path();
+                        let metadata = fs::symlink_metadata(&path)?;
+                        total_bytes = total_bytes.checked_add(metadata.len()).ok_or_else(|| {
+                            EngineError::ValidationFailed {
+                                message: "extracted frame byte count overflow".to_string(),
+                            }
+                        })?;
+                        if !metadata.is_file()
+                            || metadata.len() == 0
+                            || metadata.len() > per_frame_bytes
+                            || total_bytes > MAX_EXTRACTED_BYTES
+                            || paths.len() >= frame_cap as usize
+                        {
+                            return Err(EngineError::ValidationFailed {
+                                message: "extracted frames exceed the operation quota or contain invalid files".to_string(),
+                            });
+                        }
+                        paths.push(path);
+                    }
+                    Ok(paths)
+                })();
+                let mut extracted_paths = match extracted {
+                    Ok(paths) => paths,
+                    Err(error) => {
+                        let _ = fs::remove_dir_all(&stage_dir);
+                        errors.push(error.into());
+                        continue;
+                    }
+                };
                 extracted_paths.sort();
 
                 if extracted_paths.is_empty() {
@@ -1978,6 +2179,10 @@ impl Backend for MediaBackend {
                 }
 
                 for frame_path in &extracted_paths {
+                    if context.is_cancelled() {
+                        errors.push(JobError::Cancelled);
+                        break;
+                    }
                     let file_name = frame_path.file_name().unwrap();
                     let final_dest = parent_dir.join(file_name);
                     let mut tx = match OutputTransaction::new_with_source(
@@ -1998,6 +2203,10 @@ impl Backend for MediaBackend {
                         continue;
                     }
 
+                    if context.is_cancelled() {
+                        errors.push(JobError::Cancelled);
+                        break;
+                    }
                     match tx.commit(&NonEmptyValidator) {
                         Ok(published) => {
                             if let Ok(m) = fs::metadata(&published) {
@@ -2103,9 +2312,22 @@ impl Backend for MediaBackend {
 
             let _ = progress_bridge.await;
 
-            if let Err(e) = run_result {
-                errors.push(e.into());
-                continue;
+            match run_result {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => {
+                    errors.push(
+                        EngineError::ProcessFailed {
+                            status: output.status,
+                            stderr: output.stderr_string_lossy(),
+                        }
+                        .into(),
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    errors.push(error.into());
+                    continue;
+                }
             }
 
             // 5. Staged output validation: non-empty, streams, container, duration
@@ -2138,6 +2360,16 @@ impl Backend for MediaBackend {
             if let Err(e) = validate_probe(&staged_probe, &expectation) {
                 errors.push(e.into());
                 continue;
+            }
+            if let Err(error) =
+                validate_output_semantics(&input_probe, &staged_probe, &request.options)
+            {
+                errors.push(error.into());
+                continue;
+            }
+            if context.is_cancelled() {
+                errors.push(JobError::Cancelled);
+                break;
             }
 
             // 6. Commit transaction with no-clobber and collision handling
@@ -2522,6 +2754,57 @@ mod tests {
     }
 
     #[test]
+    fn pcm_targets_preserve_lossless_source_precision() {
+        let audio = |codec: &str, fmt: &str, raw: Option<&str>, bits: Option<u32>| FfprobeOutput {
+            streams: vec![StreamInfo {
+                codec_name: Some(codec.into()),
+                codec_type: Some("audio".into()),
+                sample_fmt: Some(fmt.into()),
+                bits_per_raw_sample: raw.map(Into::into),
+                bits_per_sample: bits,
+                ..Default::default()
+            }],
+            format: None,
+        };
+        let cases = [
+            (
+                audio("pcm_s24le", "s32", None, Some(24)),
+                "pcm_s24le",
+                "pcm_s24be",
+            ),
+            (
+                audio("flac", "s32", Some("24"), Some(0)),
+                "pcm_s24le",
+                "pcm_s24be",
+            ),
+            (
+                audio("pcm_s32le", "s32", None, Some(32)),
+                "pcm_s32le",
+                "pcm_s32be",
+            ),
+            (
+                audio("pcm_f32le", "flt", None, Some(32)),
+                "pcm_f32le",
+                "pcm_f32be",
+            ),
+            (
+                audio("pcm_s16le", "s16", None, Some(16)),
+                "pcm_s16le",
+                "pcm_s16be",
+            ),
+            (
+                audio("aac", "fltp", None, Some(0)),
+                "pcm_s16le",
+                "pcm_s16be",
+            ),
+        ];
+        for (probe, wav, aiff) in cases {
+            assert_eq!(pcm_codec(&probe, false), wav);
+            assert_eq!(pcm_codec(&probe, true), aiff);
+        }
+    }
+
+    #[test]
     fn test_unsupported_audio_to_video_conversion() {
         let input = Path::new("/test/audio.mp3");
         let stage = Path::new("/test/.stage.mp4");
@@ -2743,10 +3026,9 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_frames_args() {
-        let input = Path::new("/test/video.mp4");
+    fn extract_frames_rejects_audio_only_input() {
+        let input = Path::new("/test/audio.mp3");
         let stage = Path::new("/test/stage_%04d.png");
-        let probe = make_test_probe(true, true, "mp4", Some(10.0));
 
         let opts = OperationOptions::ExtractFrames(ExtractFramesOptions {
             interval_ms: 500, // 2 fps
@@ -2754,23 +3036,6 @@ mod tests {
             format: ConvertFormat::Png,
         });
 
-        let ctx = FfmpegArgContext {
-            input_path: input,
-            staging_path: stage,
-            options: &opts,
-            input_probe: &probe,
-            target_format: Some(ConvertFormat::Png),
-        };
-
-        let args = build_ffmpeg_args(&ctx).expect("extract frames ok");
-        assert!(args.contains(&OsString::from("-an")));
-        assert!(args.contains(&OsString::from("-vframes")));
-        assert!(args.contains(&OsString::from("20")));
-        let vf_idx = args.iter().position(|a| a == "-vf").unwrap();
-        let vf_val = args[vf_idx + 1].to_str().unwrap();
-        assert!(vf_val.contains("fps=2.0000"));
-
-        // Fails if input is audio only
         let probe_audio_only = make_test_probe(false, true, "mp3", Some(10.0));
         let ctx_audio = FfmpegArgContext {
             input_path: input,

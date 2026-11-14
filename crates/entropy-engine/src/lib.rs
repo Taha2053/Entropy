@@ -22,6 +22,7 @@ pub mod file_utils;
 pub mod heif;
 pub mod image_backend;
 pub mod media;
+pub mod office;
 pub mod output;
 pub mod pdf;
 pub mod pdf_organizer;
@@ -29,7 +30,6 @@ pub mod process;
 pub mod registry;
 pub mod scheduler;
 pub mod slide_backend;
-pub mod slide_font;
 pub mod spreadsheet_backend;
 pub mod subtitle_backend;
 pub mod workflow;
@@ -300,4 +300,13 @@ mod tests {
         assert!(output_path.exists());
         assert_eq!(fs::read(&output_path).unwrap(), b"valid payload");
     }
+}
+
+// The re-executed unit-test binary must enter the real worker, not recursively
+// run the entire test suite. Production hosts enter it before application setup.
+#[cfg(test)]
+#[test]
+#[ignore = "subprocess entrypoint for the isolated PDF parser"]
+fn entropy_pdf_worker_entry() {
+    std::process::exit(pdf::run_pdf_worker_from_env().expect("PDF worker environment"));
 }

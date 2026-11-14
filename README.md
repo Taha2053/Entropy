@@ -8,7 +8,7 @@
 
 ## ⚡ Quick Start: Download & Run (Alpha)
 
-Entropy distributes as a self-contained application with **zero external dependencies** — FFmpeg, FFprobe, QPDF, Ghostscript, and graphical runtimes are bundled directly into the package.
+Entropy packages its processing engines privately: FFmpeg, FFprobe, QPDF (optional), Ghostscript, jpegtran, libheif's `heif-dec`/`heif-enc`, bsdtar, and LibreOffice 24.2. A full engine bundle is ~1.1 GiB. A compatible Linux desktop runtime (GTK 4.14, libadwaita 1.5) is required; optional Bluetooth sharing and Terminal actions use installed local desktop applications.
 
 ### Option 1: Standalone `.AppImage` (Recommended)
 Download `Entropy-x86_64.AppImage`, make it executable, and run:
@@ -18,18 +18,11 @@ chmod +x Entropy-x86_64.AppImage
 ./Entropy-x86_64.AppImage
 ```
 
-### Option 2: Portable `.tar.gz` Bundle
-Download `Entropy-v0.1.0-alpha.1-x86_64.tar.gz`, unpack, and run:
+### Option 2: Per-user install from a built AppDir
+`scripts/package-appimage.py` produces an AppDir alongside the AppImage. To integrate it with desktop menus and Dolphin without root:
 
 ```bash
-tar -xzf Entropy-v0.1.0-alpha.1-x86_64.tar.gz
-cd Entropy-v0.1.0-alpha.1-x86_64
-
-# Run immediately:
-./AppRun
-
-# (Optional) Integrate with your desktop menus & Dolphin file manager without root:
-python3 scripts/install-user.py --appdir .
+python3 scripts/install-user.py --appdir dist-native/io.entropy.Entropy.AppDir
 ```
 
 ---
@@ -58,7 +51,7 @@ Entropy replaces tedious multi-step conversion utilities with a fast, context-aw
 ```
 
 ### How to Use the Wheel:
-1. **Drag & Drop (KDE Dolphin / X11)**:
+1. **Drag & Drop (KDE Dolphin / X11 only)**:
    - Select one or more files in Dolphin and start dragging.
    - Move past the motion threshold; the radial wheel instantly opens under your pointer.
    - Drop onto any wedge to execute the action immediately.
@@ -74,20 +67,41 @@ Entropy replaces tedious multi-step conversion utilities with a fast, context-aw
    - The inner circle displays the exact combined file size (e.g. `310 KB`, `1.4 MB`) with zero visual clutter.
    - Tactile, whisper-quiet click sounds confirm category toggles and wedge selections.
 
+
+### Linux file actions
+
+The Actions wheel provides Bluetooth sharing, a floating file shelf, clipboard
+Copy, destination-picker Move, Copy Path, and Terminal, with existing inspection,
+rename, duplicate, and duplicate-search actions available through More actions.
+Copy places local file references on the clipboard for pasting in Dolphin or
+Files; it does not create a disk copy until pasted. Copy Path uses one path per
+line. The shelf holds references, not copies; removing a shelf item never deletes
+its source. Edge placement is available on X11; Wayland leaves placement to the compositor.
+
+Bluetooth sharing and Terminal integrate with installed desktop applications.
+They are not bundled processing engines. Their wheel entries are hidden when the
+required desktop application is missing; there is no cloud-sharing fallback.
+Folders are sent as a temporary local ZIP, deleted after the Bluetooth sender exits.
+Bluetooth transfer itself is unverified: it needs paired hardware, which no
+recorded test has exercised.
+Global wheel triggers remain X11-only; Wayland uses the in-app/context-menu
+entry points.
 ---
 
 ## 🛠️ File-Processing Capabilities
 
-Every processing operation runs strictly on your machine using mature, audited, bundled engines:
+Every processing operation runs locally using in-process Rust code or private bundled engines. See [`docs/FORMATS.md`](docs/FORMATS.md) for the exact matrix and which operations are proven on a real bundle.
 
 | Category | Supported Formats | Operations |
 | :--- | :--- | :--- |
-| **Images** | PNG, JPEG, WebP, AVIF, TIFF, BMP | Format conversion, lossless compression (Oxipng), adjustable lossy encoding, resize, crop, rotate, EXIF metadata removal. |
-| **Video** | MP4, WebM, MKV, AVI, MOV | Transcoding, presets (High Quality, Balanced, Small File, Web Optimized), bitrate & resolution adjustment, trim, audio extraction, remove audio, GIF generation. |
-| **Audio** | MP3, WAV, FLAC, OGG, Opus, AAC | Transcoding, bitrate adjustments, audio trimming, lossless preservation, metadata inspection & scrubbing. |
-| **PDF Documents** | PDF | Dedicated visual page organizer (drag-and-drop page reordering, page extraction, rotation, split, merge), lossless structural optimization (QPDF), lossy raster compression (Ghostscript). |
-| **Archives** | ZIP, TAR, GZIP | Secure creation, inspection, and extraction with built-in path-traversal safeguards and zip-bomb protection. |
-| **File Utilities** | Any file / directory | Cryptographic deduplication (BLAKE3), batch renaming, filename normalization, metadata inspection. |
+| **Images** | PNG, JPEG, WebP, HEIC, AVIF, TIFF, BMP; SVG input-only; PDF export | Conversion, lossless optimization (oxipng), lossless JPEG transforms (jpegtran `-perfect`), animated WebP preserved, HEIC primary image decode, resize, crop, rotate, metadata removal. HEIC/AVIF need the bundled heif engines. |
+| **Video** | MP4, WebM, MKV, AVI, MOV → also WMV, GIF, MP3 | Transcoding with High Quality / Balanced / Small File / Web presets, trim, audio extraction, remove audio, frame extraction. |
+| **Audio** | MP3, WAV, FLAC, OGG, Opus, AAC, AIFF → also WMA | Transcoding, bitrate change, trim, metadata removal. |
+| **PDF Documents** | PDF | Visual page organizer, merge, split, extract, rotate (lopdf); lossless optimization (QPDF or lopdf); lossy compression and rendering (Ghostscript); PDF→PPTX/DOCX (LibreOffice). |
+| **Office** | DOCX, RTF, TXT, MD, HTML, EPUB; PPTX (PPT input-only); XLSX, ODS, CSV, TSV (XLS input-only) | Document export, presentation → PDF/JPEG/PNG, spreadsheet conversion (multi-sheet CSV/TSV writes one file per sheet). |
+| **Subtitles** | SRT, VTT | SRT/VTT/TXT conversion. |
+| **Archives** | ZIP, TAR, TAR.GZ, GZIP; RAR input-only | Creation (ZIP/TAR/TAR.GZ), inspection, and extraction with path-traversal, link, quota, and 200:1 ratio safeguards. |
+| **File Utilities** | Any file / directory | BLAKE3 duplicate finding, batch renaming, JSON inspection report. |
 
 ---
 
@@ -95,15 +109,15 @@ Every processing operation runs strictly on your machine using mature, audited, 
 
 - **100% Offline & Private**: Zero telemetry, zero analytics, zero external network connections, zero cloud fallbacks. Your files never leave your computer.
 - **Originals Always Preserved**: Operations stage outputs beside destination files and publish using Linux atomic filesystem primitives (`SYS_renameat2` with `RENAME_NOREPLACE`). Existing files are never silently overwritten.
-- **Sandboxed Path Resolution**: Processing engines (FFmpeg, FFprobe, QPDF, Ghostscript) resolve exclusively from the private installation bundle — never from system `PATH` and never via shell interpolation.
+- **Private, Contained Engines**: Processing engines resolve exclusively from the verified private bundle — never from system `PATH` and never via a shell. Each runs with a cleared environment, private 0700 temp/home directories, resource limits, its own process group, and (Linux x86-64) a seccomp filter that denies IP sockets and `io_uring`.
 
 ---
 
 ## 💻 System Requirements
 
 - **Operating System**: Ubuntu 24.04 LTS (x86_64) or compatible Linux distribution.
-- **Display Server**: X11 or Wayland (active XDND drag destination supported under KDE Plasma X11; file manager ServiceMenu and GUI workspaces supported across all environments).
-- **Desktop Libraries**: GTK 4.14+ and Libadwaita 1.5+ (pre-bundled in release packages).
+- **Display Server**: X11 for global triggers (active XDND drag destination under KDE Plasma X11). On Wayland global triggers are disabled; the tray, Dolphin ServiceMenu, Nautilus action, and in-app entry points remain.
+- **Desktop Libraries**: GTK 4.14+ and libadwaita 1.5+ from the host Ubuntu runtime (not bundled).
 
 ---
 
@@ -127,7 +141,7 @@ The compiled release executable is generated at `target/release/entropy`.
 
 ### 3. Run Test Suite
 ```bash
-# 426 workspace unit and integration tests:
+# Workspace unit and integration tests:
 cargo test --workspace
 
 # Packaging integrity tests:
@@ -163,4 +177,4 @@ python3 scripts/package-appimage.py \
 
 ## 📄 License
 
-Entropy is free and open-source software licensed under the **GNU Affero General Public License v3.0 or later** (`AGPL-3.0-or-later`). Bundled third-party components (FFmpeg, Ghostscript, QPDF) retain their respective open-source licenses as documented in [`docs/DEPENDENCIES.md`](docs/DEPENDENCIES.md).
+Entropy is free and open-source software licensed under the **GNU Affero General Public License v3.0 or later** (`AGPL-3.0-or-later`). Bundled third-party components (FFmpeg, Ghostscript, QPDF, jpegtran, libheif, libarchive, LibreOffice and its library closure, PDFium) retain their respective licenses as documented in [`docs/DEPENDENCIES.md`](docs/DEPENDENCIES.md).

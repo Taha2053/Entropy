@@ -38,27 +38,53 @@ WHEEL_ICONS: dict[str, str] = {
     "entropy-search-symbolic.svg": "search.svg",
     "entropy-rename-symbolic.svg": "pencil.svg",
     "entropy-more-symbolic.svg": "more-horizontal.svg",
+    "entropy-share-symbolic.svg": "bluetooth.svg",
+    "entropy-shelf-symbolic.svg": "panel-right.svg",
+    "entropy-terminal-symbolic.svg": "terminal.svg",
 }
 
 # Format-specific conversion icons: (Entropy symbolic name, Official Lucide icon name)
 FORMAT_ICONS: dict[str, str] = {
-    "entropy-format-webp-symbolic.svg": "globe.svg",
-    "entropy-format-png-symbolic.svg": "image.svg",
-    "entropy-format-jpeg-symbolic.svg": "camera.svg",
+    "entropy-format-aac-symbolic.svg": "speaker.svg",
+    "entropy-format-aiff-symbolic.svg": "disc-3.svg",
+    "entropy-format-avi-symbolic.svg": "videotape.svg",
     "entropy-format-avif-symbolic.svg": "sparkles.svg",
-    "entropy-format-tiff-symbolic.svg": "scan.svg",
     "entropy-format-bmp-symbolic.svg": "grid.svg",
-    "entropy-format-pdf-symbolic.svg": "file-text.svg",
-    "entropy-format-mp4-symbolic.svg": "video.svg",
-    "entropy-format-webm-symbolic.svg": "monitor-play.svg",
-    "entropy-format-mkv-symbolic.svg": "clapperboard.svg",
-    "entropy-format-gif-symbolic.svg": "film.svg",
-    "entropy-format-mp3-symbolic.svg": "music.svg",
+    "entropy-format-csv-symbolic.svg": "table.svg",
+    "entropy-format-docx-symbolic.svg": "file-text.svg",
+    "entropy-format-epub-symbolic.svg": "book-open.svg",
     "entropy-format-flac-symbolic.svg": "headphones.svg",
-    "entropy-format-wav-symbolic.svg": "audio-waveform.svg",
+    "entropy-format-gif-symbolic.svg": "film.svg",
+    "entropy-format-heic-symbolic.svg": "aperture.svg",
+    "entropy-format-html-symbolic.svg": "code-xml.svg",
+    "entropy-format-jpeg-symbolic.svg": "camera.svg",
+    "entropy-format-m4a-symbolic.svg": "music-2.svg",
+    "entropy-format-md-symbolic.svg": "file-code.svg",
+    "entropy-format-mkv-symbolic.svg": "clapperboard.svg",
+    "entropy-format-mov-symbolic.svg": "film.svg",
+    "entropy-format-mp3-symbolic.svg": "music.svg",
+    "entropy-format-mp4-symbolic.svg": "video.svg",
+    "entropy-format-ods-symbolic.svg": "sheet.svg",
     "entropy-format-ogg-symbolic.svg": "radio.svg",
     "entropy-format-opus-symbolic.svg": "volume-2.svg",
-    "entropy-format-aac-symbolic.svg": "speaker.svg",
+    "entropy-format-pages-symbolic.svg": "notebook.svg",
+    "entropy-format-pdf-symbolic.svg": "file-text.svg",
+    "entropy-format-png-symbolic.svg": "image.svg",
+    "entropy-format-pptx-symbolic.svg": "presentation.svg",
+    "entropy-format-srt-symbolic.svg": "subtitles.svg",
+    "entropy-format-tar-symbolic.svg": "package.svg",
+    "entropy-format-targz-symbolic.svg": "folder-archive.svg",
+    "entropy-format-tiff-symbolic.svg": "scan.svg",
+    "entropy-format-tsv-symbolic.svg": "table-2.svg",
+    "entropy-format-txt-symbolic.svg": "scroll-text.svg",
+    "entropy-format-vtt-symbolic.svg": "captions.svg",
+    "entropy-format-wav-symbolic.svg": "audio-waveform.svg",
+    "entropy-format-webm-symbolic.svg": "monitor-play.svg",
+    "entropy-format-webp-symbolic.svg": "globe.svg",
+    "entropy-format-wma-symbolic.svg": "cassette-tape.svg",
+    "entropy-format-wmv-symbolic.svg": "tv-2.svg",
+    "entropy-format-xlsx-symbolic.svg": "file-spreadsheet.svg",
+    "entropy-format-zip-symbolic.svg": "file-archive.svg",
     "entropy-mute-symbolic.svg": "volume-x.svg",
 }
 
@@ -150,6 +176,9 @@ def generate_gresource_xml() -> None:
     lines.append('  </gresource>')
     lines.append('  <gresource prefix="/io/entropy/Entropy/icons/scalable/apps">')
     lines.append('    <file alias="io.entropy.Entropy.svg">icons/io.entropy.Entropy.svg</file>')
+    lines.append('  </gresource>')
+    lines.append('  <gresource prefix="/io/entropy/Entropy/sounds">')
+    lines.append('    <file alias="wheel-switch.ogg">sounds/wheel-switch.ogg</file>')
     lines.append('  </gresource>')
     lines.append('</gresources>')
     lines.append('')

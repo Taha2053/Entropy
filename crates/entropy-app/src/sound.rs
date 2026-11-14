@@ -11,14 +11,24 @@ static SOUND_FILE: OnceLock<Option<String>> = OnceLock::new();
 pub fn play_wheel_switch_sound() {
     std::thread::spawn(|| {
         let sound_path = SOUND_FILE.get_or_init(|| {
-            // First preference: extract from embedded GResource to tempdir
+            // First preference: extract from the embedded GResource into the
+            // per-user runtime directory. A fixed name in shared /tmp would let
+            // another local user pre-plant a symlink or file at that path.
             if let Ok(bytes) = gtk::gio::resources_lookup_data(
                 "/io/entropy/Entropy/sounds/wheel-switch.ogg",
                 gtk::gio::ResourceLookupFlags::NONE,
             ) {
-                let tmp_path = std::env::temp_dir().join("entropy-wheel-switch.ogg");
-                if std::fs::write(&tmp_path, bytes.as_ref()).is_ok() {
-                    return Some(tmp_path.to_string_lossy().into_owned());
+                let runtime_dir = gtk::glib::user_runtime_dir();
+                let target = runtime_dir.join("entropy-wheel-switch.ogg");
+                let written = tempfile::Builder::new()
+                    .prefix(".entropy-wheel-switch")
+                    .tempfile_in(&runtime_dir)
+                    .and_then(|mut file| {
+                        std::io::Write::write_all(&mut file, bytes.as_ref())?;
+                        file.persist(&target).map_err(|error| error.error)
+                    });
+                if written.is_ok() {
+                    return Some(target.to_string_lossy().into_owned());
                 }
             }
 

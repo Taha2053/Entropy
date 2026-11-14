@@ -310,6 +310,10 @@ pub const MAX_AUDIO_BITRATE_KBPS: u32 = 10_000;
 /// Maximum allowable media frame dimension in pixels (16K width/height).
 pub const MAX_MEDIA_DIMENSION: u32 = 16_384;
 
+/// Maximum total pages requested by one extraction or explicit split selection.
+/// Validate cardinality before any inclusive ranges are expanded.
+pub const MAX_SELECTED_PAGES: u64 = 100_000;
+
 /// Image compression strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CompressionMode {
@@ -457,7 +461,7 @@ pub struct CreateArchiveOptions {
 /// Options for archive extraction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractArchiveOptions {
-    /// Destination directory.
+    /// Absolute destination directory.
     pub destination: PathBuf,
 }
 
@@ -661,6 +665,9 @@ pub enum ValidationError {
     #[error("crop area must have non-zero width and height")]
     ZeroCropArea,
 
+    #[error("crop coordinates and dimensions overflow the supported range")]
+    CropBoundsOverflow,
+
     #[error("trim start ({start_ms} ms) must be before end ({end_ms} ms)")]
     TrimRangeInvalid { start_ms: u64, end_ms: u64 },
 
@@ -676,6 +683,9 @@ pub enum ValidationError {
     #[error("page number must be ≥ 1")]
     ZeroPageNumber,
 
+    #[error("page selection exceeds the maximum of {max} pages")]
+    PageSelectionTooLarge { max: u64 },
+
     #[error("compression level must be 0–9, got {0}")]
     CompressionLevelOutOfRange(u8),
 
@@ -684,6 +694,9 @@ pub enum ValidationError {
 
     #[error("extract destination must not be empty")]
     EmptyExtractDestination,
+
+    #[error("extract destination path is relative: {}", .0.display())]
+    RelativeExtractDestination(PathBuf),
 
     #[error("merge requires at least 2 inputs, got {0}")]
     MergeTooFewInputs(usize),
@@ -792,10 +805,21 @@ fn validate_options(opts: &OperationOptions, errs: &mut Vec<ValidationError>) {
             if o.width == Some(0) || o.height == Some(0) {
                 errs.push(ValidationError::ZeroDimension);
             }
+            for dimension in [o.width, o.height].into_iter().flatten() {
+                if dimension > MAX_MEDIA_DIMENSION {
+                    errs.push(ValidationError::DimensionExceedsMax {
+                        got: dimension,
+                        max: MAX_MEDIA_DIMENSION,
+                    });
+                }
+            }
         }
         OperationOptions::Crop(o) => {
             if o.width == 0 || o.height == 0 {
                 errs.push(ValidationError::ZeroCropArea);
+            }
+            if o.x.checked_add(o.width).is_none() || o.y.checked_add(o.height).is_none() {
+                errs.push(ValidationError::CropBoundsOverflow);
             }
         }
         OperationOptions::Trim(o) => {
@@ -812,6 +836,7 @@ fn validate_options(opts: &OperationOptions, errs: &mut Vec<ValidationError>) {
             }
         }
         OperationOptions::Split(o) => {
+            let mut count = 0u64;
             for r in &o.ranges {
                 if r.start == 0 || r.end == 0 {
                     errs.push(ValidationError::ZeroPageNumber);
@@ -822,11 +847,24 @@ fn validate_options(opts: &OperationOptions, errs: &mut Vec<ValidationError>) {
                         end: r.end,
                     });
                 }
+                if r.start > 0 && r.start <= r.end {
+                    count = count.saturating_add(u64::from(r.end) - u64::from(r.start) + 1);
+                }
+            }
+            if count > MAX_SELECTED_PAGES || o.ranges.len() as u64 > MAX_SELECTED_PAGES {
+                errs.push(ValidationError::PageSelectionTooLarge {
+                    max: MAX_SELECTED_PAGES,
+                });
             }
         }
         OperationOptions::ExtractPages(o) => {
             if o.pages.is_empty() {
                 errs.push(ValidationError::EmptyPageList);
+            }
+            if o.pages.len() as u64 > MAX_SELECTED_PAGES {
+                errs.push(ValidationError::PageSelectionTooLarge {
+                    max: MAX_SELECTED_PAGES,
+                });
             }
             for &p in &o.pages {
                 if p == 0 {
@@ -844,6 +882,10 @@ fn validate_options(opts: &OperationOptions, errs: &mut Vec<ValidationError>) {
         OperationOptions::ExtractArchive(o) => {
             if o.destination.as_os_str().is_empty() {
                 errs.push(ValidationError::EmptyExtractDestination);
+            } else if !o.destination.is_absolute() {
+                errs.push(ValidationError::RelativeExtractDestination(
+                    o.destination.clone(),
+                ));
             }
         }
         OperationOptions::Rename(o) => {
@@ -1509,6 +1551,19 @@ mod tests {
             errs.iter()
                 .any(|e| matches!(e, ValidationError::EmptyExtractDestination))
         );
+    }
+
+    #[test]
+    fn relative_extract_destinations_are_rejected() {
+        for destination in [".", "out", "../out"] {
+            let request = valid_request(
+                OperationId::ExtractArchive,
+                presets::extract_to(destination),
+            );
+            assert!(validate_request(&request).contains(
+                &ValidationError::RelativeExtractDestination(PathBuf::from(destination))
+            ));
+        }
     }
 
     #[test]

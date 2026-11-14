@@ -20,6 +20,24 @@ pub const MAX_NAME_BYTES: usize = 4096;
 pub const MAX_SELECTED_PATHS: usize = 256;
 pub const RESOLUTION_TIMEOUT: Duration = Duration::from_millis(150);
 
+async fn within_resolution_deadline<T>(
+    resolution: impl Future<Output = Result<T, AccessibilityError>>,
+) -> Result<T, AccessibilityError> {
+    let runtime = zruntime::SharedRuntime::current()
+        .map_err(|error| AccessibilityError::Communication(error.to_string()))?;
+    let mut timer = std::pin::pin!(runtime.sleep(RESOLUTION_TIMEOUT));
+    let mut resolution = std::pin::pin!(resolution);
+    std::future::poll_fn(|context| {
+        if timer.as_mut().poll(context).is_ready() {
+            return std::task::Poll::Ready(Err(AccessibilityError::Timeout(
+                "accessibility selection exceeded 150 ms".into(),
+            )));
+        }
+        resolution.as_mut().poll(context)
+    })
+    .await
+}
+
 #[proxy(
     default_service = "org.a11y.Bus",
     default_path = "/org/a11y/bus",
@@ -152,15 +170,6 @@ impl From<Rect> for (i32, i32, i32, i32) {
 pub struct ResolvedSelection {
     pub paths: Vec<PathBuf>,
     pub anchor_extents: Option<Rect>,
-}
-
-impl ResolvedSelection {
-    pub fn new(paths: Vec<PathBuf>, anchor_extents: Option<Rect>) -> Self {
-        Self {
-            paths,
-            anchor_extents,
-        }
-    }
 }
 
 /// Test whether a bit index is set in an AT-SPI 64-bit state words bitmask.
@@ -747,11 +756,6 @@ impl DolphinResolver {
         Self::connect_to_address_async(&addr).await
     }
 
-    /// Connect directly to a specified accessibility bus address.
-    pub fn connect_to_address(addr: &str) -> Result<Self, AccessibilityError> {
-        zbus::block_on(Self::connect_to_address_async(addr))
-    }
-
     /// Connect async directly to a specified accessibility bus address.
     pub async fn connect_to_address_async(addr: &str) -> Result<Self, AccessibilityError> {
         let conn = zbus::connection::Builder::address(addr)
@@ -766,60 +770,30 @@ impl DolphinResolver {
         Ok(Self { conn })
     }
 
-    /// Construct resolver from an established zbus connection.
-    pub fn from_connection(conn: zbus::Connection) -> Self {
-        Self { conn }
-    }
-
-    /// Check if accessibility bus connection is open.
-    pub fn availability(&self) -> bool {
-        !self.conn.is_closed()
-    }
-
-    /// Convenience alias for availability.
-    pub fn is_available(&self) -> bool {
-        self.availability()
-    }
     /// Probe if the accessibility bus is currently reachable on the system.
     pub fn probe_available() -> bool {
         Self::connect().is_ok()
     }
-
-    /// Access inner D-Bus connection.
-    pub fn connection(&self) -> &zbus::Connection {
-        &self.conn
-    }
-
     /// Resolve selection synchronously within the strict 150 ms deadline.
     pub fn resolve(
         &self,
         pointer: impl Into<Point>,
         active_pid: Option<u32>,
     ) -> Result<Option<ResolvedSelection>, AccessibilityError> {
-        let (tx, rx) = std::sync::mpsc::channel();
         let pointer = pointer.into();
-        let this = self.clone();
-        let _ = std::thread::Builder::new()
-            .name("entropy-atspi-resolve".to_string())
-            .spawn(move || {
-                let res = zbus::block_on(this.resolve_async(pointer, active_pid));
-                let _ = tx.send(res);
-            });
-        match rx.recv_timeout(RESOLUTION_TIMEOUT) {
-            Ok(res) => res,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(AccessibilityError::Timeout(
-                "Selection resolution exceeded 150 ms deadline".to_string(),
-            )),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Err(AccessibilityError::BusUnavailable(
-                    "Resolution thread terminated unexpectedly".to_string(),
-                ))
-            }
-        }
+        zbus::block_on(self.resolve_async(pointer, active_pid))
     }
 
     /// Resolve selection asynchronously within deadline and node bounds.
     pub async fn resolve_async(
+        &self,
+        pointer: Point,
+        active_pid: Option<u32>,
+    ) -> Result<Option<ResolvedSelection>, AccessibilityError> {
+        within_resolution_deadline(self.resolve_selection(pointer, active_pid)).await
+    }
+
+    async fn resolve_selection(
         &self,
         pointer: Point,
         active_pid: Option<u32>,
@@ -1188,6 +1162,35 @@ impl DolphinResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_resolution_times_out_and_drops_inflight_work() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        struct StalledResolution(Arc<AtomicBool>);
+        impl Future for StalledResolution {
+            type Output = Result<(), AccessibilityError>;
+            fn poll(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Self::Output> {
+                std::task::Poll::Pending
+            }
+        }
+        impl Drop for StalledResolution {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let result = zbus::block_on(within_resolution_deadline(StalledResolution(Arc::clone(
+            &dropped,
+        ))));
+        assert!(matches!(result, Err(AccessibilityError::Timeout(_))));
+        assert!(dropped.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn test_pane_selection_single_pane() {

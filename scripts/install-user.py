@@ -3,9 +3,10 @@
 
 The installer copies an already-built AppDir into a stable per-user location,
 then installs launcher, icon, autostart, Dolphin, and Nautilus integration files.
-Existing installations are never overwritten unless --replace is explicit; a
-replacement preserves the previous installation and integration files as
-.timestamped backups.
+Source and copied AppDirs must be link-free and not group/world writable,
+including their roots. Existing installations and CLI launchers are refused
+unless --replace is explicit; replacements preserve timestamped backups.
+An exact existing CLI symlink to the installed AppRun is left unchanged.
 """
 
 from __future__ import annotations
@@ -25,7 +26,17 @@ from typing import Iterable
 
 APP_ID = "io.entropy.Entropy"
 APP_DIR_NAME = "app"
-MAX_MANIFEST_BYTES = 1024 * 1024
+MAX_MANIFEST_BYTES = 8 * 1024 * 1024
+RESOURCE_PREFIXES = ("share/ghostscript/", "engines/libreoffice/", "share/entropy/fonts/")
+PRIVATE_RUNTIME_TREES = (
+    "lib/engine-libraries", "lib/heif/plugins", "share/ghostscript",
+    "engines/libreoffice", "share/entropy/fonts",
+)
+OFFICE_REQUIRED_RESOURCES = tuple(
+    f"engines/libreoffice/program/{name}"
+    for name in ("fundamentalrc", "unorc", "bootstraprc", "sofficerc", "services.rdb", "types.rdb")
+)
+FONT_SUFFIXES = {".ttf", ".ttc", ".otf", ".otc", ".woff", ".woff2", ".pfa", ".pfb"}
 
 
 class InstallError(RuntimeError):
@@ -50,20 +61,53 @@ def _sha256(path: Path) -> str:
 
 
 def _safe_manifest_path(root: Path, value: object) -> Path:
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value or "\0" in value:
         raise InstallError("Engine manifest contains an empty or non-string path")
     relative = PurePosixPath(value)
-    if relative.is_absolute() or ".." in relative.parts or "." in relative.parts:
+    if relative.is_absolute() or ".." in relative.parts or relative.as_posix() != value or value == ".":
         raise InstallError(f"Engine manifest contains unsafe path: {value!r}")
-    resolved = root.joinpath(*relative.parts)
-    if not resolved.is_file() or resolved.is_symlink():
+    resolved = root
+    for part in ("", *relative.parts):
+        resolved /= part
+        try:
+            mode = resolved.lstat().st_mode
+        except OSError as error:
+            raise InstallError(f"Engine manifest file is missing or unsafe: {value}") from error
+        if stat.S_ISLNK(mode) or mode & 0o022:
+            raise InstallError(f"Engine manifest path is unsafe: {value}")
+        if resolved != root.joinpath(*relative.parts) and not stat.S_ISDIR(mode):
+            raise InstallError(f"Engine manifest ancestor is unsafe: {value}")
+    if not stat.S_ISREG(mode):
         raise InstallError(f"Engine manifest file is missing or unsafe: {value}")
     return resolved
 
 
 def validate_appdir(appdir: Path) -> None:
-    """Validate the package surface and every manifest-protected engine file."""
-    appdir = appdir.resolve()
+    """Reject unsafe content and verify manifest files and private runtime inventories."""
+    try:
+        root_mode = appdir.lstat().st_mode
+    except OSError as error:
+        raise InstallError(f"AppDir root is unreadable: {appdir}: {error}") from error
+    if not stat.S_ISDIR(root_mode):
+        raise InstallError(f"AppDir root is not a regular directory: {appdir}")
+    if root_mode & 0o022:
+        raise InstallError(f"AppDir root is writable by group/world: {appdir}")
+
+    def walk_error(error: OSError) -> None:
+        raise InstallError(f"AppDir traversal failed: {error}") from error
+
+    for root, directories, files in os.walk(appdir, onerror=walk_error):
+        for names, is_directory in ((directories, True), (files, False)):
+            for name in names:
+                candidate = Path(root) / name
+                mode = candidate.lstat().st_mode
+                expected_type = stat.S_ISDIR if is_directory else stat.S_ISREG
+                if not expected_type(mode):
+                    kind = "non-directory entry" if is_directory else "non-regular file entry"
+                    raise InstallError(f"AppDir contains {kind}: {candidate}")
+                if mode & 0o022:
+                    raise InstallError(f"AppDir entry is writable by group/world: {candidate}")
+
     required = [
         appdir / "AppRun",
         appdir / f"{APP_ID}.desktop",
@@ -80,37 +124,35 @@ def validate_appdir(appdir: Path) -> None:
     if not os.access(appdir / "usr/bin/entropy", os.X_OK):
         raise InstallError("AppDir Entropy binary is not executable")
 
-    for root, directories, files in os.walk(appdir):
-        for name in directories:
-            candidate = Path(root) / name
-            if candidate.is_symlink() or not candidate.is_dir():
-                raise InstallError(f"AppDir contains non-directory entry: {candidate}")
-        for name in files:
-            candidate = Path(root) / name
-            if candidate.is_symlink() or not candidate.is_file():
-                raise InstallError(f"AppDir contains non-regular file entry: {candidate}")
-
     manifest_path = appdir / "usr/share/entropy/engine-manifest.json"
     if manifest_path.stat().st_size > MAX_MANIFEST_BYTES:
-        raise InstallError("Engine manifest exceeds the 1 MiB install limit")
+        raise InstallError("Engine manifest exceeds the 8 MiB install limit")
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise InstallError(f"Engine manifest is unreadable: {error}") from error
-    if manifest.get("schema_version") != 1:
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
         raise InstallError("Engine manifest schema_version must be 1")
 
+    sections = {}
+    for section in ("engines", "libraries", "resources"):
+        entries = manifest.get(section, {})
+        if not isinstance(entries, dict):
+            raise InstallError(f"Engine manifest {section} must be an object")
+        sections[section] = entries
     records: Iterable[tuple[str, object]] = [
-        *(manifest.get("engines") or {}).items(),
-        *(manifest.get("libraries") or {}).items(),
+        *sections["engines"].items(),
+        *((name, {**info, "path": name} if isinstance(info, dict) else info)
+          for section in ("libraries", "resources")
+          for name, info in sections[section].items()),
     ]
     seen = 0
     for name, raw_info in records:
         if not isinstance(raw_info, dict):
             raise InstallError(f"Engine manifest entry {name!r} is not an object")
-        file_path = _safe_manifest_path(appdir / "usr", raw_info.get("path", name))
+        file_path = _safe_manifest_path(appdir / "usr", raw_info.get("path"))
         expected = raw_info.get("sha256")
-        if not isinstance(expected, str) or len(expected) != 64:
+        if not isinstance(expected, str) or len(expected) != 64 or any(c not in "0123456789abcdefABCDEF" for c in expected):
             raise InstallError(f"Engine manifest entry {name!r} has no valid SHA-256")
         actual = _sha256(file_path)
         if actual != expected.lower():
@@ -120,6 +162,53 @@ def validate_appdir(appdir: Path) -> None:
         seen += 1
     if seen == 0:
         raise InstallError("Engine manifest contains no protected files")
+    for relative in sections["resources"]:
+        if not relative.startswith(RESOURCE_PREFIXES):
+            raise InstallError(f"Unexpected runtime resource path: {relative!r}")
+        resource = _safe_manifest_path(appdir / "usr", relative)
+        with resource.open("rb") as handle:
+            is_elf = handle.read(4) == b"\x7fELF"
+        if relative in sections["libraries"] or any(
+            info.get("path") == relative for info in sections["engines"].values()
+        ) or is_elf:
+            raise InstallError(f"Binary/resource inventory overlap: {relative!r}")
+    for info in sections["engines"].values():
+        if "executable" in info and not isinstance(info["executable"], bool):
+            raise InstallError("Engine manifest executable must be a boolean")
+        if info.get("executable") and not _safe_manifest_path(appdir / "usr", info.get("path")).stat().st_mode & 0o111:
+            raise InstallError(f"Engine marked executable lacks executable bits: {info.get('path')!r}")
+        if not isinstance(info.get("libraries", []), list) or any(
+            not isinstance(relative, str) for relative in info.get("libraries", [])
+        ):
+            raise InstallError("Engine manifest libraries must be a string array")
+        for relative in info.get("libraries", []):
+            if relative not in sections["libraries"]:
+                raise InstallError(f"Companion library has no checksum entry: {relative!r}")
+    protected = sections["libraries"].keys() | sections["resources"].keys() | {
+        info["path"] for info in sections["engines"].values()
+    }
+    for relative in PRIVATE_RUNTIME_TREES:
+        directory = appdir / "usr" / relative
+        if directory.exists():
+            for candidate in directory.rglob("*"):
+                if candidate.is_file() and candidate.relative_to(appdir / "usr").as_posix() not in protected:
+                    raise InstallError(f"Unlisted private runtime file: {candidate}")
+    resources = sections["resources"]
+    if "ghostscript" in sections["engines"] and (
+        "share/ghostscript/Resource/Init/gs_init.ps" not in resources
+        or not any(path.startswith("share/ghostscript/Resource/Font/") for path in resources)
+        or not any(path.startswith("share/ghostscript/iccprofiles/") for path in resources)
+    ):
+        raise InstallError("Ghostscript runtime resource inventory is incomplete")
+    if "libreoffice" in sections["engines"] and (
+        any(path not in resources for path in OFFICE_REQUIRED_RESOURCES)
+        or not any(path.startswith("engines/libreoffice/share/registry/")
+                   and PurePosixPath(path).suffix in {".xcu", ".xcd"} for path in resources)
+        or "share/entropy/fonts/fonts.conf" not in resources
+        or not any(path.startswith("share/entropy/fonts/")
+                   and PurePosixPath(path).suffix.lower() in FONT_SUFFIXES for path in resources)
+    ):
+        raise InstallError("LibreOffice runtime resource inventory is incomplete")
 
 
 def _desktop_exec(path: Path) -> str:
@@ -211,10 +300,69 @@ def _publish_file(path: Path, content: bytes, mode: int, replace: bool, suffix: 
         raise
 
 
+def _validate_cli_link(path: Path, launcher: Path, replace: bool) -> bool:
+    """Only the exact launcher symlink is an idempotent existing CLI entry."""
+    if not os.path.lexists(path):
+        return False
+    if path.is_symlink() and os.readlink(path) == str(launcher):
+        return True
+    if not path.is_symlink() and not path.is_file():
+        raise InstallError(f"Refusing to replace non-file CLI launcher: {path}")
+    if not replace:
+        raise InstallError(f"CLI launcher already exists; use --replace: {path}")
+    return False
+
+
+def _publish_cli_link(path: Path, launcher: Path, replace: bool, suffix: str) -> None:
+    """Preserve replaced files or links without overwriting a backup collision."""
+    if _validate_cli_link(path, launcher, replace):
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not os.path.lexists(path):
+        path.symlink_to(launcher)
+        return
+    with tempfile.TemporaryDirectory(prefix=f".{path.name}.", dir=path.parent) as directory:
+        temporary = Path(directory) / path.name
+        temporary.symlink_to(launcher)
+        while True:
+            backup = _backup_path(path, suffix)
+            try:
+                os.link(path, backup, follow_symlinks=False)
+                break
+            except FileExistsError:
+                continue
+        os.replace(temporary, path)
+
+
+def _ensure_trusted_parent(directory: Path) -> None:
+    """Create missing directories 0755 regardless of umask and reject ancestors the runtime
+    bundle check refuses (group/world-writable without sticky bit, setuid/setgid, foreign owner)."""
+    missing = [path for path in (directory, *directory.parents) if not os.path.lexists(path)]
+    existing = directory.parents[len(missing) - 1] if missing else directory
+    for path in (existing, *existing.parents):
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise InstallError(f"Install path ancestor is not a real directory: {path}")
+        mode = stat.S_IMODE(info.st_mode)
+        if (
+            info.st_uid not in (0, os.geteuid())
+            or (mode & 0o022 and not mode & stat.S_ISVTX)
+            or mode & 0o6000
+        ):
+            raise InstallError(
+                f"Install path ancestor {path} (mode {mode:o}) is writable by other users or "
+                "not owned by you or root; Entropy refuses to load engines beneath it. "
+                "Fix it (e.g. chmod go-w) or choose --install-root elsewhere."
+            )
+    for path in reversed(missing):
+        path.mkdir(mode=0o755)
+        os.chmod(path, 0o755)
+
+
 def _copy_and_publish_appdir(
     source: Path, destination: Path, replace: bool, suffix: str
 ) -> Path | None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_trusted_parent(destination.parent)
     if destination.exists():
         if destination.is_symlink() or not destination.is_dir():
             raise InstallError(f"Refusing to replace non-directory install path: {destination}")
@@ -252,7 +400,9 @@ def install_user(
     xdg_data_home: Path | None = None,
     xdg_config_home: Path | None = None,
 ) -> InstallResult:
-    source = source_appdir.expanduser().resolve()
+    source = source_appdir.expanduser()
+    validate_appdir(source)
+    source = source.resolve()
     home = home.expanduser().resolve()
     data_home = (xdg_data_home or home / ".local/share").expanduser().resolve()
     config_home = (xdg_config_home or home / ".config").expanduser().resolve()
@@ -261,7 +411,6 @@ def install_user(
         if install_root is not None
         else data_home / "entropy" / APP_DIR_NAME
     )
-    validate_appdir(source)
     if (
         install_root == source
         or source in install_root.parents
@@ -274,6 +423,8 @@ def install_user(
         )
 
     suffix = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    cli_link = home / ".local/bin/entropy"
+    _validate_cli_link(cli_link, install_root / "AppRun", replace)
     backup = _copy_and_publish_appdir(source, install_root, replace, suffix)
 
     launcher = install_root / "AppRun"
@@ -331,15 +482,7 @@ def install_user(
         ).encode()
         _publish_file(autostart_entry, autostart_content, 0o600, replace, suffix)
 
-    bin_dir = home / ".local/bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    cli_link = bin_dir / "entropy"
-    if os.path.lexists(cli_link):
-        if replace or cli_link.is_symlink():
-            cli_link.unlink()
-            cli_link.symlink_to(launcher)
-    else:
-        cli_link.symlink_to(launcher)
+    _publish_cli_link(cli_link, launcher, replace, suffix)
 
     return InstallResult(
         install_root=install_root,

@@ -23,11 +23,17 @@ use crate::desktop_trigger::state_machine::{
     CategoryPolicy, HoldStateMachine, ModifierBindings, PollInput, State, StateMachineConfig,
     TriggerCommand,
 };
-use crate::desktop_trigger::trigger::{Trigger, TriggerEvent};
+use crate::desktop_trigger::trigger::{DropPermit, Trigger, TriggerEvent};
 use crate::desktop_trigger::x11::{DesktopSessionType, X11Client, detect_session_type};
 use crate::desktop_trigger::xdnd::{XdndConfig, XdndController};
 use crate::overlay::OverlaySession;
 
+/// Replies never block either the GTK main loop or the desktop coordinator.
+#[derive(Debug, Clone, Copy)]
+pub enum DaemonUiResponse {
+    ActionReady { request_id: u64, ready: bool },
+    DropAccepted { transaction_id: u64, success: bool },
+}
 /// Messages sent from the background desktop trigger thread to the GTK main loop.
 #[derive(Debug, Clone)]
 pub enum DaemonUiMessage {
@@ -58,11 +64,20 @@ pub enum DaemonUiMessage {
         root_x: i32,
         root_y: i32,
     },
+    CheckDropAction {
+        root_x: i32,
+        root_y: i32,
+        request_id: u64,
+        response_tx: Sender<DaemonUiResponse>,
+    },
     CancelOverlay,
     DroppedPaths {
         paths: Vec<PathBuf>,
         root_x: i32,
         root_y: i32,
+        transaction_id: u64,
+        permit: DropPermit,
+        response_tx: Sender<DaemonUiResponse>,
     },
 }
 
@@ -90,14 +105,15 @@ impl Drop for TriggerDaemonHandle {
 
 /// Start the native desktop trigger daemon.
 ///
-/// On Wayland, global triggers are disabled and this function safely returns None.
+/// Global triggers run only in an X11 session. On Wayland (reported by the tray)
+/// or an unidentifiable session they stay disabled and this returns None.
 /// On X11, spawns a lightweight background thread (~16 ms polling when Dolphin is focused)
 /// that forwards UI commands to `OverlaySession` via a GLib channel.
 pub fn start_trigger_daemon(
     overlay_session: Rc<OverlaySession>,
     settings: Rc<RefCell<Settings>>,
 ) -> Option<TriggerDaemonHandle> {
-    if detect_session_type() == DesktopSessionType::Wayland {
+    if detect_session_type() != DesktopSessionType::X11 {
         return None;
     }
 
@@ -106,7 +122,15 @@ pub fn start_trigger_daemon(
     let overlay = overlay_session.clone();
 
     glib::timeout_add_local(Duration::from_millis(16), move || {
-        while let Ok(msg) = rx.borrow_mut().try_recv() {
+        loop {
+            let msg = match rx.borrow_mut().try_recv() {
+                Ok(msg) => msg,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    overlay.cancel();
+                    return glib::ControlFlow::Break;
+                }
+            };
             match msg {
                 DaemonUiMessage::ShowOverlay {
                     root_x,
@@ -139,12 +163,31 @@ pub fn start_trigger_daemon(
                 DaemonUiMessage::CancelOverlay => {
                     overlay.cancel();
                 }
+                DaemonUiMessage::CheckDropAction {
+                    root_x,
+                    root_y,
+                    request_id,
+                    response_tx,
+                } => {
+                    overlay.update_root_pointer(root_x, root_y);
+                    let _ = response_tx.send(DaemonUiResponse::ActionReady {
+                        request_id,
+                        ready: overlay.drag_action_ready(),
+                    });
+                }
                 DaemonUiMessage::DroppedPaths {
                     paths,
                     root_x,
                     root_y,
+                    transaction_id,
+                    permit,
+                    response_tx,
                 } => {
-                    overlay.drop_paths(root_x, root_y, paths);
+                    let success = permit.try_claim() && overlay.drop_paths(root_x, root_y, paths);
+                    let _ = response_tx.send(DaemonUiResponse::DropAccepted {
+                        transaction_id,
+                        success,
+                    });
                 }
             }
         }
@@ -251,6 +294,8 @@ fn run_daemon_loop(
     let mut was_shown = false;
     let mut drag_active = false;
     let mut previous_pause = None;
+    let (response_tx, response_rx) = mpsc::channel();
+    let mut pending_drop_id = None;
 
     while !stop_flag.load(Ordering::Relaxed) {
         let now = start_instant.elapsed();
@@ -268,6 +313,7 @@ fn run_daemon_loop(
                 let _ = ui_sender.send(DaemonUiMessage::CancelOverlay);
                 was_shown = false;
                 drag_active = false;
+                pending_drop_id = None;
             }
             sm.reset_to_idle();
             thread::sleep(Duration::from_millis(50));
@@ -275,9 +321,27 @@ fn run_daemon_loop(
         }
 
         if let Some(xdnd) = xdnd_controller.as_ref() {
+            while let Ok(response) = response_rx.try_recv() {
+                match response {
+                    DaemonUiResponse::ActionReady { request_id, ready } => {
+                        xdnd.set_action_ready(request_id, ready);
+                    }
+                    DaemonUiResponse::DropAccepted {
+                        transaction_id,
+                        success,
+                    } => {
+                        xdnd.acknowledge_drop(transaction_id, success);
+                        if pending_drop_id == Some(transaction_id) {
+                            pending_drop_id = None;
+                            drag_active = false;
+                        }
+                    }
+                }
+            }
             while let Some(event) = xdnd.try_recv_event() {
                 match event {
                     TriggerEvent::Started { anchor, .. } => {
+                        pending_drop_id = None;
                         if was_shown {
                             let _ = ui_sender.send(DaemonUiMessage::CancelOverlay);
                         }
@@ -320,21 +384,60 @@ fn run_daemon_loop(
                             let _ = ui_sender.send(DaemonUiMessage::ChangeCategory { category });
                         }
                     }
-                    TriggerEvent::Commit { paths, root_point } => {
+                    TriggerEvent::CheckDropAction {
+                        request_id,
+                        root_point,
+                    } => {
                         if drag_active {
-                            let _ = ui_sender.send(DaemonUiMessage::DroppedPaths {
+                            if ui_sender
+                                .send(DaemonUiMessage::CheckDropAction {
+                                    root_x: root_point.x,
+                                    root_y: root_point.y,
+                                    request_id,
+                                    response_tx: response_tx.clone(),
+                                })
+                                .is_err()
+                            {
+                                xdnd.cancel();
+                            }
+                        } else {
+                            xdnd.set_action_ready(request_id, false);
+                        }
+                    }
+                    TriggerEvent::Commit {
+                        paths,
+                        root_point,
+                        transaction_id,
+                        permit,
+                    } => {
+                        if drag_active {
+                            pending_drop_id = Some(transaction_id);
+                            let sent = ui_sender.send(DaemonUiMessage::DroppedPaths {
                                 paths,
                                 root_x: root_point.x,
                                 root_y: root_point.y,
+                                transaction_id,
+                                permit: permit.clone(),
+                                response_tx: response_tx.clone(),
                             });
+                            if sent.is_err() {
+                                // No UI can accept the drop: finish it as rejected now.
+                                permit.revoke();
+                                xdnd.acknowledge_drop(transaction_id, false);
+                                pending_drop_id = None;
+                                drag_active = false;
+                            }
+                        } else {
+                            permit.revoke();
+                            xdnd.acknowledge_drop(transaction_id, false);
                         }
-                        drag_active = false;
                     }
-                    TriggerEvent::Cancelled { .. } => {
+                    TriggerEvent::Cancelled => {
                         if drag_active {
                             let _ = ui_sender.send(DaemonUiMessage::CancelOverlay);
                         }
                         drag_active = false;
+                        pending_drop_id = None;
                     }
                     TriggerEvent::Failed { message } => {
                         eprintln!("[drag] trigger failed: {message}");
@@ -342,6 +445,7 @@ fn run_daemon_loop(
                             let _ = ui_sender.send(DaemonUiMessage::CancelOverlay);
                         }
                         drag_active = false;
+                        pending_drop_id = None;
                     }
                 }
             }

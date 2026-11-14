@@ -1,102 +1,113 @@
 # Supported Formats & Operations Matrix
 
-Entropy verifies and enforces strict format contracts across all processing backends. Operations are organized into three primary interaction wheels triggered by dragging files while holding modifier keys:
-- **Shift + Drag → Conversion Wheel**: Target output formats.
-- **Ctrl + Drag → Processing Tools Wheel**: Processing and transformation tools.
-- **Alt + Drag → File Actions Wheel**: File-management operations.
----
+Conversion targets per file kind come from `conversion_wheel_items` in
+`crates/entropy-core/src/capabilities.rs`; input kinds come from content
+detection in `crates/entropy-core/src/detection.rs`. Mixed selections receive the
+exact intersection of per-file targets. Wheel categories:
 
-## 1. Image Processing
+- **Shift → Convert**: target output formats.
+- **Ctrl → Tools**: processing and transformation tools.
+- **Alt → Actions**: file-management actions.
 
-Implemented via high-performance Rust image libraries (`image-rs`, `fast_image_resize`, `oxipng`, `ravif`).
-
-| Format | Extensions | Read / Detect | Convert To | Lossless Optimize | Lossy Compress | Resize | Crop | Rotate | Metadata Inspection / Removal |
-|---|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| **PNG** | `.png` | Yes | Yes | Yes (`oxipng`) | No (Lossless) | Yes | Yes | Yes | Yes |
-| **JPEG** | `.jpg`, `.jpeg` | Yes | Yes | No | Yes (Quality 1-100) | Yes | Yes | Yes | Yes (EXIF scrub) |
-| **WebP** | `.webp` | Yes | Yes | Yes | Yes (Quality 1-100) | Yes | Yes | Yes | Yes |
-| **AVIF** | `.avif` | Yes | Yes | No | Yes (`ravif` speed/quality) | Yes | Yes | Yes | Yes |
-| **TIFF** | `.tif`, `.tiff` | Yes | Yes | No | No (Lossless deflated) | Yes | Yes | Yes | Yes |
-| **BMP** | `.bmp` | Yes | Yes | No | No (Uncompressed) | Yes | Yes | Yes | Yes |
-
-### Image Presets
-
-- **Lossless Maximum**: Aggressive PNG recompression and deflating without pixel alteration.
-- **Web Optimized**: Converts to WebP / AVIF with balanced 80% lossy quality and stripped metadata.
-- **High Quality**: Preserves 92% quality with minimal visual artifacting.
-- **Small File**: 65% quality encoding with downscaled dimensions for sharing.
+"Proven" below means the operation passed a recorded run through the real
+`ProcessingService`/`BackendRegistry` against a fully staged private bundle,
+with an independent validator and unchanged source SHA-256 (RealBundleSmoke,
+34 jobs). Everything else is implemented and unit-tested but not part of that
+recorded end-to-end proof.
 
 ---
 
-## 2. Video Processing
+## 1. Images
 
-Implemented via verified bundled FFmpeg and FFprobe engines. Invocations use explicit argument vectors with sandbox isolation and progress telemetry.
+In-process `image`, `fast_image_resize`, `oxipng`, and libwebp; private
+engines for HEIF-family and lossless JPEG transforms.
 
-| Format | Extensions | Decode / Inspect | Convert To | Presets | Trim | Audio Extract | Remove Audio | Frame Extract | GIF Make |
-|---|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| **MP4** | `.mp4` | Yes | Yes | High / Balanced / Small / Web | Yes | Yes | Yes | Yes | Yes |
-| **WebM** | `.webm` | Yes | Yes | High / Balanced / Small / Web | Yes | Yes | Yes | Yes | Yes |
-| **MKV** | `.mkv` | Yes | Yes | High / Balanced / Small / Web | Yes | Yes | Yes | Yes | Yes |
-| **MOV** | `.mov` | Yes | Yes | High / Balanced / Small / Web | Yes | Yes | Yes | Yes | Yes |
-| **AVI** | `.avi` | Yes | Yes | High / Balanced / Small / Web | Yes | Yes | Yes | Yes | Yes |
+| Format | Input | Convert target | Notes |
+|---|:---:|:---:|---|
+| **PNG** | Yes | Yes | Lossless optimization via `oxipng`. |
+| **JPEG** | Yes | Yes | Rotations/flips use private `jpegtran -copy … -perfect`; non-perfect MCU edges are refused rather than trimmed. |
+| **WebP** | Yes | Yes | Animated WebP is preserved: frame durations, loop count, and lossless frames survive compression (proven: 100/200 ms, loop 3). |
+| **HEIC** | Yes | Yes | Requires private `heif-dec`/`heif-enc` (libheif with x265/libde265 plugins). Decoding emits the **primary image only**; hidden or absent primary items are rejected. |
+| **AVIF** | Yes | Yes | Requires private `heif-enc`/`heif-dec` (aom plugins). |
+| **TIFF** | Yes | Yes | |
+| **BMP** | Yes | Yes | |
+| **SVG** | Yes | No | Input-only. |
+| **PDF** | — | Yes | Export target for one or more images. |
 
-### Video Presets
-
-- **High Quality**: CRF 18, high video bitrate, audio passthrough or 320 kbps AAC.
-- **Balanced**: CRF 23, 1080p target resolution, 192 kbps AAC.
-- **Small File**: CRF 28, 720p target resolution, 128 kbps AAC.
-- **Web Optimized**: WebM (VP9/Opus) or MP4 (H.264/AAC faststart) optimized for streaming.
-- **Custom**: Granular bitrate, scale, and FPS control.
-
----
-
-## 3. Audio Processing
-
-Implemented via verified bundled FFmpeg engine with dedicated audio pipeline.
-
-| Format | Extensions | Decode / Inspect | Convert To | Bitrate Adjustment | Trim | Metadata Inspection / Removal |
-|---|---|:---:|:---:|:---:|:---:|:---:|
-| **MP3** | `.mp3` | Yes | Yes | 64k – 320k | Yes | Yes |
-| **WAV** | `.wav` | Yes | Yes | N/A (PCM) | Yes | Yes |
-| **FLAC** | `.flac` | Yes | Yes | Lossless (Compression 0-8) | Yes | Yes |
-| **OGG** | `.ogg`, `.oga` | Yes | Yes | 64k – 320k | Yes | Yes |
-| **Opus** | `.opus` | Yes | Yes | 32k – 256k | Yes | Yes |
-| **AAC** | `.aac`, `.m4a` | Yes | Yes | 64k – 320k | Yes | Yes |
+Proven: PNG→JPEG/WebP/TIFF/BMP/AVIF/HEIC, HEIC→PNG (primary only), animated
+WebP lossless compress, JPEG rotate 90°.
 
 ---
 
-## 4. PDF Processing & Organizer
+## 2. Video
 
-Implemented with three active paths and one currently unused packaged component:
-- **Structural operations, organizer export, and validation**: in-process `lopdf`.
-- **Lossless optimization**: bundled QPDF when available, with a `lopdf` stream-compression fallback.
-- **Lossy compression and page rendering**: bundled Ghostscript.
-- **PDFium**: staged by packaging, but no application or engine code calls it.
+Private FFmpeg/FFprobe, explicit argument vectors, FFprobe output validation.
 
-| Operation | Engine | Loss Classification | Description |
-|---|---|:---:|---|
-| **Lossless Optimize** | QPDF or `lopdf` fallback | Lossless | Compresses streams without deliberate raster downsampling. |
-| **Lossy Compress** | Ghostscript | Lossy | Uses `pdfwrite` and a selected PDF preset. |
-| **Merge** | `lopdf` | Lossless | Combines selected documents structurally. |
-| **Split** | `lopdf` | Lossless | Splits a document into requested page groups. |
-| **Extract Pages** | `lopdf` | Lossless | Extracts requested page sequences. |
-| **Rotate Pages** | `lopdf` | Lossless | Updates page rotation in 90-degree increments. |
-| **Visual Organizer** | `lopdf` | Interactive / Lossless | Reorders, inserts, deletes, duplicates, rotates, and exports pages through an immutable manifest. |
-| **Images to PDF** | image-rs + `lopdf` | Lossless / Configurable | Embeds supported images into a PDF. |
-| **Render PDF to Images** | Ghostscript | Rasterization | Exports pages to PNG or JPEG at the configured renderer resolution. |
-| **Inspect / Strip Metadata** | `lopdf` | Lossless | Reads or removes PDF metadata dictionaries. |
-
----
-
-## 5. Archives & File Utilities
-
-Implemented via Rust memory-safe archive parsers (`zip`, `tar`, `flate2`) and cryptographic hashing (`blake3`).
-
-| Capability | Supported Formats | Features & Security Safeguards |
+| Input | Convert targets | Tools |
 |---|---|---|
-| **Archive Creation** | ZIP, TAR, TAR.GZ | Folder compression, deflated/store modes, deterministic timestamps. |
-| **Archive Extraction** | ZIP, TAR, TAR.GZ | **Path traversal protection** (blocks `..` and absolute paths), **symlink abuse prevention**, **decompression ratio limits** (max 100:1 to prevent zip-bombs), and atomic staging directory publication. |
-| **Archive Inspection** | ZIP, TAR, TAR.GZ | Lists file hierarchy, uncompressed sizes, compression ratios, and flags without extracting to disk. |
-| **Safe Batch Rename** | Any file/folder | Prefix, suffix, find-and-replace, sequential numbering, case normalization. Protected by Linux atomic `SYS_renameat2` (`RENAME_NOREPLACE`). |
-| **Duplicate Finder** | Any file | Two-phase scan: quick file-size grouping followed by streaming BLAKE3 cryptographic hash verification. |
-| **Metadata Inspection** | Any file | MIME type detection (via content magic bytes), byte size, permissions, hashes, and detailed media/EXIF headers. |
+| MP4, MOV, MKV, WebM, AVI | MP4, MOV, MKV, WebM, AVI, WMV, GIF, MP3 | Compress presets, trim, extract audio, remove audio, extract frames |
+
+Presets (`crates/entropy-engine/src/media.rs`): High Quality (x264 CRF 18,
+`slow`), Balanced (CRF 23, `medium`), Small File (CRF 28, `fast`), Web Optimized.
+
+Proven: MP4→WebM (VP9/Opus), MP4 trim, MP4 extract audio.
+
+---
+
+## 3. Audio
+
+| Input | Convert targets |
+|---|---|
+| MP3, WAV, FLAC, OGG, Opus, AAC/M4A, AIFF | MP3, AAC, WAV, FLAC, OGG, Opus, AIFF, WMA |
+
+Bitrate change, trim, and metadata removal are FFmpeg operations.
+Proven: WAV→FLAC, WAV→MP3.
+
+---
+
+## 4. PDF
+
+| Operation / target | Engine | Notes |
+|---|---|---|
+| Merge, split, extract pages, rotate, organizer export | in-process `lopdf` | Structural, lossless. Proven: merge, split, rotate. |
+| Lossless optimize | QPDF when bundled, else `lopdf` stream compression | QPDF is optional (not in `REQUIRED_ENGINES`). |
+| Lossy compress | Ghostscript `pdfwrite` | Proven. |
+| Render to PNG / JPEG | Ghostscript | Proven (PNG). |
+| → PPTX | LibreOffice `impress_pdf_import` | Proven (3-slide PPTX). |
+| → DOCX | LibreOffice `writer_pdf_import` | Not in recorded proof. |
+| → XLSX, Pages, EPUB, TXT, MD | in-process text/table export | Not in recorded proof. |
+
+PDFium is staged in the bundle but no runtime backend calls it.
+
+---
+
+## 5. Documents, Presentations, Spreadsheets, Subtitles
+
+| Kind | Inputs | Targets | Engine |
+|---|---|---|---|
+| Document | DOCX, RTF, TXT, MD, HTML, EPUB | DOCX, Pages, MD, TXT, EPUB, HTML, PDF | in-process text extraction and export (PDF via `lopdf`) |
+| Presentation | PPTX/PPSX/POTX; PPT/PPS/POT input-only | PDF, JPEG, PNG | LibreOffice → PDF (private profile per job); JPEG/PNG rendered from that PDF by Ghostscript |
+| Spreadsheet | XLSX/XLSM/XLTX, ODS/OTS, CSV, TSV; XLS/XLT input-only | XLSX, ODS, CSV, TSV, PDF | in-process parsing and export (PDF via `lopdf`) |
+| Subtitle | SRT, VTT | SRT, VTT, TXT | in-process |
+
+- CSV and TSV hold one table: a multi-sheet workbook writes **one file per
+  worksheet**.
+- PPTX is an export target only from PDF (see §4).
+- Proven: PPTX→PDF, XLSX→CSV, XLSX→PDF, DOCX/RTF/TXT→PDF, SRT→TXT.
+
+---
+
+## 6. Archives & File Utilities
+
+| Capability | Formats | Behaviour |
+|---|---|---|
+| Create | ZIP, TAR, TAR.GZ | Proven for all three. |
+| Extract / inspect | ZIP, TAR, TAR.GZ, standalone GZIP, RAR (input-only) | Custom extraction loop into a private staging directory; rejects absolute paths, `..`, symlinks, hardlinks, and quota overruns. Proven: ZIP/TAR/TAR.GZ/GZIP extract. |
+| RAR | input-only | Private `bsdtar` converts the RAR to a PAX tar in a private temp file, then the Rust TAR path validates and extracts it. RAR on a real RAR fixture is **not** in the recorded proof (no fixture was available). |
+| Rename | any | Publication uses `renameat2(RENAME_NOREPLACE)`. |
+| Find duplicates | any | Size grouping, then streaming BLAKE3. |
+| Inspect | any | Writes a JSON report (`entropy-inspect-<job>.json`) with kind, MIME, size, and BLAKE3 hash. |
+
+Archive limits (`ArchiveLimits::default`, `crates/entropy-engine/src/archive.rs`):
+50,000 entries, 4 GiB per entry, 10 GiB total, decompression ratio 200:1
+enforced after the first 1 MiB of decoded output.

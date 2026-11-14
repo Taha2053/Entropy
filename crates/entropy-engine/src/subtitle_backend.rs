@@ -3,9 +3,11 @@
 //! and plain text transcript export (TXT).
 //!
 //! Preserves cue timing and indices during SRT <-> VTT conversion, and provides
-//! clean formatting tag stripping for plain text transcript export.
+//! clean formatting tag stripping for plain text transcript export. Malformed
+//! cues and documents without cues fail rather than inventing timing or text.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -18,6 +20,9 @@ use entropy_core::jobs::{
 
 use crate::output::{NonEmptyValidator, OutputTransaction};
 use crate::scheduler::{Backend, JobContext};
+
+const MAX_SUBTITLE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CUES: usize = 100_000;
 
 /// A single subtitle cue with timing and text lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,11 +57,23 @@ pub fn is_subtitle_path(path: &Path) -> bool {
 
 /// Parse a subtitle document from an input file path (.srt or .vtt).
 pub fn parse_subtitle_from_file(path: &Path) -> Result<SubtitleDocument, JobError> {
-    let bytes = fs::read(path).map_err(|e| JobError::EngineFailed {
-        message: format!("failed reading {}: {e}", path.display()),
+    let file = fs::File::open(path).map_err(|e| JobError::EngineFailed {
+        message: format!("failed opening {}: {e}", path.display()),
     })?;
-
-    let text = decode_text(&bytes);
+    let metadata = file
+        .metadata()
+        .map_err(|e| invalid_subtitle(&e.to_string()))?;
+    if !metadata.is_file() || metadata.len() > MAX_SUBTITLE_BYTES as u64 {
+        return Err(invalid_subtitle("input must be a bounded regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SUBTITLE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| invalid_subtitle(&e.to_string()))?;
+    if bytes.len() > MAX_SUBTITLE_BYTES {
+        return Err(invalid_subtitle("input byte limit exceeded"));
+    }
+    let text = decode_text(&bytes)?;
 
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         let ext_lower = ext.to_ascii_lowercase();
@@ -74,26 +91,27 @@ pub fn parse_subtitle_from_file(path: &Path) -> Result<SubtitleDocument, JobErro
     }
 }
 
-fn decode_text(bytes: &[u8]) -> String {
-    // Check UTF-16LE BOM
-    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-        let u16s: Vec<u16> = bytes[2..]
+fn decode_text(bytes: &[u8]) -> Result<String, JobError> {
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        if !bytes.len().is_multiple_of(2) {
+            return Err(invalid_subtitle("truncated UTF-16 input"));
+        }
+        let little_endian = bytes[0] == 0xff;
+        let units: Vec<_> = bytes[2..]
             .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .map(|c| {
+                if little_endian {
+                    u16::from_le_bytes([c[0], c[1]])
+                } else {
+                    u16::from_be_bytes([c[0], c[1]])
+                }
+            })
             .collect();
-        return String::from_utf16_lossy(&u16s);
+        return String::from_utf16(&units).map_err(|_| invalid_subtitle("invalid UTF-16 input"));
     }
-    // Check UTF-16BE BOM
-    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
-        let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&u16s);
-    }
-    // Default UTF-8 with BOM stripping or lossy
-    let s = String::from_utf8_lossy(bytes);
-    s.trim_start_matches('\u{FEFF}').to_string()
+    std::str::from_utf8(bytes)
+        .map(|text| text.trim_start_matches('\u{feff}').to_owned())
+        .map_err(|_| invalid_subtitle("invalid UTF-8 input"))
 }
 
 // ---------------------------------------------------------------------------
@@ -115,14 +133,25 @@ pub fn parse_timestamp(s: &str) -> Option<u64> {
         (ts_part, "0")
     };
 
+    // Fraction must be ASCII digits only (reject multi-byte / non-digit).
+    if ms_part.is_empty() || !ms_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+
     let ms: u64 = match ms_part.len() {
         1 => ms_part.parse::<u64>().ok()? * 100,
         2 => ms_part.parse::<u64>().ok()? * 10,
         3 => ms_part.parse::<u64>().ok()?,
-        _ => ms_part[..3].parse::<u64>().ok()?,
+        _ => return None,
     };
 
     let segments: Vec<&str> = time_part.split(':').collect();
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
     let (hours, minutes, seconds) = match segments.len() {
         3 => {
             let h = segments[0].parse::<u64>().ok()?;
@@ -138,7 +167,16 @@ pub fn parse_timestamp(s: &str) -> Option<u64> {
         _ => return None,
     };
 
-    Some(hours * 3_600_000 + minutes * 60_000 + seconds * 1_000 + ms)
+    // Validate ranges: minutes 0-59, seconds 0-59.
+    if minutes >= 60 || seconds >= 60 {
+        return None;
+    }
+
+    hours
+        .checked_mul(3_600_000)?
+        .checked_add(minutes * 60_000)?
+        .checked_add(seconds * 1_000)?
+        .checked_add(ms)
 }
 
 /// Format milliseconds into SubRip timestamp (`HH:MM:SS,mmm`).
@@ -162,82 +200,139 @@ pub fn format_vtt_timestamp(ms: u64) -> String {
 // ---------------------------------------------------------------------------
 // Parsers
 // ---------------------------------------------------------------------------
+fn invalid_subtitle(message: &str) -> JobError {
+    JobError::EngineFailed {
+        message: format!("invalid subtitle document: {message}"),
+    }
+}
+
+fn cue_timing(line: &str) -> Result<(u64, u64), JobError> {
+    let (start, end) = line
+        .split_once("-->")
+        .ok_or_else(|| invalid_subtitle("missing cue timing"))?;
+    if start.split_whitespace().count() != 1 || end.matches("-->").count() != 0 {
+        return Err(invalid_subtitle("malformed cue timing"));
+    }
+    let start =
+        parse_timestamp(start).ok_or_else(|| invalid_subtitle("invalid cue start timestamp"))?;
+    let end = parse_timestamp(end).ok_or_else(|| invalid_subtitle("invalid cue end timestamp"))?;
+    if end <= start {
+        return Err(invalid_subtitle("cue end must follow its start"));
+    }
+    Ok((start, end))
+}
+
+fn validate_document(doc: &SubtitleDocument) -> Result<(), JobError> {
+    if doc.cues.is_empty() {
+        return Err(invalid_subtitle("no subtitle cues"));
+    }
+    if doc.cues.len() > MAX_CUES {
+        return Err(invalid_subtitle("cue count limit exceeded"));
+    }
+    let mut size = 0usize;
+    for cue in &doc.cues {
+        for line in &cue.lines {
+            size = size
+                .checked_add(line.len())
+                .filter(|n| *n <= MAX_SUBTITLE_BYTES)
+                .ok_or_else(|| invalid_subtitle("text byte limit exceeded"))?;
+            if line.contains(['\0', '\r', '\n']) || line.contains("-->") {
+                return Err(invalid_subtitle("invalid cue text"));
+            }
+        }
+        if cue.end_ms <= cue.start_ms || !cue.lines.iter().any(|line| !line.trim().is_empty()) {
+            return Err(invalid_subtitle("empty cue text or invalid cue timing"));
+        }
+    }
+    Ok(())
+}
+
+fn blocks(text: &str) -> Result<Vec<Vec<&str>>, JobError> {
+    if text.len() > MAX_SUBTITLE_BYTES || text.contains('\0') {
+        return Err(invalid_subtitle("invalid input or byte limit exceeded"));
+    }
+    let mut blocks = Vec::new();
+    let mut lines = Vec::new();
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        if line.trim().is_empty() {
+            if !lines.is_empty() {
+                blocks.push(std::mem::take(&mut lines));
+            }
+        } else {
+            lines.push(line);
+        }
+        if blocks.len() > MAX_CUES + 1024 {
+            return Err(invalid_subtitle("block count limit exceeded"));
+        }
+    }
+    if !lines.is_empty() {
+        blocks.push(lines);
+    }
+    Ok(blocks)
+}
 
 /// Parse SubRip (.srt) subtitle text.
 pub fn parse_srt(text: &str) -> Result<SubtitleDocument, JobError> {
+    if text.len() > MAX_SUBTITLE_BYTES {
+        return Err(invalid_subtitle("input byte limit exceeded"));
+    }
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let blocks = normalized.split("\n\n");
     let mut cues = Vec::new();
-
-    for block in blocks {
-        let lines: Vec<&str> = block
-            .lines()
-            .map(|l| l.trim())
-            .filter(|l| !l.is_empty())
-            .collect();
-        if lines.is_empty() {
-            continue;
-        }
-
+    for lines in blocks(&normalized)? {
         let mut line_idx = 0;
         let mut cue_idx = None;
 
         // Check if first line is a numeric sequence index
-        if let Ok(idx) = lines[0].parse::<usize>() {
+        if let Ok(idx) = lines[0].trim().parse::<usize>() {
             cue_idx = Some(idx);
             line_idx = 1;
         }
 
         if line_idx >= lines.len() {
-            continue;
+            return Err(invalid_subtitle("missing cue timing"));
         }
-
-        // Timestamp line containing `-->`
-        let ts_line = lines[line_idx];
-        if let Some((start_s, end_s)) = ts_line.split_once("-->") {
-            let start_ms = parse_timestamp(start_s).unwrap_or(0);
-            let end_ms = parse_timestamp(end_s).unwrap_or(start_ms);
-
-            let cue_lines: Vec<String> = lines[line_idx + 1..]
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
-
-            if !cue_lines.is_empty() {
-                cues.push(SubtitleCue {
-                    index: cue_idx,
-                    start_ms,
-                    end_ms,
-                    lines: cue_lines,
-                });
-            }
-        }
+        let (start_ms, end_ms) = cue_timing(lines[line_idx])?;
+        let cue_lines = lines[line_idx + 1..]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        cues.push(SubtitleCue {
+            index: cue_idx,
+            start_ms,
+            end_ms,
+            lines: cue_lines,
+        });
     }
 
-    Ok(SubtitleDocument { cues })
+    let doc = SubtitleDocument { cues };
+    validate_document(&doc)?;
+    Ok(doc)
 }
 
 /// Parse WebVTT (.vtt) subtitle text.
 pub fn parse_vtt(text: &str) -> Result<SubtitleDocument, JobError> {
+    if text.len() > MAX_SUBTITLE_BYTES {
+        return Err(invalid_subtitle("input byte limit exceeded"));
+    }
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let blocks = normalized.split("\n\n");
+    let mut blocks = blocks(&normalized)?.into_iter();
+    let header = blocks
+        .next()
+        .ok_or_else(|| invalid_subtitle("missing WEBVTT header"))?;
+    if !header[0]
+        .strip_prefix("WEBVTT")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+        || header.iter().any(|line| line.contains("-->"))
+    {
+        return Err(invalid_subtitle("invalid WEBVTT header"));
+    }
     let mut cues = Vec::new();
-
-    for block in blocks {
-        let lines: Vec<&str> = block
-            .lines()
-            .map(|l| l.trim())
-            .filter(|l| !l.is_empty())
-            .collect();
-        if lines.is_empty() {
-            continue;
-        }
-
-        // Skip WebVTT header block or comments
-        if lines[0].starts_with("WEBVTT")
-            || lines[0].starts_with("NOTE")
-            || lines[0].starts_with("STYLE")
-            || lines[0].starts_with("REGION")
+    for lines in blocks {
+        if lines[0] == "NOTE"
+            || lines[0].starts_with("NOTE ")
+            || lines[0].starts_with("NOTE\t")
+            || lines[0] == "STYLE"
+            || lines[0] == "REGION"
         {
             continue;
         }
@@ -254,31 +349,24 @@ pub fn parse_vtt(text: &str) -> Result<SubtitleDocument, JobError> {
         }
 
         if line_idx >= lines.len() {
-            continue;
+            return Err(invalid_subtitle("missing cue timing"));
         }
-
-        let ts_line = lines[line_idx];
-        if let Some((start_s, end_s)) = ts_line.split_once("-->") {
-            let start_ms = parse_timestamp(start_s).unwrap_or(0);
-            let end_ms = parse_timestamp(end_s).unwrap_or(start_ms);
-
-            let cue_lines: Vec<String> = lines[line_idx + 1..]
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
-
-            if !cue_lines.is_empty() {
-                cues.push(SubtitleCue {
-                    index: cue_idx,
-                    start_ms,
-                    end_ms,
-                    lines: cue_lines,
-                });
-            }
-        }
+        let (start_ms, end_ms) = cue_timing(lines[line_idx])?;
+        let cue_lines = lines[line_idx + 1..]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        cues.push(SubtitleCue {
+            index: cue_idx,
+            start_ms,
+            end_ms,
+            lines: cue_lines,
+        });
     }
 
-    Ok(SubtitleDocument { cues })
+    let doc = SubtitleDocument { cues };
+    validate_document(&doc)?;
+    Ok(doc)
 }
 
 // ---------------------------------------------------------------------------
@@ -287,6 +375,7 @@ pub fn parse_vtt(text: &str) -> Result<SubtitleDocument, JobError> {
 
 /// Export subtitle document to SubRip (.srt) byte format.
 pub fn export_to_srt(doc: &SubtitleDocument) -> Result<Vec<u8>, JobError> {
+    validate_document(doc)?;
     let mut out = String::new();
     for (i, cue) in doc.cues.iter().enumerate() {
         let num = i + 1;
@@ -305,6 +394,7 @@ pub fn export_to_srt(doc: &SubtitleDocument) -> Result<Vec<u8>, JobError> {
 
 /// Export subtitle document to WebVTT (.vtt) byte format.
 pub fn export_to_vtt(doc: &SubtitleDocument) -> Result<Vec<u8>, JobError> {
+    validate_document(doc)?;
     let mut out = String::from("WEBVTT\n\n");
     for (i, cue) in doc.cues.iter().enumerate() {
         let num = i + 1;
@@ -324,8 +414,9 @@ pub fn export_to_vtt(doc: &SubtitleDocument) -> Result<Vec<u8>, JobError> {
 /// Export subtitle document into a clean plain text transcript (.txt).
 /// Strips timestamp lines, cue indices, and HTML/formatting tags.
 pub fn export_to_txt(doc: &SubtitleDocument) -> Result<Vec<u8>, JobError> {
+    validate_document(doc)?;
     let mut out = String::new();
-    let mut last_text = String::new();
+    // Every cue contributes its transcript, including intentional repetitions.
 
     for cue in &doc.cues {
         let text_block: String = cue
@@ -336,29 +427,62 @@ pub fn export_to_txt(doc: &SubtitleDocument) -> Result<Vec<u8>, JobError> {
             .collect::<Vec<_>>()
             .join(" ");
 
-        if !text_block.is_empty() && text_block != last_text {
+        if !text_block.is_empty() {
             out.push_str(&text_block);
             out.push('\n');
-            last_text = text_block;
         }
+    }
+    if out.is_empty() {
+        return Err(invalid_subtitle(
+            "no transcript text after stripping formatting",
+        ));
     }
 
     Ok(out.into_bytes())
 }
 
-/// Strip formatting and positioning tags (e.g. `<b>`, `<i>`, `<font color="...">`, `<v Speaker>`).
+/// Strip known subtitle formatting/positioning tags (e.g. `<b>`, `</b>`, `<i>`,
+/// `<font color="...">`, `<v Speaker>`), preserving literal angle brackets that
+/// are not part of a recognised tag (e.g. `x < y`).
+///
+/// Recognised tag names: `b`, `i`, `u`, `s`, `font`, `v`, `c`, `ruby`, `rt`, `lang`.
 fn strip_subtitle_tags(s: &str) -> String {
-    let mut out = String::new();
-    let mut in_tag = false;
-    for c in s.chars() {
-        if c == '<' {
-            in_tag = true;
-        } else if c == '>' {
-            in_tag = false;
-        } else if !in_tag {
-            out.push(c);
+    const KNOWN_TAGS: &[&str] = &["b", "i", "u", "s", "font", "v", "c", "ruby", "rt", "lang"];
+
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..]; // safe: '<' is 1 byte
+
+        if let Some(close) = after_open.find('>') {
+            let tag_content = &after_open[..close];
+            // Determine the tag name: strip leading '/' for closing tags,
+            // then take the first whitespace-delimited token.
+            let name_part = tag_content.trim_start_matches('/');
+            let tag_name = name_part
+                .split(|c: char| c.is_ascii_whitespace() || c == '.')
+                .next()
+                .unwrap_or("");
+
+            if KNOWN_TAGS.iter().any(|&k| k.eq_ignore_ascii_case(tag_name)) {
+                // Recognised tag – skip the entire <…> span.
+                rest = &after_open[close + 1..]; // safe: '>' is 1 byte
+            } else {
+                // Not a known tag – keep the '<' literal and continue scanning
+                // from just past it.
+                out.push('<');
+                rest = after_open;
+            }
+        } else {
+            // No closing '>' – keep everything from '<' onward.
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
         }
     }
+    out.push_str(rest);
     out.trim().to_string()
 }
 
@@ -391,7 +515,7 @@ impl Backend for SubtitleBackend {
                 opts.format,
                 ConvertFormat::Srt | ConvertFormat::Vtt | ConvertFormat::Txt
             ),
-            (OperationId::Inspect, OperationOptions::Inspect) => true,
+            (OperationId::Inspect, OperationOptions::Inspect) => false,
             _ => false,
         }
     }
@@ -422,9 +546,11 @@ impl Backend for SubtitleBackend {
         let OperationOptions::Convert(opts) = &request.options else {
             return JobResult {
                 id: request.id,
-                status: JobStatus::Completed,
+                status: JobStatus::Failed,
                 outputs,
-                errors,
+                errors: vec![JobError::InvalidRequest {
+                    message: "subtitle backend requires conversion".into(),
+                }],
                 duration_ms: started_at.elapsed().as_millis() as u64,
                 size_delta: None,
             };
@@ -497,13 +623,19 @@ impl Backend for SubtitleBackend {
                 continue;
             }
 
-            match tx.commit(&NonEmptyValidator) {
+            if context.is_cancelled() {
+                errors.push(JobError::Cancelled);
+                break;
+            }
+            match tx.commit_cancellable(&NonEmptyValidator, &context.cancellation) {
                 Ok(pub_path) => outputs.push(pub_path),
                 Err(e) => errors.push(e.into()),
             }
         }
 
-        let status = if !errors.is_empty() && outputs.is_empty() {
+        let status = if context.is_cancelled() {
+            JobStatus::Cancelled
+        } else if !errors.is_empty() {
             JobStatus::Failed
         } else {
             JobStatus::Completed
@@ -835,8 +967,168 @@ mod tests {
             options: OperationOptions::Inspect,
         };
 
-        assert!(backend.supports(&req));
+        assert!(!backend.supports(&req));
         let res = backend.execute(req, ctx).await;
-        assert_eq!(res.status, JobStatus::Completed);
+        assert_eq!(res.status, JobStatus::Failed);
+    }
+
+    // -----------------------------------------------------------------------
+    // Regression: parse_timestamp robustness
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_timestamp_empty_fraction_returns_none() {
+        // Previously panicked on byte-index slice of empty fraction.
+        assert_eq!(parse_timestamp("00:00:01,"), None);
+        assert_eq!(parse_timestamp("00:00:01."), None);
+    }
+
+    #[test]
+    fn test_timestamp_unicode_fraction_returns_none() {
+        // Multi-byte chars in the fraction part must not cause byte-boundary panics.
+        assert_eq!(parse_timestamp("00:00:01,à"), None);
+        assert_eq!(parse_timestamp("00:00:01.日本"), None);
+    }
+
+    #[test]
+    fn test_timestamp_invalid_minute_second_ranges() {
+        assert_eq!(parse_timestamp("00:60:00,000"), None);
+        assert_eq!(parse_timestamp("00:00:60,000"), None);
+        assert_eq!(parse_timestamp("00:99:99,000"), None);
+        assert_eq!(parse_timestamp("61:00.000"), None); // MM:SS form
+    }
+
+    #[test]
+    fn test_timestamp_overflow_returns_none() {
+        // Hours so large that multiplication would overflow u64.
+        let huge = format!("{}:00:00,000", u64::MAX);
+        assert_eq!(parse_timestamp(&huge), None);
+    }
+
+    #[test]
+    fn test_timestamp_valid_cases_still_pass() {
+        // Existing valid forms must remain accepted.
+        assert_eq!(parse_timestamp("00:00:01,000"), Some(1_000));
+        assert_eq!(parse_timestamp("00:01:23,456"), Some(83_456));
+        assert_eq!(parse_timestamp("01:00:00.500"), Some(3_600_500));
+        assert_eq!(parse_timestamp("02:15.200"), Some(135_200));
+        assert_eq!(parse_timestamp("00:00:01,5"), Some(1_500)); // 1-digit fraction
+        assert_eq!(parse_timestamp("00:00:01,50"), Some(1_500)); // 2-digit fraction
+        assert_eq!(parse_timestamp("00:00:01,5000"), None);
+        assert_eq!(
+            parse_timestamp("00:01:00.000 align:start position:10%"),
+            Some(60_000),
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Regression: strip_subtitle_tags preserves literal angle brackets
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_strip_tags_removes_known_formatting() {
+        assert_eq!(
+            strip_subtitle_tags("<b>Speaker:</b> <i>Hello!</i>"),
+            "Speaker: Hello!",
+        );
+        assert_eq!(
+            strip_subtitle_tags("<font color=\"red\">warn</font>"),
+            "warn",
+        );
+        assert_eq!(strip_subtitle_tags("<v Speaker>dialogue</v>"), "dialogue",);
+    }
+
+    #[test]
+    fn test_strip_tags_preserves_literal_angle_brackets() {
+        // Literal comparison operators must survive.
+        assert_eq!(strip_subtitle_tags("x < y"), "x < y");
+        assert_eq!(strip_subtitle_tags("3 > 2"), "3 > 2");
+        assert_eq!(strip_subtitle_tags("a < b > c"), "a < b > c");
+        assert_eq!(
+            strip_subtitle_tags("use <unknown> wisely"),
+            "use <unknown> wisely"
+        );
+    }
+
+    #[test]
+    fn test_strip_tags_mixed_known_and_literal() {
+        assert_eq!(
+            strip_subtitle_tags("<b>bold</b> and x < 5"),
+            "bold and x < 5",
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Regression: malformed documents fail rather than publishing invented timing.
+    #[test]
+    fn invalid_or_empty_documents_return_structured_errors() {
+        for input in [
+            "",
+            "not a subtitle file\nrandom text\n\nmore garbage\n",
+            "1\n00:00:01, --> 00:00:03,\nHello\n",
+            "1\n00:00:01,000 --> invalid\nHello\n",
+            "1\n00:00:03,000 --> 00:00:01,000\nHello\n",
+            "1\n00:00:01,000 --> 00:00:03,000\n",
+        ] {
+            assert!(matches!(
+                parse_srt(input),
+                Err(JobError::EngineFailed { .. })
+            ));
+            assert!(matches!(
+                parse_vtt(&format!("WEBVTT\n\n{input}")),
+                Err(JobError::EngineFailed { .. })
+            ));
+        }
+        let mixed = format!("{}\ninvalid block\n", sample_srt_content());
+        assert!(parse_srt(&mixed).is_err());
+        let empty = SubtitleDocument::default();
+        assert!(export_to_srt(&empty).is_err());
+        assert!(export_to_vtt(&empty).is_err());
+        assert!(export_to_txt(&empty).is_err());
+        let tags_only = parse_srt("1\n00:00:01,000 --> 00:00:03,000\n<b></b>\n").unwrap();
+        assert!(export_to_txt(&tags_only).is_err());
+    }
+
+    #[tokio::test]
+    async fn malformed_subtitles_fail_without_publishing_any_target() {
+        for (source_ext, source) in [
+            ("srt", "1\n00:00:01, --> 00:00:03,\nHello\n"),
+            ("vtt", "WEBVTT\n\n1\n00:00:01. --> 00:00:03.\nHello\n"),
+            ("srt", ""),
+            ("vtt", "WEBVTT\n\n"),
+            ("srt", "1\n00:00:01,000 --> 00:00:03,000\n"),
+        ] {
+            for target in [ConvertFormat::Srt, ConvertFormat::Vtt, ConvertFormat::Txt] {
+                let dir = tempdir().unwrap();
+                let input = dir.path().join(format!("invalid.{source_ext}"));
+                fs::write(&input, source).unwrap();
+                let out_dir = dir.path().join("output");
+                fs::create_dir(&out_dir).unwrap();
+                let request = JobRequest {
+                    id: JobId::new(),
+                    operation: OperationId::Convert,
+                    inputs: vec![input.clone()],
+                    output: OutputSpec {
+                        location: OutputLocation::Directory(out_dir.clone()),
+                        collision: CollisionPolicy::Fail,
+                        naming: OutputNaming::default(),
+                    },
+                    options: OperationOptions::Convert(ConvertOptions {
+                        format: target,
+                        quality: None,
+                    }),
+                };
+                let (context, _rx) = make_context();
+                let result = SubtitleBackend::new().execute(request, context).await;
+                assert_eq!(result.status, JobStatus::Failed);
+                assert!(result.outputs.is_empty());
+                assert!(matches!(
+                    result.errors.as_slice(),
+                    [JobError::EngineFailed { .. }]
+                ));
+                assert_eq!(fs::read_dir(out_dir).unwrap().count(), 0);
+                assert_eq!(fs::read_to_string(input).unwrap(), source);
+            }
+        }
     }
 }

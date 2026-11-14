@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use lopdf::{Document, Object, ObjectId, dictionary};
+use lopdf::{Document, Object, ObjectId};
 
 use crate::pdf::MAX_PDF_INPUT_BYTES;
 
@@ -766,67 +766,26 @@ impl OrganizerDocument {
             }
         }
 
-        let mut doc = match Document::load(canon) {
-            Ok(d) => d,
-            Err(e) => match &e {
-                lopdf::Error::Decryption(_)
-                | lopdf::Error::AlreadyEncrypted
-                | lopdf::Error::UnsupportedSecurityHandler(_) => {
-                    let has_pw = passwords.contains_key(canon)
-                        || passwords.contains_key(path)
-                        || path.file_name().is_some_and(|fname| {
-                            passwords.keys().any(|k| k.file_name() == Some(fname))
-                        });
-                    if has_pw {
-                        return Err(OrganizerError::InvalidPassword {
-                            path: canon.to_path_buf(),
-                        });
-                    } else {
-                        return Err(OrganizerError::PasswordRequired {
-                            path: canon.to_path_buf(),
-                        });
-                    }
-                }
-                _ => {
-                    return Err(OrganizerError::MalformedPdf {
-                        path: canon.to_path_buf(),
-                        detail: e.to_string(),
-                    });
-                }
-            },
-        };
-
-        if doc.is_encrypted() {
-            let pw = passwords
-                .get(canon)
-                .or_else(|| passwords.get(path))
-                .or_else(|| {
-                    path.file_name().and_then(|fname| {
-                        passwords.iter().find_map(|(k, v)| {
-                            if k.file_name() == Some(fname) {
-                                Some(v)
-                            } else {
-                                None
-                            }
-                        })
-                    })
-                });
-
-            if let Some(pw) = pw {
-                match doc.decrypt(pw) {
-                    Ok(()) => {}
-                    Err(_) => {
-                        return Err(OrganizerError::InvalidPassword {
-                            path: canon.to_path_buf(),
-                        });
-                    }
-                }
-            } else {
+        let password = source_password(passwords, path, canon);
+        let doc = match crate::pdf::open_pdf_isolated(canon, password) {
+            Ok(doc) => doc,
+            Err(crate::pdf::PdfOpenError::PasswordRequired) => {
                 return Err(OrganizerError::PasswordRequired {
                     path: canon.to_path_buf(),
                 });
             }
-        }
+            Err(crate::pdf::PdfOpenError::IncorrectPassword) => {
+                return Err(OrganizerError::InvalidPassword {
+                    path: canon.to_path_buf(),
+                });
+            }
+            Err(crate::pdf::PdfOpenError::Failed(error)) => {
+                return Err(OrganizerError::MalformedPdf {
+                    path: canon.to_path_buf(),
+                    detail: error.to_string(),
+                });
+            }
+        };
 
         self.loaded_docs.insert(canon.to_path_buf(), doc);
         self.loaded_source_bytes = self.loaded_source_bytes.saturating_add(source_bytes);
@@ -850,117 +809,39 @@ impl OrganizerDocument {
     /// Build a `lopdf::Document` from the given organizer pages by structural
     /// page copying. Applies per-page rotation and inherits inheritable page attributes.
     fn build_document(&self, pages: &[OrganizerPage]) -> Result<Document, OrganizerError> {
-        let mut merged = Document::with_version("1.5");
-        let catalog_id: ObjectId = (1, 0);
-        let pages_id: ObjectId = (2, 0);
-        merged.max_id = 2;
-
-        let mut all_page_refs: Vec<Object> = Vec::with_capacity(pages.len());
-        let mut current_id_offset: u32 = 3;
-
-        for page in pages {
-            let src_doc = self.loaded_docs.get(&page.source_path).ok_or_else(|| {
-                OrganizerError::MalformedPdf {
-                    path: page.source_path.clone(),
-                    detail: "source document not loaded".to_string(),
-                }
-            })?;
-
-            let mut cloned = src_doc.clone();
-            cloned.renumber_objects_with(current_id_offset);
-            current_id_offset = cloned.max_id + 1;
-
-            let src_pages = cloned.get_pages();
-            let page_obj_id = match src_pages.get(&page.source_page_number) {
-                Some(&id) => id,
-                None => {
-                    return Err(OrganizerError::IndexOutOfBounds {
-                        index: page.source_page_number as usize,
-                        len: src_pages.len(),
-                    });
-                }
-            };
-
-            if let Ok(page_dict) = cloned.get_dictionary(page_obj_id).cloned() {
-                let mut page_dict = page_dict;
-
-                // Inherit MediaBox
-                if !page_dict.has(b"MediaBox") {
-                    if let Ok(mb) = find_inherited_attribute(&cloned, page_obj_id, b"MediaBox") {
-                        page_dict.set("MediaBox", mb);
-                    } else {
-                        page_dict.set("MediaBox", vec![0.into(), 0.into(), 612.into(), 792.into()]);
-                    }
-                }
-
-                // Inherit CropBox if present on parent
-                if !page_dict.has(b"CropBox")
-                    && let Ok(crop_box) = find_inherited_attribute(&cloned, page_obj_id, b"CropBox")
-                {
-                    page_dict.set("CropBox", crop_box);
-                }
-
-                // Inherit Resources
-                if !page_dict.has(b"Resources")
-                    && let Ok(resources) =
-                        find_inherited_attribute(&cloned, page_obj_id, b"Resources")
-                {
-                    page_dict.set("Resources", resources);
-                }
-
-                // Apply rotation
-                page_dict.set("Rotate", Object::Integer(page.rotation as i64));
-
-                // Point Parent to the merged pages root
-                page_dict.set("Parent", Object::Reference(pages_id));
-
-                cloned
-                    .objects
-                    .insert(page_obj_id, Object::Dictionary(page_dict));
-                all_page_refs.push(Object::Reference(page_obj_id));
-            }
-
-            // Copy objects into merged doc (skip source catalog and pages root)
-            let old_root = cloned
-                .trailer
-                .get(b"Root")
-                .and_then(Object::as_reference)
-                .ok();
-            let old_pages_root = old_root.and_then(|root_ref| {
-                cloned
-                    .get_dictionary(root_ref)
-                    .ok()
-                    .and_then(|d| d.get(b"Pages").and_then(Object::as_reference).ok())
+        // Duplication can grow the page list without bound; share the request ceiling.
+        if pages.len() as u64 > entropy_core::jobs::MAX_SELECTED_PAGES {
+            return Err(OrganizerError::ValidationFailed {
+                message: format!(
+                    "output exceeds {} pages",
+                    entropy_core::jobs::MAX_SELECTED_PAGES
+                ),
             });
-
-            for (id, obj) in cloned.objects {
-                if Some(id) == old_root || Some(id) == old_pages_root {
-                    continue;
-                }
-                merged.objects.insert(id, obj);
-            }
-            merged.max_id = current_id_offset - 1;
         }
-
-        let pages_dict = dictionary! {
-            "Type" => "Pages",
-            "Kids" => all_page_refs.clone(),
-            "Count" => all_page_refs.len() as i64,
-        };
-        merged
-            .objects
-            .insert(pages_id, Object::Dictionary(pages_dict));
-
-        let catalog_dict = dictionary! {
-            "Type" => "Catalog",
-            "Pages" => pages_id,
-        };
-        merged
-            .objects
-            .insert(catalog_id, Object::Dictionary(catalog_dict));
-        merged.trailer.set("Root", catalog_id);
-
-        Ok(merged)
+        let selections = pages
+            .iter()
+            .map(|page| {
+                let source = self.loaded_docs.get(&page.source_path).ok_or_else(|| {
+                    OrganizerError::MalformedPdf {
+                        path: page.source_path.clone(),
+                        detail: "source document not loaded".to_string(),
+                    }
+                })?;
+                Ok((
+                    source,
+                    page.source_page_number,
+                    Some(i64::from(page.rotation)),
+                ))
+            })
+            .collect::<Result<Vec<_>, OrganizerError>>()?;
+        // Share the same selected-page graph boundary as ordinary PDF extraction.
+        // It excludes page-tree ancestors, unreachable objects and unselected pages
+        // even when annotations refer back to them, and deduplicates source resources.
+        crate::pdf::selected_page_document(&selections).map_err(|error| {
+            OrganizerError::ValidationFailed {
+                message: format!("cannot copy selected PDF page graph: {error}"),
+            }
+        })
     }
 
     /// Save a document to a destination atomically with no-clobber and validation
@@ -1009,8 +890,10 @@ impl OrganizerDocument {
         path: &Path,
         expected_pages: &[OrganizerPage],
     ) -> Result<(), OrganizerError> {
-        let doc = Document::load(path).map_err(|e| OrganizerError::ValidationFailed {
-            message: format!("failed to reopen exported PDF: {e}"),
+        let doc = crate::pdf::parse_pdf_bounded(path, None).map_err(|e| {
+            OrganizerError::ValidationFailed {
+                message: format!("failed to reopen exported PDF: {e}"),
+            }
         })?;
         let actual_pages = doc.get_pages();
 
@@ -1048,6 +931,35 @@ impl OrganizerDocument {
                     ),
                 });
             }
+            let expected = &expected_pages[i];
+            let source = self.loaded_docs.get(&expected.source_path).ok_or_else(|| {
+                OrganizerError::ValidationFailed {
+                    message: "source snapshot missing during export validation".into(),
+                }
+            })?;
+            let source_page = *source
+                .get_pages()
+                .get(&expected.source_page_number)
+                .ok_or_else(|| OrganizerError::ValidationFailed {
+                    message: "source page missing during export validation".into(),
+                })?;
+            for key in [b"MediaBox".as_slice(), b"CropBox"] {
+                if effective_page_box(source, source_page, key)?
+                    != effective_page_box(&doc, page_obj_id, key)?
+                {
+                    return Err(OrganizerError::ValidationFailed {
+                        message: format!(
+                            "page {page_num}: {} changed",
+                            String::from_utf8_lossy(key)
+                        ),
+                    });
+                }
+            }
+            if source.get_page_content(source_page) != doc.get_page_content(page_obj_id) {
+                return Err(OrganizerError::ValidationFailed {
+                    message: format!("page {page_num}: content changed during structural export"),
+                });
+            }
         }
 
         Ok(())
@@ -1069,20 +981,73 @@ fn canonicalize_path(path: &Path) -> Result<PathBuf, OrganizerError> {
     Ok(path.canonicalize()?)
 }
 
+/// Credentials belong to one source identity: the supplied or canonical path,
+/// or keys that normalize to that same file. Filenames never select a password,
+/// and conflicting normalized entries supply none rather than guessing.
+fn source_password<'a>(
+    passwords: &'a HashMap<PathBuf, String>,
+    path: &Path,
+    canon: &Path,
+) -> Option<&'a str> {
+    if let Some(password) = passwords.get(canon).or_else(|| passwords.get(path)) {
+        return Some(password);
+    }
+    let mut normalized = passwords
+        .iter()
+        .filter(|(key, _)| key.canonicalize().is_ok_and(|key| key == canon))
+        .map(|(_, password)| password.as_str());
+    let password = normalized.next()?;
+    normalized
+        .all(|other| other == password)
+        .then_some(password)
+}
+
 /// Read the `/Rotate` value from a page dictionary, walking up `/Parent`.
 fn source_page_rotation(doc: &Document, page_id: ObjectId) -> i32 {
     if let Ok(dictionary) = doc.get_dictionary(page_id)
         && let Ok(rotation) = dictionary.get(b"Rotate").and_then(Object::as_i64)
     {
-        return (rotation as i32).rem_euclid(360);
+        return rotation.rem_euclid(360) as i32;
     }
     // Try inherited from parent
     if let Ok(object) = find_inherited_attribute(doc, page_id, b"Rotate")
         && let Ok(rotation) = object.as_i64()
     {
-        return (rotation as i32).rem_euclid(360);
+        return rotation.rem_euclid(360) as i32;
     }
     0
+}
+
+/// Resolve the actual visible rectangle rather than comparing remapped references.
+fn effective_page_box(
+    doc: &Document,
+    page: ObjectId,
+    key: &[u8],
+) -> Result<Vec<f32>, OrganizerError> {
+    let read = || -> Result<Vec<f32>, lopdf::Error> {
+        let value = find_inherited_attribute(doc, page, key).or_else(|error| {
+            if key == b"CropBox" {
+                find_inherited_attribute(doc, page, b"MediaBox")
+            } else {
+                Err(error)
+            }
+        })?;
+        doc.dereference(&value)?
+            .1
+            .as_array()?
+            .iter()
+            .map(|coordinate| doc.dereference(coordinate)?.1.as_float())
+            .collect()
+    };
+    let rectangle = read().map_err(|error| OrganizerError::ValidationFailed {
+        message: format!("invalid page rectangle: {error}"),
+    })?;
+    if rectangle.len() != 4 || rectangle.iter().any(|value| !value.is_finite()) {
+        return Err(OrganizerError::ValidationFailed {
+            message: "page rectangle must have four finite coordinates".into(),
+        });
+    }
+    Ok(rectangle)
 }
 
 /// Walk up `/Parent` links to locate an inheritable page attribute.
@@ -1241,46 +1206,23 @@ mod tests {
         std::fs::write(path, b"%PDF-1.5\ncorrupted bytes without trailer").unwrap();
     }
 
-    /// Create a PDF with an Encrypt dictionary in its trailer to simulate
-    /// encrypted PDF detection.
+    /// Encrypt actual page content with a valid Standard security handler and ID.
     fn create_encrypted_pdf(path: &Path) {
-        let mut doc = Document::with_version("1.5");
-        let pages_id: ObjectId = (1, 0);
-        let catalog_id: ObjectId = (2, 0);
-        doc.max_id = 2;
-
-        let page_id = doc.add_object(dictionary! {
-            "Type" => "Page",
-            "Parent" => pages_id,
-            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
-        });
-
-        let pages_dict = dictionary! {
-            "Type" => "Pages",
-            "Kids" => vec![Object::Reference(page_id)],
-            "Count" => 1,
-        };
-        doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
-
-        let catalog_dict = dictionary! {
-            "Type" => "Catalog",
-            "Pages" => pages_id,
-        };
-        doc.objects
-            .insert(catalog_id, Object::Dictionary(catalog_dict));
-        doc.trailer.set("Root", catalog_id);
-
-        // Set Encrypt in the trailer to make is_encrypted() return true
-        let encrypt_id = doc.add_object(dictionary! {
-            "Filter" => "Standard",
-            "V" => 1,
-            "R" => 2,
-            "O" => Object::String(vec![0u8; 32], lopdf::StringFormat::Literal),
-            "U" => Object::String(vec![0u8; 32], lopdf::StringFormat::Literal),
-            "P" => Object::Integer(-4),
-        });
-        doc.trailer.set("Encrypt", Object::Reference(encrypt_id));
-
+        create_test_pdf(path, 1);
+        let mut doc = Document::load(path).unwrap();
+        let identifier = Object::String(
+            b"entropy-fixture!".to_vec(),
+            lopdf::StringFormat::Hexadecimal,
+        );
+        doc.trailer.set("ID", vec![identifier.clone(), identifier]);
+        let state = lopdf::EncryptionState::try_from(lopdf::EncryptionVersion::V1 {
+            document: &doc,
+            owner_password: "owner-password",
+            user_password: "correct-password",
+            permissions: lopdf::Permissions::PRINTABLE | lopdf::Permissions::COPYABLE,
+        })
+        .unwrap();
+        doc.encrypt(&state).unwrap();
         doc.save(path).unwrap();
     }
 
@@ -1886,6 +1828,223 @@ mod tests {
     }
 
     #[test]
+    fn extraction_excludes_private_pages_orphans_and_annotation_backreferences() {
+        let dir = tempdir().unwrap();
+        let input = dir.path().join("source.pdf");
+        create_test_pdf(&input, 2);
+        let mut source = Document::load(&input).unwrap();
+        let source_pages = source.get_pages();
+        let public = source_pages[&1];
+        let private = source_pages[&2];
+        let private_content = source.add_object(Stream::new(
+            dictionary! {},
+            b"BT (PRIVATE-PAGE-MARKER) Tj ET".to_vec(),
+        ));
+        source
+            .get_dictionary_mut(private)
+            .unwrap()
+            .set("Contents", private_content);
+        source.add_object(Stream::new(
+            dictionary! {},
+            b"PRIVATE-ORPHAN-MARKER".to_vec(),
+        ));
+        let annotation = source.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Link",
+            "Rect" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "P" => public,
+            "Dest" => vec![Object::Reference(private), Object::Name(b"Fit".to_vec())],
+        });
+        source
+            .get_dictionary_mut(public)
+            .unwrap()
+            .set("Annots", vec![Object::Reference(annotation)]);
+        source.save(&input).unwrap();
+        let original = std::fs::read(&input).unwrap();
+
+        let mut organizer = OrganizerDocument::new();
+        let pages = organizer.import(&input, &HashMap::new()).unwrap();
+        let output = dir.path().join("public-only.pdf");
+        organizer.extract(&pages[..1], &output).unwrap();
+        let exported = Document::load(&output).unwrap();
+        assert_eq!(exported.get_pages().len(), 1);
+        assert!(exported.extract_text(&[1]).unwrap().contains("Page 1"));
+        assert_eq!(
+            exported
+                .objects
+                .values()
+                .filter(|object| {
+                    object
+                        .as_dict()
+                        .ok()
+                        .and_then(|dictionary| dictionary.get(b"Type").ok())
+                        .and_then(|kind| kind.as_name().ok())
+                        == Some(b"Page")
+                })
+                .count(),
+            1,
+            "unselected pages must not survive as unreachable objects",
+        );
+        for object in exported.objects.values() {
+            if let Object::Stream(stream) = object {
+                let decoded = if stream.dict.has(b"Filter") {
+                    stream.decompressed_content().unwrap()
+                } else {
+                    stream.content.clone()
+                };
+                assert!(
+                    !decoded
+                        .windows(b"PRIVATE-".len())
+                        .any(|part| part == b"PRIVATE-")
+                );
+            }
+        }
+        let page = exported.get_pages()[&1];
+        let annots = exported
+            .get_dictionary(page)
+            .unwrap()
+            .get(b"Annots")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        let annotation = exported
+            .get_dictionary(annots[0].as_reference().unwrap())
+            .unwrap();
+        assert_eq!(
+            annotation.get(b"Dest").unwrap().as_array().unwrap()[0],
+            Object::Null
+        );
+        assert_eq!(std::fs::read(&input).unwrap(), original);
+    }
+
+    #[test]
+    fn repeated_page_exports_share_content_and_resources_without_page_identity_aliases() {
+        let dir = tempdir().unwrap();
+        let input = dir.path().join("source.pdf");
+        create_test_pdf(&input, 1);
+        let mut organizer = OrganizerDocument::new();
+        let ids = organizer.import(&input, &HashMap::new()).unwrap();
+        let pages = vec![organizer.page(ids[0]).unwrap().clone(); 40];
+        let exported = organizer.build_document(&pages).unwrap();
+        let page_ids: HashSet<_> = exported.get_pages().into_values().collect();
+        assert_eq!(
+            page_ids.len(),
+            40,
+            "duplicate pages need independent dictionaries"
+        );
+        for key in [b"Resources".as_slice(), b"Contents"] {
+            let references: HashSet<_> = page_ids
+                .iter()
+                .map(|id| {
+                    exported
+                        .get_dictionary(*id)
+                        .unwrap()
+                        .get(key)
+                        .unwrap()
+                        .as_reference()
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(
+                references.len(),
+                1,
+                "source resources must be remapped once"
+            );
+        }
+        assert!(exported.objects.len() < pages.len() + 10);
+    }
+
+    #[test]
+    fn export_preserves_inherited_boxes_and_each_pages_effective_rotation() {
+        let dir = tempdir().unwrap();
+        let input = dir.path().join("inherited.pdf");
+        create_test_pdf(&input, 2);
+        let mut source = Document::load(&input).unwrap();
+        let pages = source.get_pages();
+        let parent = source
+            .get_dictionary(pages[&1])
+            .unwrap()
+            .get(b"Parent")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        source.get_dictionary_mut(parent).unwrap().set("Rotate", 90);
+        source.get_dictionary_mut(parent).unwrap().set(
+            "CropBox",
+            vec![10.into(), 20.into(), 590.into(), 760.into()],
+        );
+        source
+            .get_dictionary_mut(parent)
+            .unwrap()
+            .set("MediaBox", vec![0.into(), 0.into(), 612.into(), 792.into()]);
+        for id in pages.values() {
+            source.get_dictionary_mut(*id).unwrap().remove(b"MediaBox");
+        }
+        source
+            .get_dictionary_mut(pages[&2])
+            .unwrap()
+            .set("Rotate", 180);
+        source.save(&input).unwrap();
+
+        let mut organizer = OrganizerDocument::new();
+        let ids = organizer.import(&input, &HashMap::new()).unwrap();
+        assert_eq!(organizer.page(ids[0]).unwrap().rotation, 90);
+        assert_eq!(organizer.page(ids[1]).unwrap().rotation, 180);
+        organizer.rotate(&ids, 90).unwrap();
+        let output = dir.path().join("rotated.pdf");
+        organizer.export(&output).unwrap();
+        let exported = Document::load(&output).unwrap();
+        for (number, expected_rotation) in [(1, 180), (2, 270)] {
+            let id = exported.get_pages()[&number];
+            assert_eq!(source_page_rotation(&exported, id), expected_rotation);
+            assert_eq!(
+                effective_page_box(&exported, id, b"MediaBox").unwrap(),
+                vec![0., 0., 612., 792.]
+            );
+            assert_eq!(
+                effective_page_box(&exported, id, b"CropBox").unwrap(),
+                vec![10., 20., 590., 760.]
+            );
+        }
+    }
+
+    #[test]
+    fn export_validation_rejects_changed_content_or_crop_before_publication() {
+        let dir = tempdir().unwrap();
+        let input = dir.path().join("source.pdf");
+        create_test_pdf(&input, 1);
+        let mut organizer = OrganizerDocument::new();
+        organizer.import(&input, &HashMap::new()).unwrap();
+        let stage = dir.path().join("stage.pdf");
+        let mut changed = organizer.build_document(organizer.pages()).unwrap();
+        let id = changed.get_pages()[&1];
+        let replacement = changed.add_object(Stream::new(
+            dictionary! {},
+            b"BT (wrong content) Tj ET".to_vec(),
+        ));
+        changed
+            .get_dictionary_mut(id)
+            .unwrap()
+            .set("Contents", replacement);
+        changed.save(&stage).unwrap();
+        assert!(matches!(
+            organizer.validate_export(&stage, organizer.pages()),
+            Err(OrganizerError::ValidationFailed { .. })
+        ));
+        let mut changed = organizer.build_document(organizer.pages()).unwrap();
+        let id = changed.get_pages()[&1];
+        changed
+            .get_dictionary_mut(id)
+            .unwrap()
+            .set("CropBox", vec![0.into(), 0.into(), 100.into(), 100.into()]);
+        changed.save(&stage).unwrap();
+        assert!(matches!(
+            organizer.validate_export(&stage, organizer.pages()),
+            Err(OrganizerError::ValidationFailed { .. })
+        ));
+    }
+
+    #[test]
     fn test_export_preserves_text() {
         let dir = tempdir().unwrap();
         let pdf = dir.path().join("test.pdf");
@@ -2170,11 +2329,49 @@ mod tests {
         pw.insert(canon, "wrong_password".to_string());
         let err = doc.import(&enc, &pw).unwrap_err();
         assert!(
-            matches!(
-                err,
-                OrganizerError::InvalidPassword { .. } | OrganizerError::PasswordRequired { .. }
-            ),
-            "expected InvalidPassword or PasswordRequired, got: {err:?}"
+            matches!(err, OrganizerError::InvalidPassword { .. }),
+            "expected InvalidPassword, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_import_encrypted_correct_password_decrypts_pages() {
+        let dir = tempdir().unwrap();
+        let enc = dir.path().join("encrypted.pdf");
+        create_encrypted_pdf(&enc);
+        let original = std::fs::read(&enc).unwrap();
+
+        let mut doc = OrganizerDocument::new();
+        let mut pw = HashMap::new();
+        pw.insert(enc.clone(), "correct-password".to_string());
+        let ids = doc.import(&enc, &pw).unwrap();
+        assert_eq!(ids.len(), 1);
+
+        let out = dir.path().join("decrypted.pdf");
+        doc.export(&out).unwrap();
+        let exported = Document::load(&out).unwrap();
+        assert!(!exported.was_encrypted());
+        assert_eq!(exported.get_pages().len(), 1);
+        assert_eq!(std::fs::read(&enc).unwrap(), original);
+    }
+
+    #[test]
+    fn test_password_for_same_filename_elsewhere_is_not_used() {
+        let dir = tempdir().unwrap();
+        let enc = dir.path().join("encrypted.pdf");
+        create_encrypted_pdf(&enc);
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let decoy = other.join("encrypted.pdf");
+        create_test_pdf(&decoy, 1);
+
+        let mut doc = OrganizerDocument::new();
+        let mut pw = HashMap::new();
+        pw.insert(decoy, "correct-password".to_string());
+        let err = doc.import(&enc, &pw).unwrap_err();
+        assert!(
+            matches!(err, OrganizerError::PasswordRequired { .. }),
+            "expected PasswordRequired, got: {err:?}"
         );
     }
 

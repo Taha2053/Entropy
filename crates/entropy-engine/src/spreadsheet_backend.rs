@@ -1,1489 +1,1778 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Spreadsheet processing backend for converting between XLSX, ODS, CSV, TSV, and PDF.
-//!
-//! Supports XLSX (Excel OpenXML), ODS (OpenDocument Spreadsheet), CSV (Comma-Separated
-//! Values), TSV (Tab-Separated Values), and legacy XLS (Excel 97-2004 BIFF8 binary format,
-//! input-only). Provides lossless data round-tripping and professional PDF table export.
+//! Bounded, local workbook conversion. XLS is input-only. Values are typed and
+//! coordinates remain sparse; limits are errors, never silent truncation.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use calamine::{Data, Reader, Xls};
+use chrono::{Duration, NaiveDate};
 use entropy_core::capabilities::OperationId;
 use entropy_core::detection::{FileKind, detect_file};
 use entropy_core::jobs::{
     CollisionPolicy, ConvertFormat, JobError, JobRequest, JobResult, JobStatus, OperationOptions,
     OutputLocation, OutputSpec, validate_request,
 };
-use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
+use lopdf::Document;
+use roxmltree::{Document as Xml, Node};
 use zip::write::{SimpleFileOptions, ZipWriter};
 
-use crate::output::{NonEmptyValidator, OutputTransaction};
+use crate::output::{NonEmptyValidator, OutputTransaction, OutputValidator};
 use crate::scheduler::{Backend, JobContext};
 
-/// Extracted tabular data for an entire spreadsheet document.
+const MAX_INPUT: usize = 32 * 1024 * 1024;
+const MAX_MEMBER: usize = 16 * 1024 * 1024;
+const MAX_EXPANDED: usize = 64 * 1024 * 1024;
+const MAX_TEXT: usize = 16 * 1024 * 1024;
+const MAX_CELLS: usize = 1_000_000;
+const MAX_SHEETS: usize = 256;
+const MAX_ROWS: u32 = 1_048_576;
+const MAX_COLS: u32 = 16_384;
+const MAIN_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+const STRICT_NS: &str = "http://purl.oclc.org/ooxml/spreadsheetml/main";
+const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const STRICT_REL_NS: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships";
+const PACKAGE_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+const OFFICE_NS: &str = "urn:oasis:names:tc:opendocument:xmlns:office:1.0";
+const TABLE_NS: &str = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
+const TEXT_NS: &str = "urn:oasis:names:tc:opendocument:xmlns:text:1.0";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CellValue {
+    String(String),
+    Number {
+        raw: String,
+        display: String,
+        format: Option<NumberFormat>,
+    },
+    Boolean(bool),
+    Date(String),
+    Error(String),
+}
+
+impl CellValue {
+    fn text(&self) -> &str {
+        match self {
+            Self::String(s) | Self::Date(s) | Self::Error(s) => s,
+            Self::Number { display, .. } => display,
+            Self::Boolean(true) => "TRUE",
+            Self::Boolean(false) => "FALSE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NumberFormat {
+    pub id: u32,
+    pub code: String,
+    pub date1904: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpreadsheetData {
     pub sheets: Vec<WorksheetData>,
 }
 
-/// A single named worksheet containing a grid of string rows.
+/// Zero-based coordinates and explicit extents retain empty rows/columns without
+/// allocating a dense rectangle (including ODS repeated empty regions).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorksheetData {
     pub name: String,
-    pub rows: Vec<Vec<String>>,
+    pub cells: BTreeMap<(u32, u32), CellValue>,
+    pub row_count: u32,
+    pub column_count: u32,
 }
 
-/// Check whether a path represents a supported spreadsheet format.
+impl WorksheetData {
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            cells: BTreeMap::new(),
+            row_count: 0,
+            column_count: 0,
+        }
+    }
+
+    fn extent(&mut self, rows: u32, columns: u32) -> Result<(), JobError> {
+        if rows > MAX_ROWS || columns > MAX_COLS {
+            return Err(failed("workbook coordinates exceed format limits"));
+        }
+        self.row_count = self.row_count.max(rows);
+        self.column_count = self.column_count.max(columns);
+        Ok(())
+    }
+
+    fn insert(
+        &mut self,
+        row: u32,
+        col: u32,
+        value: CellValue,
+        budget: &mut Budget<'_>,
+    ) -> Result<(), JobError> {
+        self.extent(
+            row.checked_add(1).ok_or_else(|| failed("row overflow"))?,
+            col.checked_add(1)
+                .ok_or_else(|| failed("column overflow"))?,
+        )?;
+        budget.cell(&value)?;
+        if self.cells.insert((row, col), value).is_some() {
+            return Err(failed("duplicate workbook cell coordinate"));
+        }
+        Ok(())
+    }
+}
+
+fn failed(message: impl Into<String>) -> JobError {
+    JobError::EngineFailed {
+        message: message.into(),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Control<'a>(Option<&'a JobContext>);
+impl Control<'_> {
+    fn check(self) -> Result<(), JobError> {
+        if self.0.is_some_and(JobContext::is_cancelled) {
+            Err(JobError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct Budget<'a> {
+    control: Control<'a>,
+    cells: usize,
+    text: usize,
+}
+impl<'a> Budget<'a> {
+    fn new(control: Control<'a>) -> Self {
+        Self {
+            control,
+            cells: 0,
+            text: 0,
+        }
+    }
+    fn text(&mut self, size: usize) -> Result<(), JobError> {
+        self.control.check()?;
+        self.text = self
+            .text
+            .checked_add(size)
+            .ok_or_else(|| failed("workbook text overflow"))?;
+        if self.text > MAX_TEXT {
+            return Err(failed("workbook exceeds text budget"));
+        }
+        Ok(())
+    }
+    fn cell(&mut self, value: &CellValue) -> Result<(), JobError> {
+        self.cells += 1;
+        if self.cells > MAX_CELLS {
+            return Err(failed("workbook exceeds cell budget"));
+        }
+        self.text(
+            value.text().len()
+                + match value {
+                    CellValue::Number { raw, .. } => raw.len(),
+                    _ => 0,
+                },
+        )
+    }
+}
+
 pub fn is_spreadsheet_path(path: &Path) -> bool {
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        let ext_lower = ext.to_ascii_lowercase();
-        if matches!(
-            ext_lower.as_str(),
+    if path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
             "xlsx" | "xlsm" | "xltx" | "ods" | "ots" | "csv" | "tsv" | "tab" | "xls" | "xlt"
-        ) {
-            return true;
-        }
+        )
+    }) {
+        return true;
     }
-    if path.exists()
-        && let Ok(det) = detect_file(path)
-    {
-        return det.kind == FileKind::Spreadsheet;
-    }
-    false
+    detect_file(path).is_ok_and(|d| d.kind == FileKind::Spreadsheet)
 }
 
-/// Parse and extract spreadsheet data from an input file.
+fn bounded_read(
+    mut reader: impl Read,
+    limit: usize,
+    control: Control<'_>,
+) -> Result<Vec<u8>, JobError> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        control.check()?;
+        let count = reader
+            .read(&mut chunk)
+            .map_err(|e| failed(format!("reading workbook: {e}")))?;
+        if count == 0 {
+            return Ok(out);
+        }
+        if count > limit.saturating_sub(out.len()) {
+            return Err(failed("workbook byte budget exceeded"));
+        }
+        out.extend_from_slice(&chunk[..count]);
+    }
+}
+
 pub fn extract_spreadsheet_from_file(path: &Path) -> Result<SpreadsheetData, JobError> {
-    let bytes = fs::read(path).map_err(|e| JobError::EngineFailed {
-        message: format!("failed reading {}: {e}", path.display()),
-    })?;
-
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        let ext_lower = ext.to_ascii_lowercase();
-        match ext_lower.as_str() {
-            "csv" => return parse_csv(&bytes),
-            "tsv" | "tab" => return parse_tsv(&bytes),
-            "ods" | "ots" => return parse_ods(&bytes),
-            "xlsx" | "xlsm" | "xltx" => return parse_xlsx(&bytes),
-            "xls" | "xlt" => return parse_xls(&bytes),
-            _ => {}
-        }
+    extract_with(path, Control(None))
+}
+fn extract_with(path: &Path, control: Control<'_>) -> Result<SpreadsheetData, JobError> {
+    let file =
+        fs::File::open(path).map_err(|e| failed(format!("opening {}: {e}", path.display())))?;
+    let metadata = file.metadata().map_err(|e| failed(e.to_string()))?;
+    if !metadata.is_file() || metadata.len() > MAX_INPUT as u64 {
+        return Err(failed("workbook input must be a bounded regular file"));
     }
-
-    if is_zip_bytes(&bytes) {
-        if let Ok(data) = parse_ods(&bytes) {
-            return Ok(data);
+    let bytes = bounded_read(file, MAX_INPUT, control)?;
+    match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "csv" => parse_delimited(&bytes, b',', control),
+        "tsv" | "tab" => parse_delimited(&bytes, b'\t', control),
+        "xlsx" | "xlsm" | "xltx" => parse_xlsx_with(&bytes, control),
+        "ods" | "ots" => parse_ods_with(&bytes, control),
+        "xls" | "xlt" => parse_xls_with(&bytes, control),
+        _ if bytes.starts_with(b"PK") => {
+            let parts = zip_parts(&bytes, control)?;
+            if parts.contains_key("content.xml") {
+                parse_ods_with(&bytes, control)
+            } else {
+                parse_xlsx_with(&bytes, control)
+            }
         }
-        if let Ok(data) = parse_xlsx(&bytes) {
-            return Ok(data);
-        }
-    } else if is_ole2_bytes(&bytes) {
-        return parse_xls(&bytes);
+        _ if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) => parse_xls_with(&bytes, control),
+        _ => Err(failed("unrecognized workbook format")),
     }
-
-    // Try CSV, then TSV fallback
-    parse_csv(&bytes).or_else(|_| parse_tsv(&bytes))
 }
 
-fn is_zip_bytes(buf: &[u8]) -> bool {
-    buf.starts_with(&[0x50, 0x4B, 0x03, 0x04])
-}
-
-fn is_ole2_bytes(buf: &[u8]) -> bool {
-    buf.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
-}
-
-// ---------------------------------------------------------------------------
-// CSV and TSV Parsers
-// ---------------------------------------------------------------------------
-
-/// Parse RFC 4180 CSV bytes into SpreadsheetData.
 pub fn parse_csv(bytes: &[u8]) -> Result<SpreadsheetData, JobError> {
-    let text = String::from_utf8_lossy(bytes);
-    let rows = parse_delimited(&text, ',');
-    Ok(SpreadsheetData {
-        sheets: vec![WorksheetData {
-            name: "Sheet1".to_string(),
-            rows,
-        }],
-    })
+    parse_delimited(bytes, b',', Control(None))
 }
-
-/// Parse Tab-Separated Values (TSV) bytes into SpreadsheetData.
 pub fn parse_tsv(bytes: &[u8]) -> Result<SpreadsheetData, JobError> {
-    let text = String::from_utf8_lossy(bytes);
-    let rows = parse_delimited(&text, '\t');
-    Ok(SpreadsheetData {
-        sheets: vec![WorksheetData {
-            name: "Sheet1".to_string(),
-            rows,
-        }],
-    })
+    parse_delimited(bytes, b'\t', Control(None))
 }
 
-fn parse_delimited(text: &str, delimiter: char) -> Vec<Vec<String>> {
-    let mut rows = Vec::new();
-    let mut current_row = Vec::new();
-    let mut current_field = String::new();
-    let mut in_quotes = false;
-
+fn parse_delimited(
+    bytes: &[u8],
+    delimiter: u8,
+    control: Control<'_>,
+) -> Result<SpreadsheetData, JobError> {
+    if bytes.len() > MAX_INPUT {
+        return Err(failed("delimited workbook exceeds input budget"));
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| failed(format!("invalid UTF-8 workbook: {e}")))?
+        .trim_start_matches('\u{feff}');
+    let mut sheet = WorksheetData::new("Sheet1".into());
+    let mut budget = Budget::new(control);
     let mut chars = text.chars().peekable();
+    let mut value = String::new();
+    let (mut row, mut col) = (0, 0);
+    let (mut quoted, mut closed, mut pending) = (false, false, false);
     while let Some(ch) = chars.next() {
-        if in_quotes {
+        control.check()?;
+        if quoted {
             if ch == '"' {
                 if chars.peek() == Some(&'"') {
-                    // Escaped double quote
                     chars.next();
-                    current_field.push('"');
+                    value.push('"');
                 } else {
-                    in_quotes = false;
+                    quoted = false;
+                    closed = true;
                 }
             } else {
-                current_field.push(ch);
+                value.push(ch);
             }
-        } else if ch == '"' {
-            in_quotes = true;
-        } else if ch == delimiter {
-            current_row.push(current_field.trim().to_string());
-            current_field.clear();
-        } else if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
+        } else if ch == char::from(delimiter) || ch == '\r' || ch == '\n' {
+            sheet.insert(
+                row,
+                col,
+                CellValue::String(std::mem::take(&mut value)),
+                &mut budget,
+            )?;
+            closed = false;
+            if ch == char::from(delimiter) {
+                col += 1;
+                pending = true;
+            } else {
+                if ch == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                row += 1;
+                col = 0;
+                pending = false;
             }
-            current_row.push(current_field.trim().to_string());
-            current_field.clear();
-            if !current_row.is_empty() && current_row.iter().any(|c| !c.is_empty()) {
-                rows.push(current_row);
-            }
-            current_row = Vec::new();
-        } else if ch == '\n' {
-            current_row.push(current_field.trim().to_string());
-            current_field.clear();
-            if !current_row.is_empty() && current_row.iter().any(|c| !c.is_empty()) {
-                rows.push(current_row);
-            }
-            current_row = Vec::new();
+        } else if ch == '"' && value.is_empty() && !closed {
+            quoted = true;
+            pending = true;
         } else {
-            current_field.push(ch);
-        }
-    }
-
-    if !current_field.is_empty() || !current_row.is_empty() {
-        current_row.push(current_field.trim().to_string());
-        if current_row.iter().any(|c| !c.is_empty()) {
-            rows.push(current_row);
-        }
-    }
-
-    rows
-}
-
-// ---------------------------------------------------------------------------
-// XLSX Parser
-// ---------------------------------------------------------------------------
-
-/// Parse an Office Open XML spreadsheet archive (.xlsx).
-pub fn parse_xlsx(bytes: &[u8]) -> Result<SpreadsheetData, JobError> {
-    let cursor = Cursor::new(bytes);
-    let mut zip = zip::read::ZipArchive::new(cursor).map_err(|e| JobError::EngineFailed {
-        message: format!("invalid xlsx zip container: {e}"),
-    })?;
-
-    // 1. Parse shared strings table if present
-    let mut shared_strings = Vec::new();
-    if let Ok(mut ss_file) = zip.by_name("xl/sharedStrings.xml") {
-        let mut xml = String::new();
-        if ss_file.read_to_string(&mut xml).is_ok() {
-            shared_strings = parse_xlsx_shared_strings(&xml);
-        }
-    }
-
-    // 2. Discover sheets
-    let mut sheet_entries = Vec::new();
-    if let Ok(mut wb_file) = zip.by_name("xl/workbook.xml") {
-        let mut wb_xml = String::new();
-        if wb_file.read_to_string(&mut wb_xml).is_ok() {
-            sheet_entries = parse_xlsx_workbook_sheets(&wb_xml);
-        }
-    }
-
-    if sheet_entries.is_empty() {
-        // Fallback: discover sheet files directly
-        for i in 0..zip.len() {
-            if let Ok(file) = zip.by_index(i)
-                && let Ok(name) = file.name()
-                && name.starts_with("xl/worksheets/sheet")
-                && name.ends_with(".xml")
-            {
-                let sheet_name = name
-                    .trim_start_matches("xl/worksheets/")
-                    .trim_end_matches(".xml")
-                    .to_string();
-                sheet_entries.push((sheet_name, name.to_string()));
+            if closed || ch == '"' {
+                return Err(failed("malformed quoted delimited field"));
             }
+            value.push(ch);
+            pending = true;
         }
     }
-
-    if sheet_entries.is_empty() {
-        return Err(JobError::EngineFailed {
-            message: "no worksheets found in xlsx spreadsheet".to_string(),
-        });
+    if quoted {
+        return Err(failed("unterminated quoted delimited field"));
     }
-
-    let mut sheets = Vec::new();
-    for (sheet_name, file_target) in sheet_entries {
-        let mut sheet_xml = String::new();
-        if let Ok(mut f) = zip.by_name(&file_target) {
-            let _ = f.read_to_string(&mut sheet_xml);
-        } else if let Ok(mut f) = zip.by_name(&format!("xl/{file_target}")) {
-            let _ = f.read_to_string(&mut sheet_xml);
-        }
-        let rows = parse_xlsx_worksheet_xml(&sheet_xml, &shared_strings);
-        sheets.push(WorksheetData {
-            name: sheet_name,
-            rows,
-        });
+    if pending {
+        sheet.insert(row, col, CellValue::String(value), &mut budget)?;
     }
-
-    Ok(SpreadsheetData { sheets })
-}
-
-fn parse_xlsx_shared_strings(xml: &str) -> Vec<String> {
-    let mut strings = Vec::new();
-    let mut rest = xml;
-    while let Some(si_start) = rest.find("<si>").or_else(|| rest.find("<si ")) {
-        let after_si = &rest[si_start..];
-        if let Some(close_si_tag) = after_si.find('>') {
-            let si_body = &after_si[close_si_tag + 1..];
-            if let Some(end_si) = si_body.find("</si>") {
-                let inside_si = &si_body[..end_si];
-                let mut string_val = String::new();
-
-                let mut sub = inside_si;
-                while let Some(t_start) = sub.find("<t>").or_else(|| sub.find("<t ")) {
-                    let after_t = &sub[t_start..];
-                    if let Some(close_t) = after_t.find('>') {
-                        let text_body = &after_t[close_t + 1..];
-                        if let Some(end_t) = text_body.find("</t>") {
-                            string_val.push_str(&unescape_xml(&text_body[..end_t]));
-                            sub = &text_body[end_t + 4..];
-                            continue;
-                        }
-                    }
-                    break;
-                }
-                strings.push(string_val);
-                rest = &si_body[end_si + 5..];
-                continue;
-            }
-        }
-        break;
-    }
-    strings
-}
-
-fn parse_xlsx_workbook_sheets(xml: &str) -> Vec<(String, String)> {
-    let mut sheets = Vec::new();
-    let mut rest = xml;
-    let mut sheet_idx = 1;
-    while let Some(sheet_start) = rest.find("<sheet ") {
-        let after = &rest[sheet_start..];
-        if let Some(close) = after.find('>') {
-            let tag = &after[..close];
-            let name = if let Some(n_idx) = tag.find("name=\"") {
-                let n_after = &tag[n_idx + 6..];
-                if let Some(end_q) = n_after.find('"') {
-                    unescape_xml(&n_after[..end_q])
-                } else {
-                    format!("Sheet{sheet_idx}")
-                }
-            } else {
-                format!("Sheet{sheet_idx}")
-            };
-
-            let target = format!("xl/worksheets/sheet{sheet_idx}.xml");
-            sheets.push((name, target));
-            sheet_idx += 1;
-            rest = &after[close + 1..];
-        } else {
-            break;
-        }
-    }
-    sheets
-}
-
-fn parse_xlsx_worksheet_xml(xml: &str, shared_strings: &[String]) -> Vec<Vec<String>> {
-    let mut rows = Vec::new();
-    let mut rest = xml;
-    while let Some(row_start) = rest.find("<row ").or_else(|| rest.find("<row>")) {
-        let after_row = &rest[row_start..];
-        if let Some(close_row_tag) = after_row.find('>') {
-            let row_body = &after_row[close_row_tag + 1..];
-            if let Some(end_row) = row_body.find("</row>") {
-                let inside_row = &row_body[..end_row];
-                let row_cells = parse_xlsx_row_cells(inside_row, shared_strings);
-                if !row_cells.is_empty() {
-                    rows.push(row_cells);
-                }
-                rest = &row_body[end_row + 6..];
-                continue;
-            }
-        }
-        break;
-    }
-    rows
-}
-
-fn parse_xlsx_row_cells(row_xml: &str, shared_strings: &[String]) -> Vec<String> {
-    let mut cells_by_col: Vec<(usize, String)> = Vec::new();
-    let mut rest = row_xml;
-    while let Some(c_start) = rest.find("<c ").or_else(|| rest.find("<c>")) {
-        let after_c = &rest[c_start..];
-        if let Some(close_c_tag) = after_c.find('>') {
-            let c_tag = &after_c[..close_c_tag];
-            let is_empty_cell = c_tag.ends_with('/');
-            let col_idx = extract_column_index(c_tag);
-            let is_shared = c_tag.contains("t=\"s\"");
-            let is_inline = c_tag.contains("t=\"inlineStr\"");
-
-            if is_empty_cell {
-                rest = &after_c[close_c_tag + 1..];
-                continue;
-            }
-
-            let c_body = &after_c[close_c_tag + 1..];
-            if let Some(end_c) = c_body.find("</c>") {
-                let inside_c = &c_body[..end_c];
-                let val = if is_shared {
-                    if let Some(v_start) = inside_c.find("<v>") {
-                        let after_v = &inside_c[v_start + 3..];
-                        if let Some(end_v) = after_v.find("</v>") {
-                            let idx_str = &after_v[..end_v];
-                            if let Ok(idx) = idx_str.trim().parse::<usize>()
-                                && idx < shared_strings.len()
-                            {
-                                shared_strings[idx].clone()
-                            } else {
-                                idx_str.to_string()
-                            }
-                        } else {
-                            String::new()
-                        }
-                    } else {
-                        String::new()
-                    }
-                } else if is_inline {
-                    if let Some(t_start) = inside_c.find("<t>").or_else(|| inside_c.find("<t ")) {
-                        let after_t = &inside_c[t_start..];
-                        if let Some(close_t) = after_t.find('>') {
-                            let t_body = &after_t[close_t + 1..];
-                            if let Some(end_t) = t_body.find("</t>") {
-                                unescape_xml(&t_body[..end_t])
-                            } else {
-                                String::new()
-                            }
-                        } else {
-                            String::new()
-                        }
-                    } else {
-                        String::new()
-                    }
-                } else if let Some(v_start) = inside_c.find("<v>") {
-                    let after_v = &inside_c[v_start + 3..];
-                    if let Some(end_v) = after_v.find("</v>") {
-                        unescape_xml(&after_v[..end_v])
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    String::new()
-                };
-
-                cells_by_col.push((col_idx, val));
-                rest = &c_body[end_c + 4..];
-                continue;
-            }
-        }
-        break;
-    }
-
-    if cells_by_col.is_empty() {
-        return Vec::new();
-    }
-
-    cells_by_col.sort_by_key(|(col, _)| *col);
-    let max_col = cells_by_col.iter().map(|(col, _)| *col).max().unwrap_or(0);
-    let mut row = vec![String::new(); max_col + 1];
-    for (col, val) in cells_by_col {
-        if col < row.len() {
-            row[col] = val;
-        }
-    }
-    row
-}
-
-fn extract_column_index(c_tag: &str) -> usize {
-    if let Some(r_idx) = c_tag.find("r=\"") {
-        let after_r = &c_tag[r_idx + 3..];
-        if let Some(end_q) = after_r.find('"') {
-            let cell_ref = &after_r[..end_q];
-            let col_letters: String = cell_ref
-                .chars()
-                .take_while(|c| c.is_ascii_alphabetic())
-                .collect();
-            return col_name_to_index(&col_letters);
-        }
-    }
-    0
-}
-
-fn col_name_to_index(col: &str) -> usize {
-    let mut idx = 0;
-    for c in col.chars() {
-        if c.is_ascii_uppercase() {
-            idx = idx * 26 + (c as usize - 'A' as usize + 1);
-        } else if c.is_ascii_lowercase() {
-            idx = idx * 26 + (c as usize - 'a' as usize + 1);
-        }
-    }
-    idx.saturating_sub(1)
-}
-
-fn col_index_to_name(mut idx: usize) -> String {
-    let mut name = String::new();
-    idx += 1;
-    while idx > 0 {
-        let rem = (idx - 1) % 26;
-        name.push((b'A' + rem as u8) as char);
-        idx = (idx - 1) / 26;
-    }
-    name.chars().rev().collect()
-}
-
-// ---------------------------------------------------------------------------
-// ODS Parser
-// ---------------------------------------------------------------------------
-
-/// Parse an OpenDocument Spreadsheet archive (.ods).
-pub fn parse_ods(bytes: &[u8]) -> Result<SpreadsheetData, JobError> {
-    let cursor = Cursor::new(bytes);
-    let mut zip = zip::read::ZipArchive::new(cursor).map_err(|e| JobError::EngineFailed {
-        message: format!("invalid ods zip container: {e}"),
-    })?;
-
-    let mut content_xml = String::new();
-    let mut content_file = zip
-        .by_name("content.xml")
-        .map_err(|e| JobError::EngineFailed {
-            message: format!("missing content.xml in ods: {e}"),
-        })?;
-    content_file
-        .read_to_string(&mut content_xml)
-        .map_err(|e| JobError::EngineFailed {
-            message: format!("failed reading content.xml in ods: {e}"),
-        })?;
-
-    let mut sheets = Vec::new();
-    let mut rest = content_xml.as_str();
-    let mut sheet_num = 1;
-
-    while let Some(table_start) = rest.find("<table:table ") {
-        let after_table = &rest[table_start..];
-        if let Some(close_tag) = after_table.find('>') {
-            let table_tag = &after_table[..close_tag];
-            let sheet_name = if let Some(n_idx) = table_tag.find("table:name=\"") {
-                let n_after = &table_tag[n_idx + 12..];
-                if let Some(end_q) = n_after.find('"') {
-                    unescape_xml(&n_after[..end_q])
-                } else {
-                    format!("Sheet{sheet_num}")
-                }
-            } else {
-                format!("Sheet{sheet_num}")
-            };
-
-            let table_body = &after_table[close_tag + 1..];
-            if let Some(end_table) = table_body.find("</table:table>") {
-                let inside_table = &table_body[..end_table];
-                let rows = parse_ods_table_rows(inside_table);
-                sheets.push(WorksheetData {
-                    name: sheet_name,
-                    rows,
-                });
-                sheet_num += 1;
-                rest = &table_body[end_table + 14..];
-                continue;
-            }
-        }
-        break;
-    }
-
-    if sheets.is_empty() {
-        return Err(JobError::EngineFailed {
-            message: "no tables found in ods spreadsheet".to_string(),
-        });
-    }
-
-    Ok(SpreadsheetData { sheets })
-}
-
-fn parse_ods_table_rows(table_xml: &str) -> Vec<Vec<String>> {
-    let mut rows = Vec::new();
-    let mut rest = table_xml;
-    while let Some(row_start) = rest
-        .find("<table:table-row")
-        .or_else(|| rest.find("<table:table-row "))
-    {
-        let after_row = &rest[row_start..];
-        if let Some(close_tag) = after_row.find('>') {
-            let row_tag = &after_row[..close_tag];
-            let repeat = if let Some(r_idx) = row_tag.find("number-rows-repeated=\"") {
-                let r_after = &row_tag[r_idx + 22..];
-                if let Some(end_q) = r_after.find('"') {
-                    r_after[..end_q].parse::<usize>().unwrap_or(1)
-                } else {
-                    1
-                }
-            } else {
-                1
-            };
-
-            let row_body = &after_row[close_tag + 1..];
-            if let Some(end_row) = row_body.find("</table:table-row>") {
-                let inside_row = &row_body[..end_row];
-                let cells = parse_ods_cells(inside_row);
-                if cells.iter().any(|c| !c.is_empty()) {
-                    let repeat_clamped = repeat.min(100);
-                    for _ in 0..repeat_clamped {
-                        rows.push(cells.clone());
-                    }
-                }
-                rest = &row_body[end_row + 18..];
-                continue;
-            }
-        }
-        break;
-    }
-    rows
-}
-
-fn parse_ods_cells(row_xml: &str) -> Vec<String> {
-    let mut cells = Vec::new();
-    let mut rest = row_xml;
-    while let Some(cell_start) = rest
-        .find("<table:table-cell")
-        .or_else(|| rest.find("<table:covered-table-cell"))
-    {
-        let after_cell = &rest[cell_start..];
-        if let Some(close_tag) = after_cell.find('>') {
-            let cell_tag = &after_cell[..close_tag];
-            let is_empty = cell_tag.ends_with('/');
-            let repeat = if let Some(r_idx) = cell_tag.find("number-columns-repeated=\"") {
-                let r_after = &cell_tag[r_idx + 25..];
-                if let Some(end_q) = r_after.find('"') {
-                    r_after[..end_q].parse::<usize>().unwrap_or(1)
-                } else {
-                    1
-                }
-            } else {
-                1
-            };
-
-            let mut cell_text = String::new();
-            if !is_empty {
-                let cell_body = &after_cell[close_tag + 1..];
-                if let Some(end_cell) = cell_body
-                    .find("</table:table-cell>")
-                    .or_else(|| cell_body.find("</table:covered-table-cell>"))
-                {
-                    let inside = &cell_body[..end_cell];
-                    let mut sub = inside;
-                    while let Some(p_start) = sub.find("<text:p>").or_else(|| sub.find("<text:p "))
-                    {
-                        let after_p = &sub[p_start..];
-                        if let Some(close_p) = after_p.find('>') {
-                            let p_body = &after_p[close_p + 1..];
-                            if let Some(end_p) = p_body.find("</text:p>") {
-                                if !cell_text.is_empty() {
-                                    cell_text.push(' ');
-                                }
-                                cell_text
-                                    .push_str(&unescape_xml(&strip_xml_tags(&p_body[..end_p])));
-                                sub = &p_body[end_p + 9..];
-                                continue;
-                            }
-                        }
-                        break;
-                    }
-                    rest = &cell_body[end_cell + 19..];
-                } else {
-                    rest = &after_cell[close_tag + 1..];
-                }
-            } else {
-                rest = &after_cell[close_tag + 1..];
-            }
-
-            if !cell_text.is_empty() {
-                let count = repeat.min(50);
-                for _ in 0..count {
-                    cells.push(cell_text.clone());
-                }
-            } else if repeat < 50 {
-                for _ in 0..repeat {
-                    cells.push(String::new());
-                }
-            }
-            continue;
-        }
-        break;
-    }
-
-    // Trim trailing empty cells
-    while let Some(last) = cells.last() {
-        if last.is_empty() {
-            cells.pop();
-        } else {
-            break;
-        }
-    }
-
-    cells
-}
-
-fn strip_xml_tags(s: &str) -> String {
-    let mut out = String::new();
-    let mut in_tag = false;
-    for c in s.chars() {
-        if c == '<' {
-            in_tag = true;
-        } else if c == '>' {
-            in_tag = false;
-        } else if !in_tag {
-            out.push(c);
-        }
-    }
-    out
-}
-
-// ---------------------------------------------------------------------------
-// XLS Parser (BIFF8 / BIFF5)
-// ---------------------------------------------------------------------------
-
-/// Parse a legacy Microsoft Excel binary document (.xls).
-pub fn parse_xls(bytes: &[u8]) -> Result<SpreadsheetData, JobError> {
-    if bytes.len() >= 512 {
-        let stream_data = extract_ole2_workbook_stream(bytes).unwrap_or_else(|| bytes.to_vec());
-        let data = parse_biff_records(&stream_data);
-        if !data.sheets.is_empty() && data.sheets.iter().any(|s| !s.rows.is_empty()) {
-            return Ok(data);
-        }
-
-        let direct = parse_biff_records(bytes);
-        if !direct.sheets.is_empty() && direct.sheets.iter().any(|s| !s.rows.is_empty()) {
-            return Ok(direct);
-        }
-    }
-
-    let stream_data = extract_ole2_workbook_stream(bytes).unwrap_or_else(|| bytes.to_vec());
-    let data = parse_biff_records(&stream_data);
-    if !data.sheets.is_empty() && data.sheets.iter().any(|s| !s.rows.is_empty()) {
-        return Ok(data);
-    }
-
-    let direct = parse_biff_records(bytes);
-    if !direct.sheets.is_empty() && direct.sheets.iter().any(|s| !s.rows.is_empty()) {
-        return Ok(direct);
-    }
-
-    // Fallback: extract string lines from file
-    let text = String::from_utf8_lossy(bytes);
-    let mut rows = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        let printable = trimmed
-            .chars()
-            .filter(|c| c.is_alphanumeric() || c.is_ascii_punctuation() || *c == ' ')
-            .count();
-        if printable >= 4 && printable * 2 >= trimmed.len() {
-            let cells: Vec<String> = trimmed.split('\t').map(|s| s.trim().to_string()).collect();
-            if cells.iter().any(|c| !c.is_empty()) {
-                rows.push(cells);
-            }
-        }
-    }
-
-    if !rows.is_empty() {
-        return Ok(SpreadsheetData {
-            sheets: vec![WorksheetData {
-                name: "Sheet1".to_string(),
-                rows,
-            }],
-        });
-    }
-
-    Err(JobError::EngineFailed {
-        message: "no extractable spreadsheet cells found in xls document".to_string(),
+    Ok(SpreadsheetData {
+        sheets: vec![sheet],
     })
 }
 
-fn extract_ole2_workbook_stream(bytes: &[u8]) -> Option<Vec<u8>> {
-    if !is_ole2_bytes(bytes) || bytes.len() < 512 {
-        return None;
+/// Read every ZIP member through a bounded reader so CRC errors, actual expanded
+/// bytes and unused compressed bombs cannot bypass the workbook's global quota.
+fn zip_parts(bytes: &[u8], control: Control<'_>) -> Result<BTreeMap<String, String>, JobError> {
+    if bytes.len() > MAX_INPUT {
+        return Err(failed("workbook exceeds input budget"));
     }
-
-    let sector_shift = u16::from_le_bytes([bytes[30], bytes[31]]) as usize;
-    let sector_size = if (7..=14).contains(&sector_shift) {
-        1 << sector_shift
-    } else {
-        512
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| failed(format!("invalid workbook ZIP: {e}")))?;
+    if zip.len() > 4096 {
+        return Err(failed("workbook has too many ZIP members"));
+    }
+    let mut names = BTreeSet::new();
+    let mut parts = BTreeMap::new();
+    let mut total = 0usize;
+    for i in 0..zip.len() {
+        control.check()?;
+        let file = zip
+            .by_index(i)
+            .map_err(|e| failed(format!("reading workbook member: {e}")))?;
+        let name = file
+            .name()
+            .map_err(|e| failed(format!("reading workbook member name: {e}")))?
+            .to_string();
+        if !names.insert(name.clone()) {
+            return Err(failed("duplicate workbook ZIP member"));
+        }
+        if file.size() > MAX_MEMBER as u64 {
+            return Err(failed("workbook member exceeds byte budget"));
+        }
+        let data = bounded_read(file, MAX_MEMBER.min(MAX_EXPANDED - total), control)?;
+        total += data.len();
+        if name.ends_with(".xml") || name.ends_with(".rels") {
+            parts.insert(
+                name,
+                String::from_utf8(data)
+                    .map_err(|e| failed(format!("invalid workbook XML encoding: {e}")))?,
+            );
+        }
+    }
+    Ok(parts)
+}
+fn xml(text: &str) -> Result<Xml<'_>, JobError> {
+    let document = Xml::parse_with_options(
+        text,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 250_000,
+        },
+    )
+    .map_err(|e| failed(format!("invalid workbook XML: {e}")))?;
+    for node in document.descendants() {
+        if node.ancestors().count() > 256 {
+            return Err(failed("workbook XML nesting exceeds limit"));
+        }
+    }
+    Ok(document)
+}
+fn required<'a>(parts: &'a BTreeMap<String, String>, name: &str) -> Result<&'a str, JobError> {
+    parts
+        .get(name)
+        .map(String::as_str)
+        .ok_or_else(|| failed(format!("missing workbook part: {name}")))
+}
+fn is_main(node: Node<'_, '_>, name: &str) -> bool {
+    node.is_element()
+        && node.tag_name().name() == name
+        && matches!(node.tag_name().namespace(), Some(MAIN_NS | STRICT_NS))
+}
+fn is_ns(node: Node<'_, '_>, ns: &str, name: &str) -> bool {
+    node.has_tag_name((ns, name))
+}
+fn attr<'a>(node: Node<'a, '_>, ns: &str, name: &str) -> Option<&'a str> {
+    node.attribute((ns, name))
+}
+fn positive(value: Option<&str>, default: u32, max: u32) -> Result<u32, JobError> {
+    let value = match value {
+        Some(s) => s
+            .parse::<u32>()
+            .map_err(|_| failed("invalid workbook index/repetition"))?,
+        None => default,
     };
-
-    let dir_start_sector =
-        u32::from_le_bytes([bytes[48], bytes[49], bytes[50], bytes[51]]) as usize;
-    let dir_offset = 512 + dir_start_sector * sector_size;
-    if dir_offset + 128 > bytes.len() {
-        return None;
+    if value == 0 || value > max {
+        return Err(failed("workbook index/repetition exceeds limits"));
     }
-
-    let max_entries = (bytes.len().saturating_sub(dir_offset)) / 128;
-    for i in 0..max_entries.min(64) {
-        let entry_offset = dir_offset + i * 128;
-        if entry_offset + 128 > bytes.len() {
+    Ok(value)
+}
+fn cell_ref(reference: &str) -> Result<(u32, u32), JobError> {
+    let split = reference
+        .bytes()
+        .take_while(u8::is_ascii_alphabetic)
+        .count();
+    if split == 0 || split == reference.len() {
+        return Err(failed("invalid XLSX cell reference"));
+    }
+    let mut column = 0u32;
+    for ch in reference[..split].bytes() {
+        column = column
+            .checked_mul(26)
+            .and_then(|v| v.checked_add(u32::from(ch.to_ascii_uppercase() - b'A' + 1)))
+            .ok_or_else(|| failed("column overflow"))?;
+        if column > MAX_COLS {
+            return Err(failed("XLSX column exceeds limit"));
+        }
+    }
+    let row = positive(Some(&reference[split..]), 1, MAX_ROWS)?;
+    Ok((row - 1, column - 1))
+}
+fn col_name(mut column: u32) -> String {
+    let mut name = Vec::new();
+    loop {
+        name.push(b'A' + (column % 26) as u8);
+        if column < 26 {
             break;
         }
-        let entry = &bytes[entry_offset..entry_offset + 128];
-        let name_len = u16::from_le_bytes([entry[64], entry[65]]) as usize;
-        if (4..=64).contains(&name_len) {
-            let name_bytes = &entry[..name_len.saturating_sub(2)];
-            let u16_chars: Vec<u16> = name_bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            let name = String::from_utf16_lossy(&u16_chars);
-            if name.eq_ignore_ascii_case("Workbook") || name.eq_ignore_ascii_case("Book") {
-                let start_sector =
-                    u32::from_le_bytes([entry[116], entry[117], entry[118], entry[119]]) as usize;
-                let size =
-                    u32::from_le_bytes([entry[120], entry[121], entry[122], entry[123]]) as usize;
-                if start_sector != 0xFFFFFFFE && start_sector != 0xFFFFFFFF {
-                    let stream_offset = 512 + start_sector * sector_size;
-                    if stream_offset < bytes.len() {
-                        let avail = bytes.len() - stream_offset;
-                        let take = size.min(avail).min(50 * 1024 * 1024);
-                        if take > 0 {
-                            return Some(bytes[stream_offset..stream_offset + take].to_vec());
-                        }
-                    }
+        column = column / 26 - 1;
+    }
+    name.reverse();
+    String::from_utf8(name).expect("ASCII column name")
+}
+
+#[derive(Clone)]
+struct Relationship {
+    target: String,
+    kind: String,
+    external: bool,
+}
+fn part_target(base: &str, target: &str) -> Result<String, JobError> {
+    // OPC targets are URI paths; decode percent escapes before normalization.
+    let mut decoded = Vec::new();
+    let mut input = target.bytes();
+    while let Some(byte) = input.next() {
+        if byte == b'%' {
+            let h = input
+                .next()
+                .and_then(|b| char::from(b).to_digit(16))
+                .ok_or_else(|| failed("invalid part URI"))?;
+            let l = input
+                .next()
+                .and_then(|b| char::from(b).to_digit(16))
+                .ok_or_else(|| failed("invalid part URI"))?;
+            decoded.push((h * 16 + l) as u8);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    let target = String::from_utf8(decoded).map_err(|_| failed("invalid part URI encoding"))?;
+    if target.contains(['\\', ':', '?', '#', '\0']) {
+        return Err(failed("invalid internal workbook relationship"));
+    }
+    let mut components: Vec<&str> = if target.starts_with('/') {
+        Vec::new()
+    } else {
+        base.rsplit_once('/')
+            .map_or(Vec::new(), |(parent, _)| parent.split('/').collect())
+    };
+    for component in target.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if components.pop().is_none() {
+                    return Err(failed("workbook relationship escapes package"));
                 }
+            }
+            _ => components.push(component),
+        }
+    }
+    if components.is_empty() {
+        return Err(failed("empty workbook relationship target"));
+    }
+    Ok(components.join("/"))
+}
+fn relationships(
+    parts: &BTreeMap<String, String>,
+    base: &str,
+) -> Result<BTreeMap<String, Relationship>, JobError> {
+    let relpath = if base.is_empty() {
+        "_rels/.rels".into()
+    } else {
+        let (dir, name) = base.rsplit_once('/').unwrap_or(("", base));
+        format!(
+            "{}{sep}_rels/{name}.rels",
+            dir,
+            sep = if dir.is_empty() { "" } else { "/" }
+        )
+    };
+    let doc = xml(required(parts, &relpath)?)?;
+    if !is_ns(doc.root_element(), PACKAGE_NS, "Relationships") {
+        return Err(failed("invalid relationships namespace/root"));
+    }
+    let mut out = BTreeMap::new();
+    for node in doc.root_element().children().filter(|n| n.is_element()) {
+        if !is_ns(node, PACKAGE_NS, "Relationship") {
+            return Err(failed("invalid relationship element"));
+        }
+        let id = node
+            .attribute("Id")
+            .ok_or_else(|| failed("relationship missing ID"))?;
+        let external = node.attribute("TargetMode") == Some("External");
+        let target = node
+            .attribute("Target")
+            .ok_or_else(|| failed("relationship missing target"))?;
+        let kind = node
+            .attribute("Type")
+            .ok_or_else(|| failed("relationship missing type"))?
+            .to_string();
+        let target = if external {
+            target.into()
+        } else {
+            part_target(base, target)?
+        };
+        if out
+            .insert(
+                id.into(),
+                Relationship {
+                    target,
+                    kind,
+                    external,
+                },
+            )
+            .is_some()
+        {
+            return Err(failed("duplicate relationship ID"));
+        }
+    }
+    Ok(out)
+}
+fn rich_text(node: Node<'_, '_>) -> String {
+    node.descendants()
+        .filter(|n| is_main(*n, "t") && !n.ancestors().any(|p| is_main(p, "rPh")))
+        .flat_map(|n| {
+            n.children()
+                .filter_map(|c| c.text().filter(|_| c.is_text()))
+        })
+        .collect()
+}
+
+pub fn parse_xlsx(bytes: &[u8]) -> Result<SpreadsheetData, JobError> {
+    parse_xlsx_with(bytes, Control(None))
+}
+fn parse_xlsx_with(bytes: &[u8], control: Control<'_>) -> Result<SpreadsheetData, JobError> {
+    let parts = zip_parts(bytes, control)?;
+    let root_rels = relationships(&parts, "")?;
+    let roots: Vec<_> = root_rels
+        .values()
+        .filter(|r| r.kind.ends_with("/officeDocument"))
+        .collect();
+    if roots.len() != 1 || roots[0].external {
+        return Err(failed("missing/ambiguous internal workbook relationship"));
+    }
+    let workbook = &roots[0].target;
+    let doc = xml(required(&parts, workbook)?)?;
+    if !is_main(doc.root_element(), "workbook") {
+        return Err(failed("invalid XLSX workbook root/namespace"));
+    }
+    let rels = relationships(&parts, workbook)?;
+    let mut budget = Budget::new(control);
+    let mut strings = Vec::new();
+    let shared_rels: Vec<_> = rels
+        .values()
+        .filter(|r| r.kind.ends_with("/sharedStrings"))
+        .collect();
+    if shared_rels.len() > 1 {
+        return Err(failed("multiple shared-string relationships"));
+    }
+    for rel in shared_rels {
+        if rel.external {
+            return Err(failed("invalid shared-string relationship"));
+        }
+        let shared = xml(required(&parts, &rel.target)?)?;
+        if !is_main(shared.root_element(), "sst") {
+            return Err(failed("invalid shared-string root"));
+        }
+        for item in shared
+            .root_element()
+            .children()
+            .filter(|n| is_main(*n, "si"))
+        {
+            if strings.len() >= MAX_CELLS {
+                return Err(failed("shared-string count exceeds limit"));
+            }
+            let value = rich_text(item);
+            budget.text(value.len())?;
+            strings.push(value);
+        }
+    }
+    let mut formats = Vec::new();
+    let style_rels: Vec<_> = rels
+        .values()
+        .filter(|r| r.kind.ends_with("/styles"))
+        .collect();
+    if style_rels.len() > 1 {
+        return Err(failed("multiple styles relationships"));
+    }
+    for rel in style_rels {
+        if rel.external {
+            return Err(failed("invalid styles relationship"));
+        }
+        let styles = xml(required(&parts, &rel.target)?)?;
+        if !is_main(styles.root_element(), "styleSheet") {
+            return Err(failed("invalid styles root"));
+        }
+        let mut custom = BTreeMap::new();
+        for n in styles.descendants().filter(|n| is_main(*n, "numFmt")) {
+            let id = n
+                .attribute("numFmtId")
+                .ok_or_else(|| failed("number format missing ID"))?
+                .parse::<u32>()
+                .map_err(|_| failed("invalid number format ID"))?;
+            custom.insert(
+                id,
+                n.attribute("formatCode")
+                    .ok_or_else(|| failed("number format missing code"))?
+                    .to_string(),
+            );
+        }
+        for parent in styles.descendants().filter(|n| is_main(*n, "cellXfs")) {
+            for n in parent.children().filter(|n| is_main(*n, "xf")) {
+                let id = n
+                    .attribute("numFmtId")
+                    .unwrap_or("0")
+                    .parse::<u32>()
+                    .map_err(|_| failed("invalid style number format"))?;
+                formats.push((id, custom.get(&id).cloned().unwrap_or_default()));
             }
         }
     }
-    None
+    let date1904 = doc
+        .descendants()
+        .find(|n| is_main(*n, "workbookPr"))
+        .and_then(|n| n.attribute("date1904"))
+        .is_some_and(|s| s == "1" || s == "true");
+    let mut sheets = Vec::new();
+    let mut names = BTreeSet::new();
+    for item in doc.descendants().filter(|n| is_main(*n, "sheet")) {
+        control.check()?;
+        if sheets.len() >= MAX_SHEETS {
+            return Err(failed("workbook exceeds sheet limit"));
+        }
+        let name = item
+            .attribute("name")
+            .ok_or_else(|| failed("worksheet missing name"))?
+            .to_string();
+        budget.text(name.len())?;
+        if !names.insert(name.clone()) {
+            return Err(failed("duplicate worksheet name"));
+        }
+        let id = attr(item, REL_NS, "id")
+            .or_else(|| attr(item, STRICT_REL_NS, "id"))
+            .ok_or_else(|| failed("worksheet missing relationship ID"))?;
+        let rel = rels
+            .get(id)
+            .ok_or_else(|| failed("worksheet relationship not found"))?;
+        if rel.external || !rel.kind.ends_with("/worksheet") {
+            return Err(failed(
+                "worksheet relationship must be an internal worksheet",
+            ));
+        }
+        let ws = xml(required(&parts, &rel.target)?)?;
+        if !is_main(ws.root_element(), "worksheet") {
+            return Err(failed("invalid worksheet root/namespace"));
+        }
+        let mut sheet = WorksheetData::new(name);
+        let mut next_row = 1u32;
+        let mut row_positions = BTreeSet::new();
+        for parent in ws
+            .root_element()
+            .children()
+            .filter(|n| is_main(*n, "sheetData"))
+        {
+            for row_node in parent.children().filter(|n| is_main(*n, "row")) {
+                let row = positive(row_node.attribute("r"), next_row, MAX_ROWS)? - 1;
+                if !row_positions.insert(row) {
+                    return Err(failed("duplicate worksheet row"));
+                }
+                sheet.extent(row + 1, 0)?;
+                next_row = row + 2;
+                let mut next_col = 0;
+                for c in row_node.children().filter(|n| is_main(*n, "c")) {
+                    control.check()?;
+                    let (cell_row, col) = match c.attribute("r") {
+                        Some(r) => cell_ref(r)?,
+                        None => (row, next_col),
+                    };
+                    if cell_row != row {
+                        return Err(failed("XLSX cell/row coordinates disagree"));
+                    }
+                    next_col = col + 1;
+                    let raw = c
+                        .children()
+                        .find(|n| is_main(*n, "v"))
+                        .and_then(|n| n.text())
+                        .unwrap_or("");
+                    let style = c
+                        .attribute("s")
+                        .map(|s| {
+                            s.parse::<usize>()
+                                .map_err(|_| failed("invalid cell style index"))
+                        })
+                        .transpose()?;
+                    let format = match style {
+                        Some(s) => {
+                            Some(formats.get(s).ok_or_else(|| failed("missing cell style"))?)
+                        }
+                        None => formats.first(),
+                    };
+                    if raw.is_empty() && c.children().any(|n| is_main(n, "f")) {
+                        return Err(failed("formula cell has no cached result"));
+                    }
+                    let value = match c.attribute("t").unwrap_or("n") {
+                        "s" => CellValue::String(
+                            strings
+                                .get(
+                                    raw.parse::<usize>()
+                                        .map_err(|_| failed("invalid shared-string index"))?,
+                                )
+                                .ok_or_else(|| failed("shared-string index out of bounds"))?
+                                .clone(),
+                        ),
+                        "inlineStr" => CellValue::String(rich_text(c)),
+                        "str" => CellValue::String(raw.into()),
+                        "b" => CellValue::Boolean(match raw {
+                            "1" | "true" => true,
+                            "0" | "false" => false,
+                            _ => return Err(failed("invalid Boolean cell")),
+                        }),
+                        "e" => CellValue::Error(raw.into()),
+                        "d" => CellValue::Date(raw.into()),
+                        "n" if raw.is_empty() => CellValue::String(String::new()),
+                        "n" => {
+                            let number = raw
+                                .parse::<f64>()
+                                .map_err(|_| failed("invalid numeric cell"))?;
+                            if !number.is_finite() {
+                                return Err(failed("non-finite numeric cell"));
+                            }
+                            let display = format_number(number, raw, format, date1904)?;
+                            CellValue::Number {
+                                raw: raw.into(),
+                                display,
+                                format: format.map(|(id, code)| NumberFormat {
+                                    id: *id,
+                                    code: code.clone(),
+                                    date1904,
+                                }),
+                            }
+                        }
+                        _ => return Err(failed("unsupported XLSX cell type")),
+                    };
+                    sheet.insert(row, col, value, &mut budget)?;
+                }
+            }
+        }
+        sheets.push(sheet);
+    }
+    if sheets.is_empty() {
+        return Err(failed("workbook has no worksheets"));
+    }
+    Ok(SpreadsheetData { sheets })
 }
 
-fn parse_biff_records(data: &[u8]) -> SpreadsheetData {
-    let mut sheet_names = Vec::new();
-    let mut shared_strings = Vec::new();
-    let mut cells: Vec<(usize, usize, usize, String)> = Vec::new(); // (sheet_idx, row, col, value)
-    let mut current_sheet: usize = 0;
-
-    let mut offset = if data.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
-        512
-    } else {
-        0
+fn format_number(
+    value: f64,
+    raw: &str,
+    format: Option<&(u32, String)>,
+    date1904: bool,
+) -> Result<String, JobError> {
+    let Some((id, custom)) = format else {
+        return Ok(raw.into());
     };
-
-    while offset + 4 <= data.len() {
-        let rec_type = u16::from_le_bytes([data[offset], data[offset + 1]]);
-        let rec_len = u16::from_le_bytes([data[offset + 2], data[offset + 3]]) as usize;
-
-        if offset + 4 + rec_len > data.len() {
-            offset += 1;
+    let code = custom.to_ascii_lowercase();
+    // Ignore quoted/escaped literals when identifying date and time tokens.
+    let mut tokens = String::new();
+    let (mut quote, mut escape, mut bracket) = (false, false, false);
+    for c in code.chars() {
+        if escape {
+            escape = false;
             continue;
         }
+        match c {
+            '\\' | '_' | '*' => escape = true,
+            '"' => quote = !quote,
+            '[' => bracket = true,
+            ']' => bracket = false,
+            _ if !quote && !bracket => tokens.push(c),
+            _ => {}
+        }
+    }
+    let date = matches!(*id, 14..=17 | 22 | 27..=36 | 50..=58) || tokens.contains(['y', 'd']);
+    let time = matches!(*id, 18..=22 | 45..=47) || tokens.contains(['h', 's']);
+    if date || time {
+        if value.abs() > 3_000_000.0 {
+            return Err(failed("spreadsheet date exceeds supported calendar range"));
+        }
+        let day = value.floor() as i64;
+        let seconds = ((value - value.floor()) * 86400.0).round() as i64;
+        let base = if date1904 {
+            NaiveDate::from_ymd_opt(1904, 1, 1)
+        } else {
+            NaiveDate::from_ymd_opt(1899, 12, 31)
+        }
+        .expect("valid Excel epoch");
+        let offset = if !date1904 && day >= 60 { day - 1 } else { day };
+        let datetime = base
+            .and_hms_opt(0, 0, 0)
+            .and_then(|d| d.checked_add_signed(Duration::days(offset)))
+            .and_then(|d| d.checked_add_signed(Duration::seconds(seconds)))
+            .ok_or_else(|| failed("invalid spreadsheet date"))?;
+        let date_text = if !date1904 && day == 60 {
+            "1900-02-29".into()
+        } else {
+            datetime.format("%Y-%m-%d").to_string()
+        };
+        return Ok(match (date, time) {
+            (true, true) => format!("{date_text} {}", datetime.format("%H:%M:%S")),
+            (true, false) => date_text,
+            _ => datetime.format("%H:%M:%S").to_string(),
+        });
+    }
+    let percent = matches!(*id, 9 | 10) || tokens.contains('%');
+    let decimals = match *id {
+        1 | 3 | 9 => Some(0),
+        2 | 4 | 10 => Some(2),
+        _ => tokens
+            .split_once('.')
+            .map(|(_, tail)| tail.chars().take_while(|c| *c == '0' || *c == '#').count())
+            .filter(|n| *n <= 20),
+    };
+    if let Some(places) = decimals {
+        let displayed = format!("{:.*}", places, if percent { value * 100.0 } else { value });
+        Ok(if percent {
+            format!("{displayed}%")
+        } else {
+            displayed
+        })
+    } else {
+        Ok(raw.into())
+    }
+}
 
-        let payload = &data[offset + 4..offset + 4 + rec_len];
-
-        match rec_type {
-            // BOUNDSHEET (0x0085): Sheet Name
-            0x0085 if payload.len() >= 8 => {
-                let len = payload[6] as usize;
-                let is_multibyte = (payload[7] & 0x01) != 0;
-                let name = if is_multibyte && payload.len() >= 8 + len * 2 {
-                    let chars: Vec<u16> = payload[8..8 + len * 2]
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                        .collect();
-                    String::from_utf16_lossy(&chars)
-                } else if payload.len() >= 8 + len {
-                    String::from_utf8_lossy(&payload[8..8 + len]).into_owned()
-                } else {
-                    format!("Sheet{}", sheet_names.len() + 1)
-                };
-                sheet_names.push(name);
+pub fn parse_ods(bytes: &[u8]) -> Result<SpreadsheetData, JobError> {
+    parse_ods_with(bytes, Control(None))
+}
+fn ods_text(node: Node<'_, '_>, out: &mut String, control: Control<'_>) -> Result<(), JobError> {
+    for child in node.children() {
+        control.check()?;
+        if child.is_text() {
+            out.push_str(child.text().unwrap_or(""));
+        } else if is_ns(child, TEXT_NS, "s") {
+            let count = positive(attr(child, TEXT_NS, "c"), 1, MAX_TEXT as u32)? as usize;
+            if count > MAX_TEXT.saturating_sub(out.len()) {
+                return Err(failed("ODS text exceeds limit"));
             }
-            // BOF (0x0809): Beginning of File / Sheet
-            0x0809 if payload.len() >= 2 => {
-                let dt = u16::from_le_bytes([payload[0], payload[1]]);
-                if dt == 0x0010 {
-                    // Worksheet
-                    current_sheet = current_sheet.saturating_add(1);
-                }
-            }
-            // SST (0x00FC): Shared String Table
-            0x00FC if payload.len() >= 8 => {
-                let count =
-                    u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
-                let mut str_offset = 8;
-                for _ in 0..count.min(10000) {
-                    if str_offset + 3 > payload.len() {
-                        break;
+            out.extend(std::iter::repeat_n(' ', count));
+        } else if is_ns(child, TEXT_NS, "tab") {
+            out.push('\t');
+        } else if is_ns(child, TEXT_NS, "line-break") {
+            out.push('\n');
+        } else if child.is_element() {
+            ods_text(child, out, control)?;
+        }
+        if out.len() > MAX_TEXT {
+            return Err(failed("ODS text exceeds limit"));
+        }
+    }
+    Ok(())
+}
+fn parse_ods_with(bytes: &[u8], control: Control<'_>) -> Result<SpreadsheetData, JobError> {
+    let parts = zip_parts(bytes, control)?;
+    let doc = xml(required(&parts, "content.xml")?)?;
+    if !is_ns(doc.root_element(), OFFICE_NS, "document-content") {
+        return Err(failed("invalid ODS root/namespace"));
+    }
+    let spreadsheet = doc
+        .descendants()
+        .find(|n| is_ns(*n, OFFICE_NS, "spreadsheet"))
+        .ok_or_else(|| failed("ODS spreadsheet missing"))?;
+    let mut budget = Budget::new(control);
+    let mut sheets = Vec::new();
+    let mut names = BTreeSet::new();
+    for table in spreadsheet
+        .children()
+        .filter(|n| is_ns(*n, TABLE_NS, "table"))
+    {
+        if sheets.len() >= MAX_SHEETS {
+            return Err(failed("workbook exceeds sheet limit"));
+        }
+        let name = attr(table, TABLE_NS, "name")
+            .ok_or_else(|| failed("ODS sheet missing name"))?
+            .to_string();
+        budget.text(name.len())?;
+        if !names.insert(name.clone()) {
+            return Err(failed("duplicate worksheet name"));
+        }
+        let mut sheet = WorksheetData::new(name);
+        let mut row = 0u32;
+        // Row groups/header wrappers are permitted, nested tables are not rows of this table.
+        for row_node in table.descendants().filter(|n| {
+            is_ns(*n, TABLE_NS, "table-row")
+                && n.ancestors().skip(1).find(|p| is_ns(*p, TABLE_NS, "table")) == Some(table)
+        }) {
+            control.check()?;
+            let repeated_rows = positive(
+                attr(row_node, TABLE_NS, "number-rows-repeated"),
+                1,
+                MAX_ROWS,
+            )?;
+            let end_row = row
+                .checked_add(repeated_rows)
+                .filter(|r| *r <= MAX_ROWS)
+                .ok_or_else(|| failed("ODS row repetition exceeds limit"))?;
+            let mut column = 0u32;
+            for cell in row_node.children().filter(|n| {
+                is_ns(*n, TABLE_NS, "table-cell") || is_ns(*n, TABLE_NS, "covered-table-cell")
+            }) {
+                let repeated_cols =
+                    positive(attr(cell, TABLE_NS, "number-columns-repeated"), 1, MAX_COLS)?;
+                let end_col = column
+                    .checked_add(repeated_cols)
+                    .filter(|c| *c <= MAX_COLS)
+                    .ok_or_else(|| failed("ODS column repetition exceeds limit"))?;
+                let mut text = String::new();
+                for (index, paragraph) in cell
+                    .children()
+                    .filter(|n| is_ns(*n, TEXT_NS, "p"))
+                    .enumerate()
+                {
+                    if index > 0 {
+                        text.push('\n');
                     }
-                    let c_len =
-                        u16::from_le_bytes([payload[str_offset], payload[str_offset + 1]]) as usize;
-                    let flags = payload[str_offset + 2];
-                    let is_16bit = (flags & 0x01) != 0;
-                    str_offset += 3;
-
-                    if is_16bit {
-                        let bytes_needed = c_len * 2;
-                        if str_offset + bytes_needed <= payload.len() {
-                            let chars: Vec<u16> = payload[str_offset..str_offset + bytes_needed]
-                                .chunks_exact(2)
-                                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                                .collect();
-                            shared_strings.push(String::from_utf16_lossy(&chars));
-                            str_offset += bytes_needed;
-                        } else {
-                            break;
+                    ods_text(paragraph, &mut text, control)?;
+                }
+                let value = match attr(cell, OFFICE_NS, "value-type") {
+                    Some("string") => Some(CellValue::String(
+                        attr(cell, OFFICE_NS, "string-value")
+                            .unwrap_or(&text)
+                            .to_string(),
+                    )),
+                    Some("float" | "currency" | "percentage") => {
+                        let raw = attr(cell, OFFICE_NS, "value")
+                            .ok_or_else(|| failed("ODS numeric cell missing value"))?;
+                        let number = raw
+                            .parse::<f64>()
+                            .map_err(|_| failed("invalid ODS number"))?;
+                        if !number.is_finite() {
+                            return Err(failed("non-finite ODS number"));
                         }
-                    } else if str_offset + c_len <= payload.len() {
-                        shared_strings.push(
-                            String::from_utf8_lossy(&payload[str_offset..str_offset + c_len])
-                                .into_owned(),
-                        );
-                        str_offset += c_len;
+                        Some(CellValue::Number {
+                            raw: raw.into(),
+                            display: if text.is_empty() { raw.into() } else { text },
+                            format: None,
+                        })
+                    }
+                    Some("boolean") => Some(CellValue::Boolean(
+                        match attr(cell, OFFICE_NS, "boolean-value") {
+                            Some("true" | "1") => true,
+                            Some("false" | "0") => false,
+                            _ => return Err(failed("invalid ODS Boolean")),
+                        },
+                    )),
+                    Some("date") => Some(CellValue::Date(
+                        attr(cell, OFFICE_NS, "date-value")
+                            .ok_or_else(|| failed("ODS date missing value"))?
+                            .into(),
+                    )),
+                    Some("time") => Some(CellValue::String(if text.is_empty() {
+                        attr(cell, OFFICE_NS, "time-value")
+                            .ok_or_else(|| failed("ODS time missing value"))?
+                            .into()
                     } else {
-                        break;
+                        text
+                    })),
+                    Some(other) => {
+                        return Err(failed(format!("unsupported ODS value type: {other}")));
+                    }
+                    None if !text.is_empty() => Some(CellValue::String(text)),
+                    None => None,
+                };
+                if let Some(value) = value {
+                    let count = u64::from(repeated_rows) * u64::from(repeated_cols);
+                    if count > (MAX_CELLS - budget.cells) as u64 {
+                        return Err(failed("ODS repeated cells exceed budget"));
+                    }
+                    for r in row..end_row {
+                        for c in column..end_col {
+                            sheet.insert(r, c, value.clone(), &mut budget)?;
+                        }
                     }
                 }
+                column = end_col;
             }
-            // LABELSST (0x00FD): Cell with Shared String
-            0x00FD if payload.len() >= 10 => {
-                let row = u16::from_le_bytes([payload[0], payload[1]]) as usize;
-                let col = u16::from_le_bytes([payload[2], payload[3]]) as usize;
-                let sst_idx =
-                    u32::from_le_bytes([payload[6], payload[7], payload[8], payload[9]]) as usize;
-                let val = if sst_idx < shared_strings.len() {
-                    shared_strings[sst_idx].clone()
-                } else {
-                    String::new()
-                };
-                cells.push((current_sheet.max(1) - 1, row, col, val));
+            sheet.extent(end_row, column)?;
+            row = end_row;
+        }
+        sheets.push(sheet);
+    }
+    if sheets.is_empty() {
+        return Err(failed("ODS has no worksheets"));
+    }
+    Ok(SpreadsheetData { sheets })
+}
+
+pub fn parse_xls(bytes: &[u8]) -> Result<SpreadsheetData, JobError> {
+    parse_xls_with(bytes, Control(None))
+}
+fn u16_at(bytes: &[u8], offset: usize) -> Result<u16, JobError> {
+    let data = bytes
+        .get(offset..offset + 2)
+        .ok_or_else(|| failed("truncated BIFF record"))?;
+    Ok(u16::from_le_bytes([data[0], data[1]]))
+}
+fn u32_at(bytes: &[u8], offset: usize) -> Result<u32, JobError> {
+    let data = bytes
+        .get(offset..offset + 4)
+        .ok_or_else(|| failed("truncated BIFF record"))?;
+    Ok(u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
+}
+
+/// Calamine's XLS parser materializes dense ranges and reserves DIMENSIONS/SST
+/// counts. Validate those allocations *before* invoking it. CFB normalization
+/// below also prevents unrelated streams/header counts from driving its parser.
+fn preflight_biff(stream: &[u8], control: Control<'_>) -> Result<(), JobError> {
+    if u16_at(stream, 0)? != 0x0809
+        || !matches!(u16_at(stream, 4)?, 0x0500 | 0x0600)
+        || u16_at(stream, 6)? != 0x0005
+    {
+        return Err(failed("XLS is not a BIFF5/8 workbook"));
+    }
+    let mut offset = 0;
+    let mut offsets = BTreeSet::new();
+    let mut sheets = Vec::new();
+    let (mut max_row, mut max_col, mut total_area, mut records, mut sst_count) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut in_sheet = false;
+    let mut eof = false;
+    while offset < stream.len() {
+        control.check()?;
+        if stream[offset..].starts_with(&[0, 0, 0, 0]) {
+            if stream[offset..].iter().all(|b| *b == 0) {
+                break;
             }
-            // NUMBER (0x0203): IEEE 754 Floating Point Value
-            0x0203 if payload.len() >= 14 => {
-                let row = u16::from_le_bytes([payload[0], payload[1]]) as usize;
-                let col = u16::from_le_bytes([payload[2], payload[3]]) as usize;
-                let val_f64 = f64::from_le_bytes([
-                    payload[6],
-                    payload[7],
-                    payload[8],
-                    payload[9],
-                    payload[10],
-                    payload[11],
-                    payload[12],
-                    payload[13],
-                ]);
-                let val = if val_f64.fract() == 0.0 {
-                    format!("{:.0}", val_f64)
-                } else {
-                    format!("{val_f64}")
-                };
-                cells.push((current_sheet.max(1) - 1, row, col, val));
-            }
-            // RK (0x027E): Packed Integer / Floating Point
-            0x027E if payload.len() >= 10 => {
-                let row = u16::from_le_bytes([payload[0], payload[1]]) as usize;
-                let col = u16::from_le_bytes([payload[2], payload[3]]) as usize;
-                let rk = u32::from_le_bytes([payload[6], payload[7], payload[8], payload[9]]);
-                let val = decode_rk(rk);
-                cells.push((current_sheet.max(1) - 1, row, col, val));
-            }
-            // LABEL (0x0204): Direct String Cell
-            0x0204 if payload.len() >= 8 => {
-                let row = u16::from_le_bytes([payload[0], payload[1]]) as usize;
-                let col = u16::from_le_bytes([payload[2], payload[3]]) as usize;
-                let len = u16::from_le_bytes([payload[6], payload[7]]) as usize;
-                if payload.len() >= 8 + len {
-                    let val = String::from_utf8_lossy(&payload[8..8 + len]).into_owned();
-                    cells.push((current_sheet.max(1) - 1, row, col, val));
+            return Err(failed("invalid zero BIFF record"));
+        }
+        offsets.insert(offset);
+        let kind = u16_at(stream, offset)?;
+        let length = usize::from(u16_at(stream, offset + 2)?);
+        let end = offset
+            .checked_add(4 + length)
+            .filter(|n| *n <= stream.len())
+            .ok_or_else(|| failed("truncated BIFF payload"))?;
+        let payload = &stream[offset + 4..end];
+        records += 1;
+        if records > MAX_CELLS * 2 {
+            return Err(failed("XLS record count exceeds budget"));
+        }
+        match kind {
+            0x0809 => {
+                if payload.len() < 4 {
+                    return Err(failed("invalid BIFF BOF"));
                 }
+                if in_sheet {
+                    return Err(failed("unterminated BIFF worksheet"));
+                }
+                in_sheet = u16_at(payload, 2)? == 0x0010;
+                max_row = 0;
+                max_col = 0;
+                eof = false;
+            }
+            0x0085 => {
+                if payload.len() < 8 || sheets.len() >= MAX_SHEETS {
+                    return Err(failed("invalid/excessive XLS sheets"));
+                }
+                sheets.push(u32_at(payload, 0)? as usize);
+            }
+            0x00FC => {
+                sst_count = u32_at(payload, 4)? as usize;
+                if sst_count > MAX_CELLS {
+                    return Err(failed("XLS shared strings exceed limit"));
+                }
+            }
+            0x0200 => {
+                let (first_row, last_row, first_col, last_col) = if payload.len() >= 14 {
+                    (
+                        u32_at(payload, 0)? as usize,
+                        u32_at(payload, 4)? as usize,
+                        usize::from(u16_at(payload, 8)?),
+                        usize::from(u16_at(payload, 10)?),
+                    )
+                } else if payload.len() >= 10 {
+                    (
+                        usize::from(u16_at(payload, 0)?),
+                        usize::from(u16_at(payload, 2)?),
+                        usize::from(u16_at(payload, 4)?),
+                        usize::from(u16_at(payload, 6)?),
+                    )
+                } else {
+                    return Err(failed("truncated BIFF dimensions"));
+                };
+                if first_row > last_row
+                    || first_col > last_col
+                    || last_row > 65536
+                    || last_col > 256
+                    || (last_row - first_row)
+                        .checked_mul(last_col - first_col)
+                        .is_none_or(|n| n > MAX_CELLS)
+                {
+                    return Err(failed("XLS dimensions exceed allocation budget"));
+                }
+            }
+            0x0203 | 0x0204 | 0x0205 | 0x027E | 0x00FD | 0x00BD | 0x0006 | 0x0201 | 0x00BE => {
+                let minimum = match kind {
+                    0x0203 => 14,
+                    0x0204 | 0x0205 => 8,
+                    0x027E | 0x00FD => 10,
+                    0x0006 => 22,
+                    _ => 6,
+                };
+                if payload.len() < minimum || !in_sheet {
+                    return Err(failed("invalid BIFF cell record"));
+                }
+                let row = usize::from(u16_at(payload, 0)?);
+                let mut col = usize::from(u16_at(payload, 2)?);
+                if kind == 0x00BD || kind == 0x00BE {
+                    col = usize::from(u16_at(payload, payload.len() - 2)?);
+                }
+                if col >= 256 {
+                    return Err(failed("BIFF column outside XLS limits"));
+                }
+                max_row = max_row.max(row + 1);
+                max_col = max_col.max(col + 1);
+                if max_row.checked_mul(max_col).is_none_or(|n| n > MAX_CELLS) {
+                    return Err(failed("XLS dense range exceeds allocation budget"));
+                }
+                if kind == 0x00FD && u32_at(payload, 6)? as usize >= sst_count {
+                    return Err(failed("invalid BIFF shared-string index"));
+                }
+            }
+            0x0018 if payload.len() < 14 || usize::from(u16_at(payload, 4)?) > payload.len() => {
+                return Err(failed("invalid BIFF defined name"));
+            }
+            0x0017
+                if payload.len() < 2
+                    || payload.len() < 2 + usize::from(u16_at(payload, 0)?) * 6 =>
+            {
+                return Err(failed("invalid BIFF external sheets"));
+            }
+            0x000A => {
+                if in_sheet {
+                    total_area = total_area
+                        .checked_add(max_row * max_col)
+                        .ok_or_else(|| failed("XLS allocation overflow"))?;
+                }
+                if total_area > MAX_CELLS {
+                    return Err(failed("XLS cumulative allocation budget exceeded"));
+                }
+                in_sheet = false;
+                eof = true;
             }
             _ => {}
         }
-
-        offset += 4 + rec_len;
+        offset = end;
     }
-
-    if sheet_names.is_empty() {
-        sheet_names.push("Sheet1".to_string());
+    if !eof || in_sheet || sheets.is_empty() {
+        return Err(failed("incomplete XLS workbook"));
     }
-
-    let mut sheets = Vec::new();
-    for (s_idx, s_name) in sheet_names.into_iter().enumerate() {
-        let sheet_cells: Vec<_> = cells.iter().filter(|(s, _, _, _)| *s == s_idx).collect();
-        let max_row = sheet_cells.iter().map(|(_, r, _, _)| *r).max().unwrap_or(0);
-        let max_col = sheet_cells.iter().map(|(_, _, c, _)| *c).max().unwrap_or(0);
-
-        let mut rows = vec![vec![String::new(); max_col + 1]; max_row + 1];
-        for (_, r, c, val) in sheet_cells {
-            if *r < rows.len() && *c < rows[*r].len() {
-                rows[*r][*c] = val.clone();
-            }
+    for position in sheets {
+        if !offsets.contains(&position)
+            || u16_at(stream, position)? != 0x0809
+            || u16_at(stream, position + 6)? != 0x0010
+        {
+            return Err(failed("invalid XLS worksheet stream offset"));
         }
-        sheets.push(WorksheetData { name: s_name, rows });
     }
-
-    SpreadsheetData { sheets }
+    Ok(())
 }
-
-fn decode_rk(rk: u32) -> String {
-    let is_int = (rk & 0x02) != 0;
-    let div_100 = (rk & 0x01) != 0;
-    if is_int {
-        let raw = (rk as i32) >> 2;
-        if div_100 {
-            format!("{:.2}", raw as f64 / 100.0)
-        } else {
-            format!("{raw}")
-        }
+fn parse_xls_with(bytes: &[u8], control: Control<'_>) -> Result<SpreadsheetData, JobError> {
+    if bytes.len() > MAX_INPUT {
+        return Err(failed("XLS input exceeds byte budget"));
+    }
+    let mut container = cfb::CompoundFile::open(Cursor::new(bytes))
+        .map_err(|e| failed(format!("invalid XLS compound file: {e}")))?;
+    let workbook = if container.is_stream("/Workbook") {
+        "/Workbook"
+    } else if container.is_stream("/Book") {
+        "/Book"
     } else {
-        let mut bits = (rk as u64) & 0xFFFFFFFC;
-        bits <<= 32;
-        let mut f = f64::from_bits(bits);
-        if div_100 {
-            f /= 100.0;
+        return Err(failed("XLS compound file has no Workbook stream"));
+    };
+    let stream = bounded_read(
+        container
+            .open_stream(workbook)
+            .map_err(|e| failed(e.to_string()))?,
+        MAX_MEMBER,
+        control,
+    )?;
+    preflight_biff(&stream, control)?;
+    let mut normalized =
+        cfb::CompoundFile::create(Cursor::new(Vec::new())).map_err(|e| failed(e.to_string()))?;
+    normalized
+        .create_stream("/Workbook")
+        .map_err(|e| failed(e.to_string()))?
+        .write_all(&stream)
+        .map_err(|e| failed(e.to_string()))?;
+    let mut xls = Xls::new(normalized.into_inner())
+        .map_err(|e| failed(format!("decoding XLS workbook: {e}")))?;
+    let mut budget = Budget::new(control);
+    let mut sheets = Vec::new();
+    for name in xls.sheet_names() {
+        control.check()?;
+        budget.text(name.len())?;
+        let range = xls
+            .worksheet_range(&name)
+            .map_err(|e| failed(format!("decoding XLS worksheet {name}: {e}")))?;
+        let mut sheet = WorksheetData::new(name);
+        if let Some((row, col)) = range.end() {
+            sheet.extent(row + 1, col + 1)?;
         }
-        if f.fract() == 0.0 {
-            format!("{:.0}", f)
-        } else {
-            format!("{f}")
+        if let Some((start_row, start_col)) = range.start() {
+            for (r, c, value) in range.used_cells() {
+                let value = match value {
+                    Data::String(s) => CellValue::String(s.clone()),
+                    Data::Int(n) => CellValue::Number {
+                        raw: n.to_string(),
+                        display: n.to_string(),
+                        format: None,
+                    },
+                    Data::Float(n) if n.is_finite() => CellValue::Number {
+                        raw: n.to_string(),
+                        display: n.to_string(),
+                        format: None,
+                    },
+                    Data::Bool(b) => CellValue::Boolean(*b),
+                    Data::DateTime(d) => CellValue::Date(
+                        d.as_datetime()
+                            .ok_or_else(|| failed("invalid XLS date"))?
+                            .format("%Y-%m-%dT%H:%M:%S")
+                            .to_string(),
+                    ),
+                    Data::DateTimeIso(s) => CellValue::Date(s.clone()),
+                    Data::DurationIso(s) => CellValue::String(s.clone()),
+                    Data::Error(e) => CellValue::Error(e.to_string()),
+                    Data::Empty => continue,
+                    _ => return Err(failed("invalid XLS numeric value")),
+                };
+                sheet.insert(
+                    start_row + r as u32,
+                    start_col + c as u32,
+                    value,
+                    &mut budget,
+                )?;
+            }
         }
+        sheets.push(sheet);
     }
+    Ok(SpreadsheetData { sheets })
 }
 
-// ---------------------------------------------------------------------------
-// Exporters: CSV, TSV, XLSX, ODS, PDF
-// ---------------------------------------------------------------------------
-
-/// Export spreadsheet data to RFC 4180 CSV bytes.
-pub fn export_to_csv(data: &SpreadsheetData) -> Result<Vec<u8>, JobError> {
-    let sheet = data.sheets.first().ok_or_else(|| JobError::EngineFailed {
-        message: "spreadsheet has no sheets to export".to_string(),
-    })?;
-
-    let mut out = String::new();
-    for row in &sheet.rows {
-        let mut first = true;
-        for cell in row {
-            if !first {
-                out.push(',');
-            }
-            first = false;
-            if cell.contains(',')
-                || cell.contains('"')
-                || cell.contains('\n')
-                || cell.contains('\r')
-            {
-                out.push('"');
-                out.push_str(&cell.replace('"', "\"\""));
-                out.push('"');
-            } else {
-                out.push_str(cell);
-            }
-        }
-        out.push_str("\r\n");
+fn validate_data(data: &SpreadsheetData, control: Control<'_>) -> Result<(), JobError> {
+    if data.sheets.is_empty() || data.sheets.len() > MAX_SHEETS {
+        return Err(failed("invalid worksheet count"));
     }
-    Ok(out.into_bytes())
-}
-
-/// Export spreadsheet data to Tab-Separated Values (TSV) bytes.
-pub fn export_to_tsv(data: &SpreadsheetData) -> Result<Vec<u8>, JobError> {
-    let sheet = data.sheets.first().ok_or_else(|| JobError::EngineFailed {
-        message: "spreadsheet has no sheets to export".to_string(),
-    })?;
-
-    let mut out = String::new();
-    for row in &sheet.rows {
-        let mut first = true;
-        for cell in row {
-            if !first {
-                out.push('\t');
-            }
-            first = false;
-            let sanitized = cell.replace(['\t', '\r', '\n'], " ");
-            out.push_str(&sanitized);
-        }
-        out.push('\n');
-    }
-    Ok(out.into_bytes())
-}
-
-/// Export spreadsheet data into a standard Microsoft Excel OpenXML archive (.xlsx).
-pub fn export_to_xlsx(data: &SpreadsheetData) -> Result<Vec<u8>, JobError> {
-    let cursor = Cursor::new(Vec::new());
-    let mut zip = ZipWriter::new(cursor);
-    let opt = SimpleFileOptions::default();
-
-    let sheet_count = data.sheets.len().max(1);
-
-    // 1. [Content_Types].xml
-    let mut types = String::from(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
-"#,
-    );
-    for i in 1..=sheet_count {
-        types.push_str(&format!(
-            "  <Override PartName=\"/xl/worksheets/sheet{i}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\n"
-        ));
-    }
-    types.push_str("</Types>");
-
-    zip.start_file("[Content_Types].xml", opt)
-        .map_err(|e| JobError::EngineFailed {
-            message: format!("failed writing xlsx content types: {e}"),
-        })?;
-    zip.write_all(types.as_bytes())
-        .map_err(|e| JobError::EngineFailed {
-            message: format!("failed writing xlsx content types xml: {e}"),
-        })?;
-
-    // 2. _rels/.rels
-    zip.start_file("_rels/.rels", opt)
-        .map_err(|e| JobError::EngineFailed {
-            message: format!("failed writing xlsx rels: {e}"),
-        })?;
-    zip.write_all(
-        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
-</Relationships>"#,
-    ).map_err(|e| JobError::EngineFailed {
-        message: format!("failed writing xlsx rels xml: {e}"),
-    })?;
-
-    // 3. xl/workbook.xml
-    let mut wb_xml = String::from(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-  <sheets>
-"#,
-    );
-    for (i, sheet) in data.sheets.iter().enumerate() {
-        let idx = i + 1;
-        let s_name = escape_xml(&sheet.name);
-        wb_xml.push_str(&format!(
-            "    <sheet name=\"{s_name}\" sheetId=\"{idx}\" r:id=\"rId{idx}\"/>\n"
-        ));
-    }
-    wb_xml.push_str("  </sheets>\n</workbook>");
-
-    zip.start_file("xl/workbook.xml", opt)
-        .map_err(|e| JobError::EngineFailed {
-            message: format!("failed writing xlsx workbook: {e}"),
-        })?;
-    zip.write_all(wb_xml.as_bytes())
-        .map_err(|e| JobError::EngineFailed {
-            message: format!("failed writing xlsx workbook xml: {e}"),
-        })?;
-
-    // 4. xl/_rels/workbook.xml.rels
-    let mut wb_rels = String::from(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-"#,
-    );
-    for i in 1..=sheet_count {
-        wb_rels.push_str(&format!(
-            "  <Relationship Id=\"rId{i}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{i}.xml\"/>\n"
-        ));
-    }
-    wb_rels.push_str("</Relationships>");
-
-    zip.start_file("xl/_rels/workbook.xml.rels", opt)
-        .map_err(|e| JobError::EngineFailed {
-            message: format!("failed writing xlsx wb rels: {e}"),
-        })?;
-    zip.write_all(wb_rels.as_bytes())
-        .map_err(|e| JobError::EngineFailed {
-            message: format!("failed writing xlsx wb rels xml: {e}"),
-        })?;
-
-    // 5. Worksheets
-    for (i, sheet) in data.sheets.iter().enumerate() {
-        let idx = i + 1;
-        let mut ws_xml = String::from(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-  <sheetData>
-"#,
-        );
-        for (r_idx, row) in sheet.rows.iter().enumerate() {
-            let row_num = r_idx + 1;
-            ws_xml.push_str(&format!("    <row r=\"{row_num}\">\n"));
-            for (c_idx, cell) in row.iter().enumerate() {
-                if !cell.is_empty() {
-                    let col_name = col_index_to_name(c_idx);
-                    let cell_ref = format!("{col_name}{row_num}");
-                    let val_escaped = escape_xml(cell);
-                    // Check if numeric
-                    if let Ok(num) = cell.parse::<f64>()
-                        && (!cell.starts_with('0') || cell == "0")
-                    {
-                        ws_xml.push_str(&format!("      <c r=\"{cell_ref}\"><v>{num}</v></c>\n"));
-                    } else {
-                        ws_xml.push_str(&format!(
-                            "      <c r=\"{cell_ref}\" t=\"inlineStr\"><is><t>{val_escaped}</t></is></c>\n"
-                        ));
-                    }
-                }
-            }
-            ws_xml.push_str("    </row>\n");
-        }
-        ws_xml.push_str("  </sheetData>\n</worksheet>");
-
-        zip.start_file(format!("xl/worksheets/sheet{idx}.xml"), opt)
-            .map_err(|e| JobError::EngineFailed {
-                message: format!("failed writing xlsx sheet {idx}: {e}"),
-            })?;
-        zip.write_all(ws_xml.as_bytes())
-            .map_err(|e| JobError::EngineFailed {
-                message: format!("failed writing xlsx sheet xml: {e}"),
-            })?;
-    }
-
-    let finished = zip.finish().map_err(|e| JobError::EngineFailed {
-        message: format!("failed completing xlsx container: {e}"),
-    })?;
-    Ok(finished.into_inner())
-}
-
-/// Export spreadsheet data into a standard OpenDocument Spreadsheet archive (.ods).
-pub fn export_to_ods(data: &SpreadsheetData) -> Result<Vec<u8>, JobError> {
-    let cursor = Cursor::new(Vec::new());
-    let mut zip = ZipWriter::new(cursor);
-    let opt = SimpleFileOptions::default();
-
-    // 1. mimetype (first file, uncompressed per ODF spec)
-    zip.start_file("mimetype", opt)
-        .map_err(|e| JobError::EngineFailed {
-            message: format!("failed writing ods mimetype: {e}"),
-        })?;
-    zip.write_all(b"application/vnd.oasis.opendocument.spreadsheet")
-        .map_err(|e| JobError::EngineFailed {
-            message: format!("failed writing ods mimetype content: {e}"),
-        })?;
-
-    // 2. META-INF/manifest.xml
-    zip.start_file("META-INF/manifest.xml", opt)
-        .map_err(|e| JobError::EngineFailed {
-            message: format!("failed writing ods manifest: {e}"),
-        })?;
-    zip.write_all(
-        br#"<?xml version="1.0" encoding="UTF-8"?>
-<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2">
-  <manifest:file-entry manifest:full-path="/" manifest:version="1.2" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet"/>
-  <manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>
-  <manifest:file-entry manifest:full-path="styles.xml" manifest:media-type="text/xml"/>
-</manifest:manifest>"#,
-    ).map_err(|e| JobError::EngineFailed {
-        message: format!("failed writing ods manifest xml: {e}"),
-    })?;
-
-    // 3. styles.xml
-    zip.start_file("styles.xml", opt)
-        .map_err(|e| JobError::EngineFailed {
-            message: format!("failed writing ods styles: {e}"),
-        })?;
-    zip.write_all(
-        br#"<?xml version="1.0" encoding="UTF-8"?>
-<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" office:version="1.2"/>"#,
-    ).map_err(|e| JobError::EngineFailed {
-        message: format!("failed writing ods styles xml: {e}"),
-    })?;
-
-    // 4. content.xml
-    let mut content = String::from(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.2">
-  <office:body>
-    <office:spreadsheet>
-"#,
-    );
-
+    let mut budget = Budget::new(control);
     for sheet in &data.sheets {
-        let s_name = escape_xml(&sheet.name);
-        content.push_str(&format!("      <table:table table:name=\"{s_name}\">\n"));
-        for row in &sheet.rows {
-            content.push_str("        <table:table-row>\n");
-            for cell in row {
-                let cell_escaped = escape_xml(cell);
-                if let Ok(num) = cell.parse::<f64>()
-                    && (!cell.starts_with('0') || cell == "0")
-                {
-                    content.push_str(&format!(
-                        "          <table:table-cell office:value-type=\"float\" office:value=\"{num}\"><text:p>{cell_escaped}</text:p></table:table-cell>\n"
-                    ));
+        for text in
+            std::iter::once(sheet.name.as_str()).chain(sheet.cells.values().flat_map(|value| {
+                let raw = if let CellValue::Number { raw, .. } = value {
+                    raw.as_str()
                 } else {
-                    content.push_str(&format!(
-                        "          <table:table-cell office:value-type=\"string\"><text:p>{cell_escaped}</text:p></table:table-cell>\n"
-                    ));
-                }
+                    ""
+                };
+                [value.text(), raw]
+            }))
+        {
+            if text.chars().any(|c| !matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')) {
+                return Err(failed("workbook contains an XML-illegal character"));
             }
-            content.push_str("        </table:table-row>\n");
         }
-        content.push_str("      </table:table>\n");
-    }
-
-    content.push_str("    </office:spreadsheet>\n  </office:body>\n</office:document-content>");
-
-    zip.start_file("content.xml", opt)
-        .map_err(|e| JobError::EngineFailed {
-            message: format!("failed writing ods content: {e}"),
-        })?;
-    zip.write_all(content.as_bytes())
-        .map_err(|e| JobError::EngineFailed {
-            message: format!("failed writing ods content xml: {e}"),
-        })?;
-
-    let finished = zip.finish().map_err(|e| JobError::EngineFailed {
-        message: format!("failed completing ods container: {e}"),
-    })?;
-    Ok(finished.into_inner())
-}
-
-/// Render spreadsheet data into a clean, professional landscape vector PDF table.
-pub fn export_to_pdf(data: &SpreadsheetData) -> Result<Document, JobError> {
-    let mut doc = Document::with_version("1.5");
-    let pages_id: ObjectId = (2, 0);
-    doc.max_id = 2;
-
-    let font_regular = dictionary! {
-        "Type" => "Font",
-        "Subtype" => "Type1",
-        "BaseFont" => "Helvetica",
-    };
-    let font_reg_id = doc.add_object(font_regular);
-
-    let font_bold = dictionary! {
-        "Type" => "Font",
-        "Subtype" => "Type1",
-        "BaseFont" => "Helvetica-Bold",
-    };
-    let font_bold_id = doc.add_object(font_bold);
-
-    let mut page_refs = Vec::new();
-    let page_width: f32 = 842.0; // Landscape A4 width
-    let _page_height: f32 = 595.0; // Landscape A4 height
-    let margin_left: f32 = 40.0;
-    let margin_right: f32 = 40.0;
-    let table_width = page_width - margin_left - margin_right;
-
-    let rows_per_page = 22;
-
-    for sheet in &data.sheets {
-        let total_rows = sheet.rows.len();
-        let total_pages = total_rows.div_ceil(rows_per_page).max(1);
-
-        // Determine column count and widths
-        let col_count = sheet.rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
-        let col_width = table_width / col_count as f32;
-
-        for page_idx in 0..total_pages {
-            let start_row = page_idx * rows_per_page;
-            let end_row = (start_row + rows_per_page).min(total_rows);
-            let mut content = String::new();
-
-            // 1. Top banner accent line
-            content.push_str("q 0.192 0.341 0.835 rg 40 560 762 3 re f Q\n");
-
-            // 2. Sheet title
-            let safe_title = sanitize_pdf_text(&format!(
-                "{} - {}",
-                sheet.name,
-                if total_pages > 1 {
-                    format!("Part {}", page_idx + 1)
-                } else {
-                    "Overview".to_string()
-                }
-            ));
-            content.push_str("BT /F2 16 Tf 0.06 0.09 0.16 rg 40 540 Td\n");
-            content.push_str(&format!("({}) Tj\nET\n", safe_title));
-
-            // 3. Render table rows
-            let mut y_cursor = 510.0;
-            let row_height = 18.0;
-
-            for r_idx in start_row..end_row {
-                let row = &sheet.rows[r_idx];
-                let is_header = r_idx == 0 && start_row == 0;
-
-                // Row background (header: dark navy, data: alternating zebra)
-                if is_header {
-                    content.push_str(&format!(
-                        "q 0.12 0.16 0.23 rg 40 {y} 762 {h} re f Q\n",
-                        y = y_cursor - 4.0,
-                        h = row_height
-                    ));
-                } else if r_idx % 2 == 1 {
-                    content.push_str(&format!(
-                        "q 0.97 0.98 0.99 rg 40 {y} 762 {h} re f Q\n",
-                        y = y_cursor - 4.0,
-                        h = row_height
-                    ));
-                }
-
-                // Grid line below row
-                content.push_str(&format!(
-                    "q 0.88 0.90 0.94 rg 40 {y} 762 1 re f Q\n",
-                    y = y_cursor - 4.0
-                ));
-
-                // Cell values
-                for (c_idx, cell) in row.iter().enumerate() {
-                    if c_idx >= col_count {
-                        break;
-                    }
-                    let cell_x = margin_left + c_idx as f32 * col_width + 4.0;
-                    let safe_val = sanitize_pdf_text(cell);
-                    let font_ref = if is_header { "/F2" } else { "/F1" };
-                    let font_size = if is_header { 10 } else { 9 };
-                    let color = if is_header {
-                        "1.0 1.0 1.0"
-                    } else {
-                        "0.15 0.20 0.28"
-                    };
-
-                    content.push_str(&format!(
-                        "BT {font_ref} {font_size} Tf {color} rg {cell_x} {y_cursor} Td\n"
-                    ));
-                    content.push_str(&format!("({}) Tj\nET\n", safe_val));
-                }
-
-                y_cursor -= row_height;
+        budget.text(sheet.name.len())?;
+        if sheet.row_count > MAX_ROWS || sheet.column_count > MAX_COLS {
+            return Err(failed("worksheet extents exceed limits"));
+        }
+        for (&(r, c), value) in &sheet.cells {
+            if r >= sheet.row_count || c >= sheet.column_count {
+                return Err(failed("cell outside worksheet extents"));
             }
-
-            // 4. Footer line & metadata
-            content.push_str("q 0.88 0.90 0.94 rg 40 45 762 1 re f Q\n");
-            content
-                .push_str("BT /F1 9 Tf 0.40 0.45 0.52 rg 40 30 Td (Entropy Spreadsheet) Tj ET\n");
-            let page_label =
-                sanitize_pdf_text(&format!("Page {} of {}", page_idx + 1, total_pages));
-            content.push_str(&format!(
-                "BT /F1 9 Tf 0.40 0.45 0.52 rg 740 30 Td ({}) Tj ET\n",
-                page_label
-            ));
-
-            let content_stream = Stream::new(Dictionary::new(), content.into_bytes());
-            let content_id = doc.add_object(content_stream);
-
-            let resources = dictionary! {
-                "Font" => dictionary! {
-                    "F1" => font_reg_id,
-                    "F2" => font_bold_id,
-                },
-            };
-
-            let page_dict = dictionary! {
-                "Type" => "Page",
-                "Parent" => pages_id,
-                "MediaBox" => vec![0.into(), 0.into(), 842.into(), 595.into()],
-                "Contents" => content_id,
-                "Resources" => resources,
-            };
-            let page_obj_id = doc.add_object(page_dict);
-            page_refs.push(Object::Reference(page_obj_id));
+            budget.cell(value)?;
         }
     }
-
-    if page_refs.is_empty() {
-        let page_dict = dictionary! {
-            "Type" => "Page",
-            "Parent" => pages_id,
-            "MediaBox" => vec![0.into(), 0.into(), 842.into(), 595.into()],
-            "Resources" => Dictionary::new(),
-        };
-        let page_obj_id = doc.add_object(page_dict);
-        page_refs.push(Object::Reference(page_obj_id));
-    }
-
-    let pages_count = page_refs.len();
-    let pages_dict = dictionary! {
-        "Type" => "Pages",
-        "Kids" => page_refs,
-        "Count" => pages_count as i64,
-    };
-    doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
-
-    let catalog = dictionary! {
-        "Type" => "Catalog",
-        "Pages" => pages_id,
-    };
-    let catalog_id = doc.add_object(catalog);
-    doc.trailer.set("Root", catalog_id);
-
-    Ok(doc)
+    Ok(())
 }
-
-fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
+fn escape_xml(text: &str) -> String {
+    text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
 }
-
-fn unescape_xml(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+fn append(out: &mut String, text: &str) -> Result<(), JobError> {
+    if text.len() > MAX_EXPANDED.saturating_sub(out.len()) {
+        return Err(failed("workbook output exceeds byte budget"));
+    }
+    out.push_str(text);
+    Ok(())
+}
+fn zip_file(
+    zip: &mut ZipWriter<Cursor<Vec<u8>>>,
+    name: &str,
+    contents: &str,
+) -> Result<(), JobError> {
+    zip.start_file(name, SimpleFileOptions::default())
+        .map_err(|e| failed(e.to_string()))?;
+    zip.write_all(contents.as_bytes())
+        .map_err(|e| failed(e.to_string()))
 }
 
-fn sanitize_pdf_text(s: &str) -> String {
+/// Single-sheet workbooks only; use [`export_sheets_to_csv`] for multi-sheet data.
+pub fn export_to_csv(data: &SpreadsheetData) -> Result<Vec<u8>, JobError> {
+    export_single_delimited(data, ',')
+}
+/// Single-sheet workbooks only; use [`export_sheets_to_tsv`] for multi-sheet data.
+pub fn export_to_tsv(data: &SpreadsheetData) -> Result<Vec<u8>, JobError> {
+    export_single_delimited(data, '\t')
+}
+/// One CSV document per worksheet, paired with its worksheet name.
+pub fn export_sheets_to_csv(data: &SpreadsheetData) -> Result<Vec<(String, Vec<u8>)>, JobError> {
+    export_delimited(data, ',', Control(None))
+}
+/// One TSV document per worksheet, paired with its worksheet name.
+pub fn export_sheets_to_tsv(data: &SpreadsheetData) -> Result<Vec<(String, Vec<u8>)>, JobError> {
+    export_delimited(data, '\t', Control(None))
+}
+fn export_single_delimited(data: &SpreadsheetData, delimiter: char) -> Result<Vec<u8>, JobError> {
+    let mut sheets = export_delimited(data, delimiter, Control(None))?;
+    if sheets.len() != 1 {
+        return Err(failed(
+            "workbook has multiple worksheets; export one delimited file per sheet",
+        ));
+    }
+    Ok(sheets.remove(0).1)
+}
+/// CSV/TSV hold one table, so every worksheet becomes its own document.
+fn export_delimited(
+    data: &SpreadsheetData,
+    delimiter: char,
+    control: Control<'_>,
+) -> Result<Vec<(String, Vec<u8>)>, JobError> {
+    validate_data(data, control)?;
+    let mut total = 0usize;
+    let mut documents = Vec::with_capacity(data.sheets.len());
+    for sheet in &data.sheets {
+        let bytes = export_sheet_delimited(sheet, delimiter, control)?;
+        total = total.saturating_add(bytes.len());
+        if total > MAX_EXPANDED {
+            return Err(failed("workbook output exceeds byte budget"));
+        }
+        documents.push((sheet.name.clone(), bytes));
+    }
+    Ok(documents)
+}
+fn export_sheet_delimited(
+    sheet: &WorksheetData,
+    delimiter: char,
+    control: Control<'_>,
+) -> Result<Vec<u8>, JobError> {
     let mut out = String::new();
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '(' => out.push_str("\\("),
-            ')' => out.push_str("\\)"),
-            '\n' | '\r' => out.push(' '),
-            c if c.is_ascii() && !c.is_ascii_control() => out.push(c),
-            '—' | '–' => out.push('-'),
-            '“' | '”' => out.push('"'),
-            '‘' | '’' => out.push('\''),
-            _ => out.push('?'),
+    // Iteration is output-bounded even for a sparse sheet with huge extents.
+    for row in 0..sheet.row_count {
+        control.check()?;
+        let width = sheet
+            .cells
+            .range((row, 0)..=(row, MAX_COLS - 1))
+            .next_back()
+            .map_or(1, |(&(.., col), _)| col + 1);
+        for col in 0..width {
+            if col != 0 {
+                append(&mut out, &delimiter.to_string())?;
+            }
+            let text = sheet.cells.get(&(row, col)).map_or("", CellValue::text);
+            if text.contains([delimiter, '"', '\r', '\n']) || text.is_empty() && width == 1 {
+                append(&mut out, "\"")?;
+                append(&mut out, &text.replace('"', "\"\""))?;
+                append(&mut out, "\"")?;
+            } else {
+                append(&mut out, text)?;
+            }
+        }
+        append(&mut out, "\r\n")?;
+    }
+    Ok(out.into_bytes())
+}
+
+const MAX_SHEET_FILE_NAME: usize = 64;
+/// Turn worksheet names into unique, path-safe file name fragments.
+fn sheet_file_names(names: &[String]) -> Vec<String> {
+    let mut used = std::collections::HashSet::new();
+    names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let mut clean: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_control()
+                        || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                    {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            while clean.contains("..") {
+                clean = clean.replace("..", "_");
+            }
+            let mut clean: String = clean
+                .trim_matches(|c: char| c == '.' || c.is_whitespace())
+                .chars()
+                .take(MAX_SHEET_FILE_NAME)
+                .collect();
+            clean = clean
+                .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+                .to_owned();
+            if clean.is_empty() {
+                clean = format!("Sheet{}", index + 1);
+            }
+            let mut candidate = clean.clone();
+            let mut n = 2;
+            while !used.insert(candidate.to_lowercase()) {
+                candidate = format!("{clean}-{n}");
+                n += 1;
+            }
+            candidate
+        })
+        .collect()
+}
+
+pub fn export_to_xlsx(data: &SpreadsheetData) -> Result<Vec<u8>, JobError> {
+    export_xlsx_with(data, Control(None))
+}
+fn export_xlsx_with(data: &SpreadsheetData, control: Control<'_>) -> Result<Vec<u8>, JobError> {
+    validate_data(data, control)?;
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let mut types = String::from(
+        "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>",
+    );
+    let mut workbook = format!("<workbook xmlns=\"{MAIN_NS}\" xmlns:r=\"{REL_NS}\"><sheets>");
+    let mut rels = format!("<Relationships xmlns=\"{PACKAGE_NS}\">");
+    let mut styles = BTreeMap::new();
+    let mut epoch = None;
+    for value in data.sheets.iter().flat_map(|s| s.cells.values()) {
+        if let CellValue::Number {
+            format: Some(format),
+            ..
+        } = value
+        {
+            if epoch.is_some_and(|date1904| date1904 != format.date1904) {
+                return Err(failed("cannot combine different Excel date systems"));
+            }
+            epoch = Some(format.date1904);
+            if !styles.contains_key(format) {
+                let index = styles.len() + 1;
+                styles.insert(format.clone(), index);
+            }
         }
     }
-    out
+    if !styles.is_empty() {
+        types.push_str("<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>");
+        rels.push_str(&format!(
+            "<Relationship Id=\"styles\" Type=\"{REL_NS}/styles\" Target=\"styles.xml\"/>"
+        ));
+        workbook = format!(
+            "<workbook xmlns=\"{MAIN_NS}\" xmlns:r=\"{REL_NS}\"><workbookPr date1904=\"{}\"/><sheets>",
+            u8::from(epoch.unwrap_or(false))
+        );
+        let mut style_xml = format!(
+            "<styleSheet xmlns=\"{MAIN_NS}\"><numFmts count=\"{}\">",
+            styles.keys().filter(|f| !f.code.is_empty()).count()
+        );
+        for (format, index) in &styles {
+            if !format.code.is_empty() {
+                append(
+                    &mut style_xml,
+                    &format!(
+                        "<numFmt numFmtId=\"{}\" formatCode=\"{}\"/>",
+                        164 + index,
+                        escape_xml_attribute(&format.code)
+                    ),
+                )?;
+            }
+        }
+        append(
+            &mut style_xml,
+            "</numFmts><fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border/></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>",
+        )?;
+        append(
+            &mut style_xml,
+            &format!(
+                "<cellXfs count=\"{}\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>",
+                styles.len() + 1
+            ),
+        )?;
+        let mut ordered: Vec<_> = styles.iter().collect();
+        ordered.sort_by_key(|(_, index)| **index);
+        for (format, index) in ordered {
+            let id = if format.code.is_empty() {
+                format.id as usize
+            } else {
+                164 + index
+            };
+            append(
+                &mut style_xml,
+                &format!(
+                    "<xf numFmtId=\"{id}\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>"
+                ),
+            )?;
+        }
+        append(
+            &mut style_xml,
+            "</cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>",
+        )?;
+        zip_file(&mut zip, "xl/styles.xml", &style_xml)?;
+    }
+    for (index, sheet) in data.sheets.iter().enumerate() {
+        control.check()?;
+        let id = index + 1;
+        types.push_str(&format!("<Override PartName=\"/xl/worksheets/sheet{id}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"));
+        workbook.push_str(&format!(
+            "<sheet name=\"{}\" sheetId=\"{id}\" r:id=\"rId{id}\"/>",
+            escape_xml(&sheet.name)
+        ));
+        rels.push_str(&format!("<Relationship Id=\"rId{id}\" Type=\"{REL_NS}/worksheet\" Target=\"worksheets/sheet{id}.xml\"/>"));
+        let mut ws = format!("<worksheet xmlns=\"{MAIN_NS}\"><sheetData>");
+        let mut open_row = None;
+        for (&(row, col), value) in &sheet.cells {
+            control.check()?;
+            if open_row != Some(row) {
+                if open_row.is_some() {
+                    append(&mut ws, "</row>")?;
+                }
+                append(&mut ws, &format!("<row r=\"{}\">", row + 1))?;
+                open_row = Some(row);
+            }
+            let reference = format!("{}{}", col_name(col), row + 1);
+            let body = match value {
+                CellValue::String(s) => format!(
+                    "t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is>",
+                    escape_xml(s)
+                ),
+                CellValue::Number { raw, format, .. } => {
+                    let style = format
+                        .as_ref()
+                        .map(|f| format!("s=\"{}\"", styles[f]))
+                        .unwrap_or_default();
+                    format!("{style}><v>{}</v>", escape_xml(raw))
+                }
+                CellValue::Boolean(b) => format!("t=\"b\"><v>{}</v>", u8::from(*b)),
+                CellValue::Date(s) => format!("t=\"d\"><v>{}</v>", escape_xml(s)),
+                CellValue::Error(s) => format!("t=\"e\"><v>{}</v>", escape_xml(s)),
+            };
+            append(&mut ws, &format!("<c r=\"{reference}\" {body}</c>"))?;
+        }
+        if open_row.is_some() {
+            append(&mut ws, "</row>")?;
+        }
+        // A final explicit row retains empty trailing rows without dense expansion.
+        if sheet.row_count > 0 && open_row != Some(sheet.row_count - 1) {
+            append(&mut ws, &format!("<row r=\"{}\"/>", sheet.row_count))?;
+        }
+        append(&mut ws, "</sheetData></worksheet>")?;
+        zip_file(&mut zip, &format!("xl/worksheets/sheet{id}.xml"), &ws)?;
+    }
+    types.push_str("</Types>");
+    workbook.push_str("</sheets></workbook>");
+    rels.push_str("</Relationships>");
+    zip_file(&mut zip, "[Content_Types].xml", &types)?;
+    zip_file(
+        &mut zip,
+        "_rels/.rels",
+        &format!(
+            "<Relationships xmlns=\"{PACKAGE_NS}\"><Relationship Id=\"rId1\" Type=\"{REL_NS}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+        ),
+    )?;
+    zip_file(&mut zip, "xl/workbook.xml", &workbook)?;
+    zip_file(&mut zip, "xl/_rels/workbook.xml.rels", &rels)?;
+    control.check()?;
+    Ok(zip
+        .finish()
+        .map_err(|e| failed(e.to_string()))?
+        .into_inner())
 }
 
-// ---------------------------------------------------------------------------
-// Backend Implementation
-// ---------------------------------------------------------------------------
+pub fn export_to_ods(data: &SpreadsheetData) -> Result<Vec<u8>, JobError> {
+    export_ods_with(data, Control(None))
+}
+fn export_ods_with(data: &SpreadsheetData, control: Control<'_>) -> Result<Vec<u8>, JobError> {
+    validate_data(data, control)?;
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    zip_file(
+        &mut zip,
+        "mimetype",
+        "application/vnd.oasis.opendocument.spreadsheet",
+    )?;
+    zip_file(
+        &mut zip,
+        "META-INF/manifest.xml",
+        "<manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\" manifest:version=\"1.2\"><manifest:file-entry manifest:full-path=\"/\" manifest:media-type=\"application/vnd.oasis.opendocument.spreadsheet\"/><manifest:file-entry manifest:full-path=\"content.xml\" manifest:media-type=\"text/xml\"/></manifest:manifest>",
+    )?;
+    let mut out = format!(
+        "<office:document-content xmlns:office=\"{OFFICE_NS}\" xmlns:table=\"{TABLE_NS}\" xmlns:text=\"{TEXT_NS}\" office:version=\"1.2\"><office:body><office:spreadsheet>"
+    );
+    for sheet in &data.sheets {
+        append(
+            &mut out,
+            &format!("<table:table table:name=\"{}\">", escape_xml(&sheet.name)),
+        )?;
+        let mut row = 0;
+        let mut cells = sheet.cells.iter().peekable();
+        while row < sheet.row_count {
+            control.check()?;
+            let next_row = cells.peek().map_or(sheet.row_count, |(p, _)| p.0);
+            if row < next_row {
+                append(
+                    &mut out,
+                    &format!(
+                        "<table:table-row table:number-rows-repeated=\"{}\"><table:table-cell table:number-columns-repeated=\"{}\"/></table:table-row>",
+                        next_row - row,
+                        sheet.column_count.max(1)
+                    ),
+                )?;
+                row = next_row;
+                continue;
+            }
+            append(&mut out, "<table:table-row>")?;
+            let mut column = 0;
+            while cells.peek().is_some_and(|(p, _)| p.0 == row) {
+                let (&(_, col), value) = cells.next().expect("peeked cell");
+                if col > column {
+                    append(
+                        &mut out,
+                        &format!(
+                            "<table:table-cell table:number-columns-repeated=\"{}\"/>",
+                            col - column
+                        ),
+                    )?;
+                }
+                let attributes = match value {
+                    CellValue::String(_) | CellValue::Error(_) => {
+                        "office:value-type=\"string\"".into()
+                    }
+                    CellValue::Number { raw, .. } => format!(
+                        "office:value-type=\"float\" office:value=\"{}\"",
+                        escape_xml(raw)
+                    ),
+                    CellValue::Boolean(b) => {
+                        format!("office:value-type=\"boolean\" office:boolean-value=\"{b}\"")
+                    }
+                    CellValue::Date(s) => format!(
+                        "office:value-type=\"date\" office:date-value=\"{}\"",
+                        escape_xml(s)
+                    ),
+                };
+                // string-value is authoritative and preserves ODF whitespace/newlines.
+                let string_attr = if let CellValue::String(s) | CellValue::Error(s) = value {
+                    format!(" office:string-value=\"{}\"", escape_xml_attribute(s))
+                } else {
+                    String::new()
+                };
+                append(
+                    &mut out,
+                    &format!(
+                        "<table:table-cell {attributes}{string_attr}><text:p>{}</text:p></table:table-cell>",
+                        ods_escape_text(value.text())
+                    ),
+                )?;
+                column = col + 1;
+            }
+            if column < sheet.column_count {
+                append(
+                    &mut out,
+                    &format!(
+                        "<table:table-cell table:number-columns-repeated=\"{}\"/>",
+                        sheet.column_count - column
+                    ),
+                )?;
+            }
+            append(&mut out, "</table:table-row>")?;
+            row += 1;
+        }
+        append(&mut out, "</table:table>")?;
+    }
+    append(
+        &mut out,
+        "</office:spreadsheet></office:body></office:document-content>",
+    )?;
+    zip_file(&mut zip, "content.xml", &out)?;
+    control.check()?;
+    Ok(zip
+        .finish()
+        .map_err(|e| failed(e.to_string()))?
+        .into_inner())
+}
+fn escape_xml_attribute(text: &str) -> String {
+    escape_xml(text)
+        .replace('\n', "&#10;")
+        .replace('\r', "&#13;")
+        .replace('\t', "&#9;")
+}
+fn ods_escape_text(text: &str) -> String {
+    escape_xml(text)
+        .replace(' ', "<text:s/>")
+        .replace('\t', "<text:tab/>")
+        .replace('\n', "<text:line-break/>")
+        .replace('\r', "&#13;")
+}
 
-/// Spreadsheet conversion processing backend.
+/// Each row/cell is labelled rather than squeezed into an unbounded-width table.
+/// The document renderer embeds Unicode fonts, measures lines, wraps long cells
+/// and paginates overflow, so no column or long value disappears off the page.
+pub fn export_to_pdf(data: &SpreadsheetData) -> Result<Document, JobError> {
+    export_pdf_with(data, Control(None))
+}
+fn export_pdf_with(data: &SpreadsheetData, control: Control<'_>) -> Result<Document, JobError> {
+    validate_data(data, control)?;
+    let mut pages = Vec::new();
+    for sheet in &data.sheets {
+        control.check()?;
+        let mut text = format!("{}\n", sheet.name);
+        for (&(row, col), value) in &sheet.cells {
+            control.check()?;
+            append(
+                &mut text,
+                &format!("{}{}: {}\n", col_name(col), row + 1, value.text()),
+            )?;
+        }
+        pages.push(text);
+    }
+    let document = crate::document_backend::text_pages_to_pdf(&pages)?;
+    control.check()?;
+    Ok(document)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SpreadsheetBackend;
-
 impl SpreadsheetBackend {
     pub fn new() -> Self {
         Self
@@ -1493,494 +1782,644 @@ impl SpreadsheetBackend {
 #[async_trait::async_trait]
 impl Backend for SpreadsheetBackend {
     fn supports(&self, request: &JobRequest) -> bool {
-        if request.inputs.is_empty() {
-            return false;
-        }
-        if !request.inputs.iter().all(|p| is_spreadsheet_path(p)) {
-            return false;
-        }
-
-        match (&request.operation, &request.options) {
-            (OperationId::Convert, OperationOptions::Convert(opts)) => matches!(
-                opts.format,
-                ConvertFormat::Xlsx
-                    | ConvertFormat::Ods
-                    | ConvertFormat::Csv
-                    | ConvertFormat::Tsv
-                    | ConvertFormat::Pdf
-            ),
-            (OperationId::Inspect, OperationOptions::Inspect) => true,
-            _ => false,
-        }
+        !request.inputs.is_empty()
+            && request.inputs.iter().all(|p| is_spreadsheet_path(p))
+            && matches!((&request.operation, &request.options), (OperationId::Convert, OperationOptions::Convert(opts)) if matches!(opts.format, ConvertFormat::Xlsx | ConvertFormat::Ods | ConvertFormat::Csv | ConvertFormat::Tsv | ConvertFormat::Pdf))
     }
-
     async fn execute(&self, request: JobRequest, context: JobContext) -> JobResult {
-        let started_at = Instant::now();
-
-        let validation_errs = validate_request(&request);
-        if !validation_errs.is_empty() {
-            return JobResult {
-                id: request.id,
-                status: JobStatus::Failed,
-                outputs: Vec::new(),
-                errors: validation_errs
-                    .into_iter()
-                    .map(|e| JobError::InvalidRequest {
-                        message: e.to_string(),
-                    })
-                    .collect(),
-                duration_ms: started_at.elapsed().as_millis() as u64,
-                size_delta: None,
-            };
-        }
-
+        let started = Instant::now();
         let mut outputs = Vec::new();
-        let mut errors = Vec::new();
-
-        let OperationOptions::Convert(opts) = &request.options else {
-            return JobResult {
-                id: request.id,
-                status: JobStatus::Completed,
-                outputs,
-                errors,
-                duration_ms: started_at.elapsed().as_millis() as u64,
-                size_delta: None,
-            };
-        };
-
-        let target_ext = match opts.format {
-            ConvertFormat::Xlsx => "xlsx",
-            ConvertFormat::Ods => "ods",
-            ConvertFormat::Csv => "csv",
-            ConvertFormat::Tsv => "tsv",
-            ConvertFormat::Pdf => "pdf",
-            _ => "bin",
-        };
-
-        for input in &request.inputs {
-            if context.is_cancelled() {
-                return JobResult {
-                    id: request.id,
-                    status: JobStatus::Cancelled,
-                    outputs,
-                    errors: vec![JobError::Cancelled],
-                    duration_ms: started_at.elapsed().as_millis() as u64,
-                    size_delta: None,
-                };
-            }
-
-            let spreadsheet = match extract_spreadsheet_from_file(input) {
-                Ok(s) => s,
-                Err(e) => {
-                    errors.push(e);
-                    continue;
-                }
-            };
-
-            let dest = match resolve_dest_path(input, &request.output, target_ext) {
-                Ok(p) => p,
-                Err(e) => {
-                    errors.push(e);
-                    continue;
-                }
-            };
-
-            let mut tx = match create_output_transaction(&dest, input, request.output.collision) {
-                Ok(t) => t,
-                Err(e) => {
-                    errors.push(e);
-                    continue;
-                }
-            };
-
-            if opts.format == ConvertFormat::Pdf {
-                let mut pdf_doc = match export_to_pdf(&spreadsheet) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        errors.push(e);
-                        continue;
+        let mut errors: Vec<_> = validate_request(&request)
+            .into_iter()
+            .map(|e| JobError::InvalidRequest {
+                message: e.to_string(),
+            })
+            .collect();
+        let control = Control(Some(&context));
+        if errors.is_empty() {
+            if let OperationOptions::Convert(opts) = &request.options {
+                for input in &request.inputs {
+                    let result = (|| {
+                        control.check()?;
+                        let data = extract_with(input, control)?;
+                        let ext = match opts.format {
+                            ConvertFormat::Xlsx => "xlsx",
+                            ConvertFormat::Ods => "ods",
+                            ConvertFormat::Csv => "csv",
+                            ConvertFormat::Tsv => "tsv",
+                            ConvertFormat::Pdf => "pdf",
+                            _ => return Err(failed("unsupported spreadsheet target")),
+                        };
+                        if matches!(opts.format, ConvertFormat::Csv | ConvertFormat::Tsv) {
+                            let delimiter = if opts.format == ConvertFormat::Csv {
+                                ','
+                            } else {
+                                '\t'
+                            };
+                            let documents = export_delimited(&data, delimiter, control)?;
+                            let records = data.sheets.iter().map(|s| s.row_count).collect();
+                            return publish_sheets(
+                                input,
+                                &request.output,
+                                ext,
+                                delimiter,
+                                documents,
+                                records,
+                                control,
+                            );
+                        }
+                        let dest = resolve_dest_path(input, &request.output, None, ext)?;
+                        let mut tx =
+                            create_output_transaction(&dest, input, request.output.collision)?;
+                        if opts.format == ConvertFormat::Pdf {
+                            let mut pdf = export_pdf_with(&data, control)?;
+                            control.check()?;
+                            pdf.save(tx.staging_path())
+                                .map_err(|e| failed(format!("saving workbook PDF: {e}")))?;
+                        } else {
+                            let bytes = match opts.format {
+                                ConvertFormat::Xlsx => export_xlsx_with(&data, control)?,
+                                ConvertFormat::Ods => export_ods_with(&data, control)?,
+                                _ => return Err(failed("unsupported spreadsheet target")),
+                            };
+                            control.check()?;
+                            fs::write(tx.staging_path(), bytes)
+                                .map_err(|e| failed(e.to_string()))?;
+                        }
+                        control.check()?;
+                        Ok(vec![tx.commit(&NonEmptyValidator).map_err(JobError::from)?])
+                    })();
+                    match result {
+                        Ok(paths) => outputs.extend(paths),
+                        Err(e) => {
+                            errors.push(e);
+                            if context.is_cancelled() {
+                                break;
+                            }
+                        }
                     }
-                };
-
-                if let Err(e) = pdf_doc.save(tx.staging_path()) {
-                    errors.push(JobError::EngineFailed {
-                        message: format!("failed saving spreadsheet PDF: {e}"),
-                    });
-                    continue;
                 }
             } else {
-                let bytes = match opts.format {
-                    ConvertFormat::Csv => export_to_csv(&spreadsheet),
-                    ConvertFormat::Tsv => export_to_tsv(&spreadsheet),
-                    ConvertFormat::Xlsx => export_to_xlsx(&spreadsheet),
-                    ConvertFormat::Ods => export_to_ods(&spreadsheet),
-                    _ => Err(JobError::InvalidRequest {
-                        message: format!("unsupported target format: {:?}", opts.format),
-                    }),
-                };
-
-                let content = match bytes {
-                    Ok(b) => b,
-                    Err(e) => {
-                        errors.push(e);
-                        continue;
-                    }
-                };
-
-                if let Err(e) = fs::write(tx.staging_path(), &content) {
-                    errors.push(JobError::EngineFailed {
-                        message: format!("failed writing output spreadsheet: {e}"),
-                    });
-                    continue;
-                }
-            }
-
-            match tx.commit(&NonEmptyValidator) {
-                Ok(pub_path) => outputs.push(pub_path),
-                Err(e) => errors.push(e.into()),
+                errors.push(JobError::InvalidRequest {
+                    message: "spreadsheet backend requires a conversion".into(),
+                });
             }
         }
-
-        let status = if !errors.is_empty() && outputs.is_empty() {
-            JobStatus::Failed
-        } else {
+        let status = if context.is_cancelled() {
+            JobStatus::Cancelled
+        } else if errors.is_empty() {
             JobStatus::Completed
+        } else {
+            JobStatus::Failed
         };
-
         JobResult {
             id: request.id,
             status,
             outputs,
             errors,
-            duration_ms: started_at.elapsed().as_millis() as u64,
+            duration_ms: started.elapsed().as_millis() as u64,
             size_delta: None,
         }
     }
 }
-
+/// Semantic check for a staged CSV/TSV: a regular UTF-8 file that reparses with
+/// the same delimiter into exactly the source worksheet's record count. An empty
+/// worksheet legitimately yields an empty file with zero records.
+struct DelimitedValidator {
+    delimiter: char,
+    records: u32,
+}
+impl OutputValidator for DelimitedValidator {
+    fn validate(&self, output: &Path) -> Result<(), crate::EngineError> {
+        let invalid = |message: String| crate::EngineError::ValidationFailed {
+            message: format!("{message}: {}", output.display()),
+        };
+        let meta = fs::symlink_metadata(output)?;
+        if !meta.file_type().is_file() {
+            return Err(invalid("output is not a regular file".into()));
+        }
+        let bytes = fs::read(output)?;
+        let parsed = parse_delimited(&bytes, self.delimiter as u8, Control(None))
+            .map_err(|e| invalid(format!("delimited output does not reparse ({e})")))?;
+        let found = parsed.sheets[0].row_count;
+        if found != self.records {
+            return Err(invalid(format!(
+                "delimited output has {found} records, expected {}",
+                self.records
+            )));
+        }
+        Ok(())
+    }
+}
+/// Stage every worksheet before publishing any; a failed publication removes
+/// the files this job already published so the conversion is all-or-nothing.
+fn publish_sheets(
+    input: &Path,
+    output: &OutputSpec,
+    ext: &str,
+    delimiter: char,
+    documents: Vec<(String, Vec<u8>)>,
+    records: Vec<u32>,
+    control: Control<'_>,
+) -> Result<Vec<PathBuf>, JobError> {
+    if records.len() != documents.len() {
+        return Err(failed("worksheet record counts do not match documents"));
+    }
+    let fragments = if documents.len() == 1 {
+        vec![None]
+    } else {
+        let names: Vec<String> = documents.iter().map(|(name, _)| name.clone()).collect();
+        sheet_file_names(&names).into_iter().map(Some).collect()
+    };
+    let mut staged = Vec::with_capacity(documents.len());
+    for ((_, bytes), fragment) in documents.into_iter().zip(&fragments) {
+        control.check()?;
+        let dest = resolve_dest_path(input, output, fragment.as_deref(), ext)?;
+        let tx = create_output_transaction(&dest, input, output.collision)?;
+        fs::write(tx.staging_path(), bytes).map_err(|e| failed(e.to_string()))?;
+        staged.push(tx);
+    }
+    let mut published = Vec::with_capacity(staged.len());
+    let result = (|| {
+        for (tx, &records) in staged.iter_mut().zip(&records) {
+            control.check()?;
+            let validator = DelimitedValidator { delimiter, records };
+            published.push(tx.commit(&validator).map_err(JobError::from)?);
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => Ok(published),
+        Err(error) => {
+            for path in &published {
+                let _ = fs::remove_file(path);
+            }
+            Err(error)
+        }
+    }
+}
 fn resolve_dest_path(
     input: &Path,
-    output_spec: &OutputSpec,
+    output: &OutputSpec,
+    sheet: Option<&str>,
     ext: &str,
 ) -> Result<PathBuf, JobError> {
-    let parent = match &output_spec.location {
+    let parent = match &output.location {
         OutputLocation::SameDirectory => input
             .parent()
-            .ok_or_else(|| JobError::InvalidRequest {
-                message: format!("input has no parent: {}", input.display()),
-            })?
-            .to_path_buf(),
-        OutputLocation::Directory(dir) => dir.clone(),
+            .ok_or_else(|| failed("input has no parent"))?,
+        OutputLocation::Directory(dir) => dir,
     };
     let stem = input
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("spreadsheet");
-    let file_name = format!(
-        "{}{}{}.{}",
-        output_spec.naming.prefix, stem, output_spec.naming.suffix, ext
-    );
-    Ok(parent.join(file_name))
+    let sheet = sheet.map_or(String::new(), |name| format!("-{name}"));
+    Ok(parent.join(format!(
+        "{}{}{}{}.{}",
+        output.naming.prefix, stem, sheet, output.naming.suffix, ext
+    )))
 }
-
 fn create_output_transaction(
     dest: &Path,
     source: &Path,
     policy: CollisionPolicy,
 ) -> Result<OutputTransaction, JobError> {
-    let same = paths_same(dest, source);
+    let same = dest == source
+        || matches!((dest.canonicalize(), source.canonicalize()), (Ok(a), Ok(b)) if a == b);
     if same && policy == CollisionPolicy::AutoRename {
-        OutputTransaction::new(dest, CollisionPolicy::AutoRename).map_err(JobError::from)
+        OutputTransaction::new(dest, policy).map_err(JobError::from)
     } else {
         OutputTransaction::new_with_source(dest, source, policy).map_err(JobError::from)
-    }
-}
-
-fn paths_same(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use entropy_core::jobs::{ConvertOptions, JobId, JobProgress, OutputNaming};
-    use tempfile::tempdir;
+    use entropy_core::jobs::{ConvertOptions, JobId, OutputNaming};
     use tokio_util::sync::CancellationToken;
 
-    fn sample_spreadsheet() -> SpreadsheetData {
-        SpreadsheetData {
-            sheets: vec![WorksheetData {
-                name: "Q1 Sales".to_string(),
-                rows: vec![
-                    vec![
-                        "Item".to_string(),
-                        "Units".to_string(),
-                        "Revenue".to_string(),
-                    ],
-                    vec![
-                        "Keyboard".to_string(),
-                        "150".to_string(),
-                        "4500".to_string(),
-                    ],
-                    vec!["Mouse".to_string(), "300".to_string(), "6000".to_string()],
-                ],
-            }],
+    fn archive(parts: &[(&str, &str)]) -> Vec<u8> {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, contents) in parts {
+            zip_file(&mut zip, name, contents).unwrap();
         }
+        zip.finish().unwrap().into_inner()
     }
-
-    fn make_context() -> (JobContext, tokio::sync::mpsc::Receiver<JobProgress>) {
-        let (tx, rx) = tokio::sync::mpsc::channel(100);
-        (JobContext::new(CancellationToken::new(), tx), rx)
+    fn workbook_xml(worksheet: &str, extra: &[(&str, &str)]) -> Vec<u8> {
+        let mut parts = vec![
+            (
+                "_rels/.rels",
+                format!(
+                    "<Relationships xmlns='{PACKAGE_NS}'><Relationship Id='w' Type='{REL_NS}/officeDocument' Target='xl/book.xml'/></Relationships>"
+                ),
+            ),
+            (
+                "xl/book.xml",
+                format!(
+                    "<x:workbook xmlns:x='{MAIN_NS}' xmlns:r='{REL_NS}'><x:sheets><x:sheet name='A &amp;lt;' r:id='second'/></x:sheets></x:workbook>"
+                ),
+            ),
+            (
+                "xl/_rels/book.xml.rels",
+                format!(
+                    "<Relationships xmlns='{PACKAGE_NS}'><Relationship Id='second' Type='{REL_NS}/worksheet' Target='worksheets/unusual.xml'/><Relationship Id='sst' Type='{REL_NS}/sharedStrings' Target='strings.xml'/><Relationship Id='styles' Type='{REL_NS}/styles' Target='styles.xml'/></Relationships>"
+                ),
+            ),
+            ("xl/worksheets/unusual.xml", worksheet.into()),
+            (
+                "xl/strings.xml",
+                format!("<sst xmlns='{MAIN_NS}'><si><t>&amp;lt;&#233;</t></si></sst>"),
+            ),
+            (
+                "xl/styles.xml",
+                format!(
+                    "<styleSheet xmlns='{MAIN_NS}'><cellXfs><xf numFmtId='0'/><xf numFmtId='14'/></cellXfs></styleSheet>"
+                ),
+            ),
+        ];
+        for (name, value) in extra {
+            if let Some(part) = parts.iter_mut().find(|p| p.0 == *name) {
+                part.1 = (*value).into();
+            } else {
+                parts.push((name, (*value).into()));
+            }
+        }
+        archive(
+            &parts
+                .iter()
+                .map(|(n, v)| (*n, v.as_str()))
+                .collect::<Vec<_>>(),
+        )
+    }
+    fn sheet_xml(contents: &str) -> String {
+        format!(
+            "<x:worksheet xmlns:x='{MAIN_NS}'><x:sheetData>{contents}</x:sheetData></x:worksheet>"
+        )
+    }
+    fn record(out: &mut Vec<u8>, kind: u16, payload: &[u8]) {
+        out.extend(kind.to_le_bytes());
+        out.extend((payload.len() as u16).to_le_bytes());
+        out.extend(payload);
+    }
+    fn bof(kind: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut payload = vec![0u8; 16];
+        payload[..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        payload[2..4].copy_from_slice(&kind.to_le_bytes());
+        record(&mut out, 0x0809, &payload);
+        out
+    }
+    /// Genuine BIFF8 Workbook stream in a real CFB, including SST CONTINUE,
+    /// compressed Latin-1, numeric runs, formula cached values and two sheets.
+    fn genuine_xls() -> Vec<u8> {
+        let mut globals = bof(5);
+        record(&mut globals, 0x0042, &1200u16.to_le_bytes());
+        let mut sst = Vec::new();
+        sst.extend(2u32.to_le_bytes());
+        sst.extend(2u32.to_le_bytes());
+        sst.extend(4u16.to_le_bytes());
+        sst.push(0);
+        sst.extend(b"caf");
+        record(&mut globals, 0x00FC, &sst);
+        let mut continuation = vec![0, 0xE9];
+        continuation.extend(4u16.to_le_bytes());
+        continuation.push(1);
+        for unit in "東京漢字".encode_utf16() {
+            continuation.extend(unit.to_le_bytes());
+        }
+        record(&mut globals, 0x003C, &continuation);
+        let mut bound_positions = Vec::new();
+        for name in ["First", "Second"] {
+            bound_positions.push(globals.len() + 4);
+            let mut p = vec![0u8; 4];
+            p.extend([0, 0, name.len() as u8, 0]);
+            p.extend(name.bytes());
+            record(&mut globals, 0x0085, &p);
+        }
+        record(&mut globals, 0x000A, &[]);
+        let mut first = bof(0x10);
+        let mut label = vec![0u8; 6];
+        label.extend(0u32.to_le_bytes());
+        record(&mut first, 0x00FD, &label);
+        let mut mul = Vec::new();
+        mul.extend(1u16.to_le_bytes());
+        mul.extend(0u16.to_le_bytes());
+        for n in [12u32, 34] {
+            mul.extend(0u16.to_le_bytes());
+            mul.extend(((n << 2) | 2).to_le_bytes());
+        }
+        mul.extend(1u16.to_le_bytes());
+        record(&mut first, 0x00BD, &mul);
+        let mut boolean = vec![0u8; 6];
+        boolean[0] = 2;
+        boolean.extend([1, 0]);
+        record(&mut first, 0x0205, &boolean);
+        let mut formula = vec![0u8; 22];
+        formula[0] = 3;
+        formula[6..14].copy_from_slice(&42f64.to_le_bytes());
+        record(&mut first, 0x0006, &formula);
+        record(&mut first, 0x000A, &[]);
+        let second_offset = globals.len() + first.len();
+        let mut second = bof(0x10);
+        let mut label = vec![0u8; 6];
+        label.extend(1u32.to_le_bytes());
+        record(&mut second, 0x00FD, &label);
+        record(&mut second, 0x000A, &[]);
+        let first_offset = globals.len();
+        globals[bound_positions[0]..bound_positions[0] + 4]
+            .copy_from_slice(&(first_offset as u32).to_le_bytes());
+        globals[bound_positions[1]..bound_positions[1] + 4]
+            .copy_from_slice(&(second_offset as u32).to_le_bytes());
+        globals.extend(first);
+        globals.extend(second);
+        let mut cfb = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        cfb.create_stream("/Workbook")
+            .unwrap()
+            .write_all(&globals)
+            .unwrap();
+        cfb.into_inner().into_inner()
     }
 
     #[test]
-    fn test_is_spreadsheet_path_checks() {
-        assert!(is_spreadsheet_path(Path::new("finance.xlsx")));
-        assert!(is_spreadsheet_path(Path::new("ledger.ods")));
-        assert!(is_spreadsheet_path(Path::new("data.csv")));
-        assert!(is_spreadsheet_path(Path::new("values.tsv")));
-        assert!(is_spreadsheet_path(Path::new("old.xls")));
-        assert!(!is_spreadsheet_path(Path::new("doc.docx")));
-        assert!(!is_spreadsheet_path(Path::new("pic.jpg")));
-    }
-
-    #[test]
-    fn test_csv_roundtrip() {
-        let data = sample_spreadsheet();
-        let csv_bytes = export_to_csv(&data).unwrap();
-        let parsed = parse_csv(&csv_bytes).unwrap();
-        assert_eq!(parsed.sheets.len(), 1);
-        assert_eq!(parsed.sheets[0].rows.len(), 3);
-        assert_eq!(parsed.sheets[0].rows[0], vec!["Item", "Units", "Revenue"]);
-        assert_eq!(parsed.sheets[0].rows[1], vec!["Keyboard", "150", "4500"]);
-    }
-
-    #[test]
-    fn test_tsv_roundtrip() {
-        let data = sample_spreadsheet();
-        let tsv_bytes = export_to_tsv(&data).unwrap();
-        let parsed = parse_tsv(&tsv_bytes).unwrap();
-        assert_eq!(parsed.sheets.len(), 1);
-        assert_eq!(parsed.sheets[0].rows.len(), 3);
-        assert_eq!(parsed.sheets[0].rows[0], vec!["Item", "Units", "Revenue"]);
-    }
-
-    #[test]
-    fn test_xlsx_export_and_parse() {
-        let data = sample_spreadsheet();
-        let xlsx_bytes = export_to_xlsx(&data).unwrap();
-        assert!(!xlsx_bytes.is_empty());
-
-        let parsed = parse_xlsx(&xlsx_bytes).unwrap();
-        assert_eq!(parsed.sheets.len(), 1);
-        assert_eq!(parsed.sheets[0].name, "Q1 Sales");
-        assert_eq!(parsed.sheets[0].rows.len(), 3);
-        assert_eq!(parsed.sheets[0].rows[0][0], "Item");
-        assert_eq!(parsed.sheets[0].rows[1][0], "Keyboard");
-    }
-
-    #[test]
-    fn test_ods_export_and_parse() {
-        let data = sample_spreadsheet();
-        let ods_bytes = export_to_ods(&data).unwrap();
-        assert!(!ods_bytes.is_empty());
-
-        let parsed = parse_ods(&ods_bytes).unwrap();
-        assert_eq!(parsed.sheets.len(), 1);
-        assert_eq!(parsed.sheets[0].name, "Q1 Sales");
-        assert_eq!(parsed.sheets[0].rows.len(), 3);
-        assert_eq!(parsed.sheets[0].rows[0][0], "Item");
-    }
-
-    #[test]
-    fn test_pdf_export_and_validation() {
-        let data = sample_spreadsheet();
-        let mut pdf_doc = export_to_pdf(&data).unwrap();
-        let mut buffer = Vec::new();
-        pdf_doc.save_to(&mut buffer).unwrap();
-        assert!(!buffer.is_empty());
-
-        // Validate independent reload
-        let loaded = lopdf::Document::load_mem(&buffer).unwrap();
-        assert_eq!(loaded.get_pages().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_convert_csv_to_all_formats() {
-        let dir = tempdir().unwrap();
-        let csv_path = dir.path().join("source.csv");
-        let csv_content = b"Product,Price,Quantity\nWidget,9.99,100\nGadget,19.99,50\n";
-        fs::write(&csv_path, csv_content).unwrap();
-        let src_hash = blake3::hash(csv_content);
-
-        let backend = SpreadsheetBackend::new();
-
-        for (fmt, ext) in [
-            (ConvertFormat::Xlsx, "xlsx"),
-            (ConvertFormat::Ods, "ods"),
-            (ConvertFormat::Tsv, "tsv"),
-            (ConvertFormat::Pdf, "pdf"),
+    fn xls_decodes_real_container_sheets_sst_types_and_cached_formula() {
+        let data = parse_xls(&genuine_xls()).unwrap();
+        assert_eq!(
+            data.sheets
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["First", "Second"]
+        );
+        assert_eq!(data.sheets[0].cells[&(0, 0)].text(), "café");
+        assert_eq!(data.sheets[0].cells[&(1, 0)].text(), "12");
+        assert_eq!(data.sheets[0].cells[&(1, 1)].text(), "34");
+        assert_eq!(data.sheets[0].cells[&(2, 0)], CellValue::Boolean(true));
+        assert_eq!(data.sheets[0].cells[&(3, 0)].text(), "42");
+        assert_eq!(data.sheets[1].cells[&(0, 0)].text(), "東京漢字");
+        for output in [
+            export_to_xlsx(&data).unwrap(),
+            export_to_ods(&data).unwrap(),
         ] {
-            let (ctx, _rx) = make_context();
-            let out_dir = dir.path().join(format!("out_{ext}"));
-            fs::create_dir_all(&out_dir).unwrap();
-
-            let req = JobRequest {
-                id: JobId::new(),
-                operation: OperationId::Convert,
-                inputs: vec![csv_path.clone()],
-                output: OutputSpec {
-                    location: OutputLocation::Directory(out_dir),
-                    collision: CollisionPolicy::Fail,
-                    naming: OutputNaming::default(),
-                },
-                options: OperationOptions::Convert(ConvertOptions {
-                    format: fmt,
-                    quality: None,
-                }),
-            };
-
-            assert!(backend.supports(&req));
-            let res = backend.execute(req, ctx).await;
-            assert_eq!(res.status, JobStatus::Completed, "failed for {ext}");
-            assert_eq!(res.outputs.len(), 1);
-
-            let out_file = &res.outputs[0];
-            assert!(out_file.exists());
-            assert!(out_file.to_string_lossy().ends_with(&format!(".{ext}")));
-
-            let content = fs::read(out_file).unwrap();
-            assert!(!content.is_empty());
-
-            // Source hash preserved
-            assert_eq!(blake3::hash(&fs::read(&csv_path).unwrap()), src_hash);
+            assert!(output.starts_with(b"PK"));
         }
     }
-
-    #[tokio::test]
-    async fn test_convert_xls_input_only_to_targets() {
-        let dir = tempdir().unwrap();
-        let xls_path = dir.path().join("legacy.xls");
-        // Create mock XLS file with tab-separated data fallback
-        let xls_content = b"Quarter\tSales\tProfit\nQ1\t1000\t200\nQ2\t1500\t350\n";
-        fs::write(&xls_path, xls_content).unwrap();
-        let src_hash = blake3::hash(xls_content);
-
-        let backend = SpreadsheetBackend::new();
-
-        for (fmt, ext) in [
-            (ConvertFormat::Xlsx, "xlsx"),
-            (ConvertFormat::Ods, "ods"),
-            (ConvertFormat::Csv, "csv"),
-            (ConvertFormat::Tsv, "tsv"),
-            (ConvertFormat::Pdf, "pdf"),
+    #[test]
+    fn xls_rejects_plaintext_and_unbounded_dimensions() {
+        assert!(parse_xls(b"Quarter\tSales\nQ1\t1000\n").is_err());
+        let mut stream = bof(5);
+        let mut bound = vec![0u8; 4];
+        bound.extend([0, 0, 1, 0, b'S']);
+        let position = stream.len() + 4;
+        record(&mut stream, 0x0085, &bound);
+        record(&mut stream, 0x000A, &[]);
+        let offset = stream.len();
+        stream[position..position + 4].copy_from_slice(&(offset as u32).to_le_bytes());
+        stream.extend(bof(0x10));
+        let mut number = vec![0u8; 14];
+        number[..2].copy_from_slice(&65535u16.to_le_bytes());
+        number[2..4].copy_from_slice(&65535u16.to_le_bytes());
+        record(&mut stream, 0x0203, &number);
+        record(&mut stream, 0x000A, &[]);
+        assert!(preflight_biff(&stream, Control(None)).is_err());
+    }
+    #[test]
+    fn xlsx_relationship_coordinates_namespaces_entities_and_dates() {
+        let ws = sheet_xml(
+            "<x:row r='1'/><x:row r='100'><x:c r='B100' t='s'><x:v>0</x:v></x:c><x:c r='C100' s='1'><x:v>45292</x:v></x:c></x:row>",
+        );
+        let data = parse_xlsx(&workbook_xml(&ws, &[])).unwrap();
+        assert_eq!(data.sheets[0].name, "A &lt;");
+        assert_eq!(data.sheets[0].row_count, 100);
+        assert_eq!(data.sheets[0].cells.len(), 2);
+        assert_eq!(data.sheets[0].cells[&(99, 1)].text(), "&lt;é");
+        assert_eq!(data.sheets[0].cells[&(99, 2)].text(), "2024-01-01");
+        let csv = String::from_utf8(export_to_csv(&data).unwrap()).unwrap();
+        assert_eq!(csv.lines().count(), 100);
+        assert!(csv.ends_with(",&lt;é,2024-01-01\r\n"));
+    }
+    #[test]
+    fn xlsx_rejects_missing_parts_bad_indexes_coordinates_and_xml() {
+        for contents in [
+            "<x:row><x:c r='XFE1'><x:v>1</x:v></x:c></x:row>",
+            "<x:row><x:c t='s'><x:v>4</x:v></x:c></x:row>",
+            "<x:row r='1'><x:c r='A100'/></x:row>",
+            "<x:row>",
         ] {
-            let (ctx, _rx) = make_context();
-            let out_dir = dir.path().join(format!("out_xls_{ext}"));
-            fs::create_dir_all(&out_dir).unwrap();
-
-            let req = JobRequest {
-                id: JobId::new(),
-                operation: OperationId::Convert,
-                inputs: vec![xls_path.clone()],
-                output: OutputSpec {
-                    location: OutputLocation::Directory(out_dir),
-                    collision: CollisionPolicy::Fail,
-                    naming: OutputNaming::default(),
-                },
-                options: OperationOptions::Convert(ConvertOptions {
-                    format: fmt,
-                    quality: None,
-                }),
-            };
-
-            assert!(backend.supports(&req));
-            let res = backend.execute(req, ctx).await;
-            assert_eq!(res.status, JobStatus::Completed, "failed for {ext}");
-            assert_eq!(res.outputs.len(), 1);
-
-            let out_file = &res.outputs[0];
-            assert!(out_file.exists());
-            assert!(out_file.to_string_lossy().ends_with(&format!(".{ext}")));
-
-            // Source hash preserved
-            assert_eq!(blake3::hash(&fs::read(&xls_path).unwrap()), src_hash);
+            assert!(parse_xlsx(&workbook_xml(&sheet_xml(contents), &[])).is_err());
+        }
+        let ws = sheet_xml("");
+        assert!(parse_xlsx(&workbook_xml(&ws, &[("xl/_rels/book.xml.rels", &format!("<Relationships xmlns='{PACKAGE_NS}'><Relationship Id='second' Type='{REL_NS}/worksheet' Target='missing.xml'/></Relationships>"))])).is_err());
+        assert!(parse_xlsx(&workbook_xml(&ws, &[("xl/strings.xml", "<broken>")])).is_err());
+    }
+    #[test]
+    fn strings_whitespace_empty_records_and_large_identifiers_roundtrip() {
+        let source = b"\"  account  \",1e3,123456789012345678901234567890\r\n,,\r\n\"\"\r\n";
+        let data = parse_csv(source).unwrap();
+        assert_eq!(data.sheets[0].row_count, 3);
+        assert_eq!(data.sheets[0].cells[&(0, 0)].text(), "  account  ");
+        for reparsed in [
+            parse_xlsx(&export_to_xlsx(&data).unwrap()).unwrap(),
+            parse_ods(&export_to_ods(&data).unwrap()).unwrap(),
+            parse_csv(&export_to_csv(&data).unwrap()).unwrap(),
+            parse_tsv(&export_to_tsv(&data).unwrap()).unwrap(),
+        ] {
+            assert_eq!(reparsed.sheets[0].cells, data.sheets[0].cells);
+            assert_eq!(reparsed.sheets[0].row_count, 3);
         }
     }
-
-    #[tokio::test]
-    async fn test_cancellation_cleans_up() {
-        let dir = tempdir().unwrap();
-        let csv_path = dir.path().join("cancel.csv");
-        fs::write(&csv_path, b"A,B,C\n1,2,3\n").unwrap();
-
-        let backend = SpreadsheetBackend::new();
-        let (tx, _rx) = tokio::sync::mpsc::channel(100);
-        let cancel_token = CancellationToken::new();
-        cancel_token.cancel(); // Pre-cancelled
-        let ctx = JobContext::new(cancel_token, tx);
-
-        let req = JobRequest {
-            id: JobId::new(),
-            operation: OperationId::Convert,
-            inputs: vec![csv_path],
-            output: OutputSpec {
-                location: OutputLocation::Directory(dir.path().to_path_buf()),
-                collision: CollisionPolicy::Fail,
-                naming: OutputNaming::default(),
-            },
-            options: OperationOptions::Convert(ConvertOptions {
-                format: ConvertFormat::Pdf,
-                quality: None,
-            }),
-        };
-
-        let res = backend.execute(req, ctx).await;
-        assert_eq!(res.status, JobStatus::Cancelled);
-        assert!(res.outputs.is_empty());
+    #[test]
+    fn ods_preserves_large_repetitions_sparse_gaps_types_and_entities() {
+        let content = format!(
+            "<o:document-content xmlns:o='{OFFICE_NS}' xmlns:t='{TABLE_NS}' xmlns:x='{TEXT_NS}'><o:body><o:spreadsheet><t:table t:name='Data'><t:table-row t:number-rows-repeated='101'><t:table-cell t:number-columns-repeated='51'/><t:table-cell o:value-type='string'><x:p>&amp;lt;&#233;<x:s x:c='2'/>X</x:p></t:table-cell><t:table-cell o:value-type='date' o:date-value='2024-02-29'/></t:table-row></t:table></o:spreadsheet></o:body></o:document-content>"
+        );
+        let data = parse_ods(&archive(&[("content.xml", &content)])).unwrap();
+        let sheet = &data.sheets[0];
+        assert_eq!((sheet.row_count, sheet.column_count), (101, 53));
+        assert_eq!(sheet.cells.len(), 202);
+        assert_eq!(sheet.cells[&(100, 51)].text(), "&lt;é  X");
+        assert_eq!(
+            sheet.cells[&(100, 52)],
+            CellValue::Date("2024-02-29".into())
+        );
+        assert_eq!(parse_ods(&export_to_ods(&data).unwrap()).unwrap(), data);
     }
-
+    #[test]
+    fn quotas_fail_without_clamping_or_dense_allocation() {
+        let content = format!(
+            "<o:document-content xmlns:o='{OFFICE_NS}' xmlns:t='{TABLE_NS}'><o:body><o:spreadsheet><t:table t:name='S'><t:table-row t:number-rows-repeated='1048576'><t:table-cell t:number-columns-repeated='16384'/></t:table-row></t:table></o:spreadsheet></o:body></o:document-content>"
+        );
+        let data = parse_ods(&archive(&[("content.xml", &content)])).unwrap();
+        assert!(data.sheets[0].cells.is_empty());
+        assert_eq!(data.sheets[0].row_count, MAX_ROWS);
+        let oversized = content.replace("<t:table-cell t:number-columns-repeated='16384'/>", "<t:table-cell t:number-columns-repeated='16384' o:value-type='string' o:string-value='X'/>");
+        assert!(parse_ods(&archive(&[("content.xml", &oversized)])).is_err());
+        assert!(parse_xlsx(&vec![0u8; MAX_INPUT + 1]).is_err());
+        let mut budget = Budget::new(Control(None));
+        budget.text(MAX_TEXT).unwrap();
+        assert!(budget.text(1).is_err());
+    }
+    #[test]
+    fn unicode_long_cell_pdf_wraps_and_paginates_without_replacement() {
+        let value = "Éléonore 東京 € ".repeat(3000);
+        let data = parse_csv(format!("\"{value}\"\n").as_bytes()).unwrap();
+        let mut pdf = export_to_pdf(&data).unwrap();
+        let mut bytes = Vec::new();
+        pdf.save_to(&mut bytes).unwrap();
+        let loaded = Document::load_mem(&bytes).unwrap();
+        assert!(loaded.get_pages().len() > 1);
+        let text = loaded
+            .extract_text(&loaded.get_pages().keys().copied().collect::<Vec<_>>())
+            .unwrap();
+        assert!(text.contains("Éléonore"));
+        assert!(text.contains("東京"));
+        assert!(!text.contains('?'));
+    }
+    #[test]
+    fn cancellation_inside_processing_stops_before_publication() {
+        let token = CancellationToken::new();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        let context = JobContext::new(token.clone(), sender);
+        token.cancel();
+        assert!(matches!(
+            parse_delimited(b"A,B\n1,2\n", b',', Control(Some(&context))),
+            Err(JobError::Cancelled)
+        ));
+        assert!(matches!(
+            parse_xls_with(&genuine_xls(), Control(Some(&context))),
+            Err(JobError::Cancelled)
+        ));
+    }
     #[tokio::test]
-    async fn test_collision_auto_rename() {
-        let dir = tempdir().unwrap();
-        let csv_path = dir.path().join("data.csv");
-        fs::write(&csv_path, b"Col1,Col2\nVal1,Val2\n").unwrap();
-
-        let out_dir = dir.path().join("out_collision");
-        fs::create_dir_all(&out_dir).unwrap();
-        let existing = out_dir.join("data.xlsx");
-        fs::write(&existing, b"PREVIOUS_CONTENT").unwrap();
-
-        let backend = SpreadsheetBackend::new();
-        let (ctx, _rx) = make_context();
-
-        let req = JobRequest {
-            id: JobId::new(),
-            operation: OperationId::Convert,
-            inputs: vec![csv_path],
-            output: OutputSpec {
-                location: OutputLocation::Directory(out_dir),
-                collision: CollisionPolicy::AutoRename,
-                naming: OutputNaming::default(),
-            },
-            options: OperationOptions::Convert(ConvertOptions {
-                format: ConvertFormat::Xlsx,
-                quality: None,
-            }),
+    async fn genuine_xls_input_converts_to_every_supported_target_locally() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("legacy.xls");
+        let original = genuine_xls();
+        fs::write(&input, &original).unwrap();
+        for format in [
+            ConvertFormat::Xlsx,
+            ConvertFormat::Ods,
+            ConvertFormat::Csv,
+            ConvertFormat::Tsv,
+            ConvertFormat::Pdf,
+        ] {
+            let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+            let context = JobContext::new(CancellationToken::new(), sender);
+            let result = SpreadsheetBackend
+                .execute(
+                    JobRequest {
+                        id: JobId::new(),
+                        operation: OperationId::Convert,
+                        inputs: vec![input.clone()],
+                        output: OutputSpec {
+                            location: OutputLocation::SameDirectory,
+                            collision: CollisionPolicy::Fail,
+                            naming: OutputNaming::default(),
+                        },
+                        options: OperationOptions::Convert(ConvertOptions {
+                            format,
+                            quality: None,
+                        }),
+                    },
+                    context,
+                )
+                .await;
+            assert_eq!(result.status, JobStatus::Completed, "{:?}", result.errors);
+            if matches!(format, ConvertFormat::Csv | ConvertFormat::Tsv) {
+                let ext = if format == ConvertFormat::Csv {
+                    "csv"
+                } else {
+                    "tsv"
+                };
+                let first = dir.path().join(format!("legacy-First.{ext}"));
+                let second = dir.path().join(format!("legacy-Second.{ext}"));
+                assert_eq!(result.outputs, vec![first.clone(), second.clone()]);
+                let first = fs::read_to_string(first).unwrap();
+                assert!(first.contains("café"), "{first}");
+                assert!(first.contains("12") && first.contains("34"), "{first}");
+                assert!(first.contains("42"), "{first}");
+                let second = fs::read_to_string(second).unwrap();
+                assert!(second.contains("東京漢字"), "{second}");
+                assert!(!second.contains("café"), "{second}");
+            } else {
+                assert_eq!(result.outputs.len(), 1);
+            }
+        }
+        assert_eq!(fs::read(&input).unwrap(), original);
+    }
+    #[tokio::test]
+    async fn empty_worksheet_publishes_zero_record_delimited_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("book.ods");
+        let mut data = parse_csv(b"A,B\r\n1,2\r\n").unwrap();
+        data.sheets[0].name = "Filled".into();
+        data.sheets.push(WorksheetData::new("Blank".into()));
+        fs::write(&input, export_to_ods(&data).unwrap()).unwrap();
+        for (format, ext) in [(ConvertFormat::Csv, "csv"), (ConvertFormat::Tsv, "tsv")] {
+            let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+            let context = JobContext::new(CancellationToken::new(), sender);
+            let result = SpreadsheetBackend
+                .execute(
+                    JobRequest {
+                        id: JobId::new(),
+                        operation: OperationId::Convert,
+                        inputs: vec![input.clone()],
+                        output: OutputSpec {
+                            location: OutputLocation::SameDirectory,
+                            collision: CollisionPolicy::Fail,
+                            naming: OutputNaming::default(),
+                        },
+                        options: OperationOptions::Convert(ConvertOptions {
+                            format,
+                            quality: None,
+                        }),
+                    },
+                    context,
+                )
+                .await;
+            assert_eq!(result.status, JobStatus::Completed, "{:?}", result.errors);
+            let filled = dir.path().join(format!("book-Filled.{ext}"));
+            let blank = dir.path().join(format!("book-Blank.{ext}"));
+            assert_eq!(result.outputs, vec![filled.clone(), blank.clone()]);
+            let delimiter = if ext == "csv" { ',' } else { '\t' };
+            assert_eq!(
+                fs::read_to_string(filled).unwrap(),
+                format!("A{delimiter}B\r\n1{delimiter}2\r\n")
+            );
+            assert_eq!(fs::read(blank).unwrap(), b"");
+        }
+        // The semantic validator still rejects record-count drift and bad bytes.
+        let staged = dir.path().join("staged.csv");
+        fs::write(&staged, b"").unwrap();
+        let validator = DelimitedValidator {
+            delimiter: ',',
+            records: 0,
         };
-
-        let res = backend.execute(req, ctx).await;
-        assert_eq!(res.status, JobStatus::Completed);
-        assert_eq!(res.outputs.len(), 1);
-        let out_file = &res.outputs[0];
-        assert_ne!(out_file, &existing);
-        assert!(out_file.exists());
-        assert_eq!(fs::read(&existing).unwrap(), b"PREVIOUS_CONTENT");
+        assert!(validator.validate(&staged).is_ok());
+        let expect_one = DelimitedValidator {
+            delimiter: ',',
+            records: 1,
+        };
+        assert!(expect_one.validate(&staged).is_err());
+        fs::write(&staged, b"\xff\r\n").unwrap();
+        assert!(expect_one.validate(&staged).is_err());
+        fs::write(&staged, b"\"open\r\n").unwrap();
+        assert!(expect_one.validate(&staged).is_err());
+    }
+    #[test]
+    fn sheet_file_names_are_path_safe_and_unique() {
+        let names = ["a/b", "..", "A/B", "\0x", "  ", &"z".repeat(300)].map(String::from);
+        let out = sheet_file_names(&names);
+        assert_eq!(out[0], "a_b");
+        assert_eq!(out[1], "_");
+        assert_eq!(out[2], "A_B-2");
+        assert_eq!(out[3], "_x");
+        assert_eq!(out[4], "Sheet5");
+        assert_eq!(out[5].chars().count(), MAX_SHEET_FILE_NAME);
+        assert!(
+            out.iter()
+                .all(|n| !n.contains(['/', '\\', '\0']) && !n.contains(".."))
+        );
     }
 }

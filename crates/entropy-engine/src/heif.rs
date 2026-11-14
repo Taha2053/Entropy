@@ -1,392 +1,364 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Safe dynamic FFI integration with `libheif.so.1` for HEIC/HEIF encoding and decoding.
+//! Process-isolated HEIF/AVIF adapters. Native codecs never load into the GUI.
 
-use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_int, c_void};
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Read};
+use std::ops::Range;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::time::Duration;
 
-use entropy_core::jobs::JobError;
-use image::{DynamicImage, RgbaImage};
+use entropy_core::jobs::{CompressionMode, JobError};
+use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader};
+use tokio_util::sync::CancellationToken;
 
-#[repr(C)]
-struct HeifError {
-    code: c_int,
-    subcode: c_int,
-    message: *const c_char,
+use crate::bundle::{EngineBundle, EngineKind};
+use crate::image_backend::{MAX_ENCODED_IMAGE_BYTES, checked_image_bytes, image_limits};
+use crate::process::{ProcessRunner, ProcessSpec, private_tempdir};
+
+#[derive(Clone, Copy)]
+pub enum HeifFormat {
+    Heic,
+    Avif,
 }
 
-impl HeifError {
-    fn is_ok(&self) -> bool {
-        self.code == 0
+#[derive(Clone, Copy)]
+pub struct HeifEncoding {
+    pub format: HeifFormat,
+    pub compression: CompressionMode,
+}
+
+fn invalid(message: impl Into<String>) -> JobError {
+    JobError::ValidationFailed {
+        message: message.into(),
     }
 }
 
-impl std::fmt::Display for HeifError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.message.is_null() {
-            write!(f, "heif error code {}", self.code)
+fn io_error(error: std::io::Error) -> JobError {
+    JobError::EngineFailed {
+        message: error.to_string(),
+    }
+}
+
+fn check_cancelled(token: &CancellationToken) -> Result<(), JobError> {
+    if token.is_cancelled() {
+        Err(JobError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+pub fn is_heif_supported(bundle: &EngineBundle) -> bool {
+    bundle.get_path(EngineKind::HeifDecoder).is_some()
+        && bundle.get_path(EngineKind::HeifEncoder).is_some()
+}
+
+#[derive(Clone, Copy)]
+struct BmffBox {
+    kind: [u8; 4],
+    payload: usize,
+    end: usize,
+}
+
+// No recursive descent: only root -> meta -> iinf -> infe are needed.
+fn boxes(data: &[u8], region: Range<usize>) -> Result<Vec<BmffBox>, JobError> {
+    if region.start > region.end || region.end > data.len() {
+        return Err(invalid("invalid HEIF box region"));
+    }
+    let mut result = Vec::new();
+    let mut position = region.start;
+    while position < region.end {
+        if result.len() == 65_536 || region.end - position < 8 {
+            return Err(invalid("HEIF box count or header exceeds bounds"));
+        }
+        let header = &data[position..region.end];
+        let size = u32::from_be_bytes(header[..4].try_into().unwrap());
+        let (size, header_length) = match size {
+            0 => (region.end - position, 8),
+            1 if header.len() >= 16 => (
+                usize::try_from(u64::from_be_bytes(header[8..16].try_into().unwrap()))
+                    .map_err(|_| invalid("HEIF box size exceeds address space"))?,
+                16,
+            ),
+            1 => return Err(invalid("truncated HEIF extended box size")),
+            size => (size as usize, 8),
+        };
+        let end = position
+            .checked_add(size)
+            .filter(|end| size >= header_length && *end <= region.end)
+            .ok_or_else(|| invalid("HEIF box extends beyond its parent"))?;
+        result.push(BmffBox {
+            kind: header[4..8].try_into().unwrap(),
+            payload: position + header_length,
+            end,
+        });
+        position = end;
+    }
+    Ok(result)
+}
+
+fn unique_box(entries: &[BmffBox], kind: &[u8; 4]) -> Result<BmffBox, JobError> {
+    let mut matches = entries.iter().filter(|entry| &entry.kind == kind);
+    let first = matches
+        .next()
+        .copied()
+        .ok_or_else(|| invalid("missing required HEIF metadata box"))?;
+    if matches.next().is_some() {
+        return Err(invalid("ambiguous duplicate HEIF metadata box"));
+    }
+    Ok(first)
+}
+
+/// heif-convert decodes every visible top-level item, not necessarily the primary.
+/// Hide other items in the private copy without relocating payloads/references.
+fn select_primary_image(data: &mut [u8]) -> Result<(), JobError> {
+    let root = boxes(data, 0..data.len())?;
+    let meta = unique_box(&root, b"meta")?;
+    let header = &data[meta.payload..meta.end];
+    if header.len() < 4 || header[0] != 0 {
+        return Err(invalid("unsupported HEIF meta box version"));
+    }
+    let children = boxes(data, meta.payload + 4..meta.end)?;
+    // Bound every declared image/tile before the isolated native process can
+    // allocate a decoder canvas. Derived grids also carry an ispe property.
+    let properties = unique_box(&children, b"iprp")?;
+    let properties = boxes(data, properties.payload..properties.end)?;
+    let container = unique_box(&properties, b"ipco")?;
+    let properties = boxes(data, container.payload..container.end)?;
+    let mut spatial_extents = 0;
+    let mut declared_bytes = 0u64;
+    for property in properties
+        .iter()
+        .filter(|property| property.kind == *b"ispe")
+    {
+        let value = &data[property.payload..property.end];
+        if value.len() != 12 || value[..4] != [0; 4] {
+            return Err(invalid("invalid HEIF spatial extent property"));
+        }
+        let width = u32::from_be_bytes(value[4..8].try_into().unwrap());
+        let height = u32::from_be_bytes(value[8..12].try_into().unwrap());
+        declared_bytes = declared_bytes
+            .checked_add(checked_image_bytes(width, height, 4)?)
+            .filter(|bytes| *bytes <= crate::image_backend::MAX_ALLOC_BYTES)
+            .ok_or_else(|| invalid("HEIF aggregate image/tile extents exceed bounds"))?;
+        spatial_extents += 1;
+    }
+    if spatial_extents == 0 {
+        return Err(invalid("HEIF has no bounded image spatial extents"));
+    }
+    let primary = unique_box(&children, b"pitm")?;
+    let value = &data[primary.payload..primary.end];
+    let primary_id = match value {
+        [0, _, _, _, a, b, ..] => u32::from(u16::from_be_bytes([*a, *b])),
+        [1, _, _, _, a, b, c, d, ..] => u32::from_be_bytes([*a, *b, *c, *d]),
+        _ => return Err(invalid("invalid HEIF primary item box")),
+    };
+    let info = unique_box(&children, b"iinf")?;
+    let value = &data[info.payload..info.end];
+    let (count, offset) = match value {
+        [0, _, _, _, a, b, ..] => (u32::from(u16::from_be_bytes([*a, *b])), 6),
+        [1, _, _, _, a, b, c, d, ..] => (u32::from_be_bytes([*a, *b, *c, *d]), 8),
+        _ => return Err(invalid("unsupported HEIF item information version")),
+    };
+    if count == 0 || count > 65_536 {
+        return Err(invalid("HEIF item count exceeds bounds"));
+    }
+    let entries = boxes(data, info.payload + offset..info.end)?;
+    if entries.len() != count as usize {
+        return Err(invalid("HEIF item count does not match item information"));
+    }
+    let mut ids = HashSet::with_capacity(entries.len());
+    let mut found_primary = false;
+    for entry in entries {
+        if entry.kind != *b"infe" {
+            return Err(invalid("invalid HEIF item information entry"));
+        }
+        let value = &data[entry.payload..entry.end];
+        let id = match value {
+            [2, _, _, _, a, b, ..] => u32::from(u16::from_be_bytes([*a, *b])),
+            [3, _, _, _, a, b, c, d, ..] => u32::from_be_bytes([*a, *b, *c, *d]),
+            _ => return Err(invalid("unsupported HEIF item entry version")),
+        };
+        if !ids.insert(id) {
+            return Err(invalid("duplicate HEIF item identifier"));
+        }
+        if id == primary_id {
+            if value[3] & 1 != 0 {
+                return Err(invalid("HEIF primary image is hidden"));
+            }
+            found_primary = true;
         } else {
-            // SAFETY: Message is null-terminated C string from libheif.
-            let s = unsafe { CStr::from_ptr(self.message).to_string_lossy() };
-            write!(f, "{s}")
+            data[entry.payload + 3] |= 1;
         }
     }
-}
-
-const HEIF_COMPRESSION_HEVC: c_int = 1;
-const HEIF_COLORSPACE_RGB: c_int = 1;
-const HEIF_CHROMA_INTERLEAVED_RGBA: c_int = 11;
-const HEIF_CHANNEL_INTERLEAVED: c_int = 10;
-
-type HeifContext = c_void;
-type HeifImage = c_void;
-type HeifEncoder = c_void;
-type HeifImageHandle = c_void;
-
-struct LibHeif {
-    _handle: *mut c_void,
-    ctx_alloc: unsafe extern "C" fn() -> *mut HeifContext,
-    ctx_free: unsafe extern "C" fn(*mut HeifContext),
-    ctx_get_encoder_for_format:
-        unsafe extern "C" fn(*mut HeifContext, c_int, *mut *mut HeifEncoder) -> HeifError,
-    enc_set_lossy_quality: unsafe extern "C" fn(*mut HeifEncoder, c_int) -> HeifError,
-    enc_release: unsafe extern "C" fn(*mut HeifEncoder),
-    img_create: unsafe extern "C" fn(c_int, c_int, c_int, c_int, *mut *mut HeifImage) -> HeifError,
-    img_add_plane: unsafe extern "C" fn(*mut HeifImage, c_int, c_int, c_int, c_int) -> HeifError,
-    img_get_plane: unsafe extern "C" fn(*mut HeifImage, c_int, *mut c_int) -> *mut u8,
-    img_get_plane_ro: unsafe extern "C" fn(*const HeifImage, c_int, *mut c_int) -> *const u8,
-    ctx_encode_image: unsafe extern "C" fn(
-        *mut HeifContext,
-        *const HeifImage,
-        *mut HeifEncoder,
-        *const c_void,
-        *mut c_void,
-    ) -> HeifError,
-    ctx_write_to_file: unsafe extern "C" fn(*mut HeifContext, *const c_char) -> HeifError,
-    ctx_read_from_file:
-        unsafe extern "C" fn(*mut HeifContext, *const c_char, *const c_void) -> HeifError,
-    ctx_get_primary_image_handle:
-        unsafe extern "C" fn(*mut HeifContext, *mut *mut HeifImageHandle) -> HeifError,
-    decode_image: unsafe extern "C" fn(
-        *const HeifImageHandle,
-        *mut *mut HeifImage,
-        c_int,
-        c_int,
-        *const c_void,
-    ) -> HeifError,
-    handle_get_width: unsafe extern "C" fn(*const HeifImageHandle) -> c_int,
-    handle_get_height: unsafe extern "C" fn(*const HeifImageHandle) -> c_int,
-    handle_release: unsafe extern "C" fn(*mut HeifImageHandle),
-    img_release: unsafe extern "C" fn(*mut HeifImage),
-}
-
-// SAFETY: All libheif functions are thread-safe and re-entrant across contexts.
-unsafe impl Send for LibHeif {}
-unsafe impl Sync for LibHeif {}
-#[allow(clippy::missing_transmute_annotations)]
-static LIBHEIF: LazyLock<Option<LibHeif>> = LazyLock::new(|| {
-    // Attempt to load libheif.so.1 from standard search paths or private lib dirs
-    for name in ["libheif.so.1", "libheif.so"] {
-        let c_name = CString::new(name).ok()?;
-        // SAFETY: Loading dynamic library handle with RTLD_NOW.
-        let handle = unsafe { libc::dlopen(c_name.as_ptr(), libc::RTLD_NOW) };
-        if !handle.is_null() {
-            // SAFETY: Binding symbol addresses.
-            unsafe {
-                let load_sym = |sym: &[u8]| -> Option<*mut c_void> {
-                    let s = CString::new(sym).ok()?;
-                    let ptr = libc::dlsym(handle, s.as_ptr());
-                    if ptr.is_null() { None } else { Some(ptr) }
-                };
-
-                let ctx_alloc = std::mem::transmute(load_sym(b"heif_context_alloc")?);
-                let ctx_free = std::mem::transmute(load_sym(b"heif_context_free")?);
-                let ctx_get_encoder_for_format =
-                    std::mem::transmute(load_sym(b"heif_context_get_encoder_for_format")?);
-                let enc_set_lossy_quality =
-                    std::mem::transmute(load_sym(b"heif_encoder_set_lossy_quality")?);
-                let enc_release = std::mem::transmute(load_sym(b"heif_encoder_release")?);
-                let img_create = std::mem::transmute(load_sym(b"heif_image_create")?);
-                let img_add_plane = std::mem::transmute(load_sym(b"heif_image_add_plane")?);
-                let img_get_plane = std::mem::transmute(load_sym(b"heif_image_get_plane")?);
-                let img_get_plane_ro =
-                    std::mem::transmute(load_sym(b"heif_image_get_plane_readonly")?);
-                let ctx_encode_image = std::mem::transmute(load_sym(b"heif_context_encode_image")?);
-                let ctx_write_to_file =
-                    std::mem::transmute(load_sym(b"heif_context_write_to_file")?);
-                let ctx_read_from_file =
-                    std::mem::transmute(load_sym(b"heif_context_read_from_file")?);
-                let ctx_get_primary_image_handle =
-                    std::mem::transmute(load_sym(b"heif_context_get_primary_image_handle")?);
-                let decode_image = std::mem::transmute(load_sym(b"heif_decode_image")?);
-                let handle_get_width =
-                    std::mem::transmute(load_sym(b"heif_image_handle_get_width")?);
-                let handle_get_height =
-                    std::mem::transmute(load_sym(b"heif_image_handle_get_height")?);
-                let handle_release = std::mem::transmute(load_sym(b"heif_image_handle_release")?);
-                let img_release = std::mem::transmute(load_sym(b"heif_image_release")?);
-
-                return Some(LibHeif {
-                    _handle: handle,
-                    ctx_alloc,
-                    ctx_free,
-                    ctx_get_encoder_for_format,
-                    enc_set_lossy_quality,
-                    enc_release,
-                    img_create,
-                    img_add_plane,
-                    img_get_plane,
-                    img_get_plane_ro,
-                    ctx_encode_image,
-                    ctx_write_to_file,
-                    ctx_read_from_file,
-                    ctx_get_primary_image_handle,
-                    decode_image,
-                    handle_get_width,
-                    handle_get_height,
-                    handle_release,
-                    img_release,
-                });
-            }
-        }
+    if !found_primary {
+        return Err(invalid("HEIF primary item is absent from the item index"));
     }
-    None
-});
-
-fn get_libheif() -> Option<&'static LibHeif> {
-    LIBHEIF.as_ref()
-}
-
-/// Check whether libheif HEIC encode/decode support is available.
-pub fn is_heif_supported() -> bool {
-    get_libheif().is_some()
-}
-
-/// Encode RGBA pixel data to an HEIC image file with the requested quality.
-pub fn encode_heic_file(
-    rgba: &[u8],
-    width: u32,
-    height: u32,
-    quality: u8,
-    dest: &Path,
-) -> Result<(), JobError> {
-    let lib = get_libheif().ok_or_else(|| JobError::EngineFailed {
-        message: "libheif library not available for HEIC encoding".to_string(),
-    })?;
-
-    let path_str = dest.to_str().ok_or_else(|| JobError::EngineFailed {
-        message: "destination path is not valid UTF-8".to_string(),
-    })?;
-    let c_dest = CString::new(path_str).map_err(|e| JobError::EngineFailed {
-        message: format!("invalid destination path string: {e}"),
-    })?;
-
-    // SAFETY: Operating libheif context, encoder, and image structs safely under RAII boundaries.
-    unsafe {
-        let ctx = (lib.ctx_alloc)();
-        if ctx.is_null() {
-            return Err(JobError::EngineFailed {
-                message: "failed to allocate heif_context".to_string(),
-            });
-        }
-
-        let mut encoder: *mut HeifEncoder = std::ptr::null_mut();
-        let enc_err = (lib.ctx_get_encoder_for_format)(ctx, HEIF_COMPRESSION_HEVC, &mut encoder);
-        if !enc_err.is_ok() {
-            (lib.ctx_free)(ctx);
-            return Err(JobError::EngineFailed {
-                message: format!("HEIC encoder error: {enc_err}"),
-            });
-        }
-
-        (lib.enc_set_lossy_quality)(encoder, quality.clamp(1, 100) as c_int);
-
-        let mut img: *mut HeifImage = std::ptr::null_mut();
-        let img_err = (lib.img_create)(
-            width as c_int,
-            height as c_int,
-            HEIF_COLORSPACE_RGB,
-            HEIF_CHROMA_INTERLEAVED_RGBA,
-            &mut img,
-        );
-        if !img_err.is_ok() {
-            (lib.enc_release)(encoder);
-            (lib.ctx_free)(ctx);
-            return Err(JobError::EngineFailed {
-                message: format!("HEIC image creation error: {img_err}"),
-            });
-        }
-
-        let plane_err = (lib.img_add_plane)(
-            img,
-            HEIF_CHANNEL_INTERLEAVED,
-            width as c_int,
-            height as c_int,
-            8,
-        );
-        if !plane_err.is_ok() {
-            (lib.img_release)(img);
-            (lib.enc_release)(encoder);
-            (lib.ctx_free)(ctx);
-            return Err(JobError::EngineFailed {
-                message: format!("HEIC plane error: {plane_err}"),
-            });
-        }
-
-        let mut stride: c_int = 0;
-        let plane_ptr = (lib.img_get_plane)(img, HEIF_CHANNEL_INTERLEAVED, &mut stride);
-        if plane_ptr.is_null() {
-            (lib.img_release)(img);
-            (lib.enc_release)(encoder);
-            (lib.ctx_free)(ctx);
-            return Err(JobError::EngineFailed {
-                message: "HEIC plane pointer was null".to_string(),
-            });
-        }
-
-        let row_bytes = (width as usize) * 4;
-        let stride_usize = stride as usize;
-        for y in 0..(height as usize) {
-            let src_offset = y * row_bytes;
-            let dst_offset = y * stride_usize;
-            if src_offset + row_bytes <= rgba.len() {
-                std::ptr::copy_nonoverlapping(
-                    rgba.as_ptr().add(src_offset),
-                    plane_ptr.add(dst_offset),
-                    row_bytes,
-                );
-            }
-        }
-
-        let encode_err =
-            (lib.ctx_encode_image)(ctx, img, encoder, std::ptr::null(), std::ptr::null_mut());
-        if !encode_err.is_ok() {
-            (lib.img_release)(img);
-            (lib.enc_release)(encoder);
-            (lib.ctx_free)(ctx);
-            return Err(JobError::EngineFailed {
-                message: format!("HEIC encode error: {encode_err}"),
-            });
-        }
-
-        let write_err = (lib.ctx_write_to_file)(ctx, c_dest.as_ptr());
-        (lib.img_release)(img);
-        (lib.enc_release)(encoder);
-        (lib.ctx_free)(ctx);
-
-        if !write_err.is_ok() {
-            return Err(JobError::EngineFailed {
-                message: format!("HEIC write error: {write_err}"),
-            });
-        }
-    }
-
     Ok(())
 }
 
-/// Decode an HEIC/HEIF file into a standard [`DynamicImage`].
-pub fn decode_heic_file(path: &Path) -> Result<DynamicImage, JobError> {
-    let lib = get_libheif().ok_or_else(|| JobError::EngineFailed {
-        message: "libheif library not available for HEIC decoding".to_string(),
-    })?;
-
-    let path_str = path.to_str().ok_or_else(|| JobError::EngineFailed {
-        message: "HEIC input path is not valid UTF-8".to_string(),
-    })?;
-    let c_path = CString::new(path_str).map_err(|e| JobError::EngineFailed {
-        message: format!("invalid input path string: {e}"),
-    })?;
-
-    // SAFETY: Invoking libheif decode functions and reading pixel buffers into owned Rust memory.
-    unsafe {
-        let ctx = (lib.ctx_alloc)();
-        if ctx.is_null() {
-            return Err(JobError::EngineFailed {
-                message: "failed to allocate heif_context for decoding".to_string(),
-            });
-        }
-
-        let read_err = (lib.ctx_read_from_file)(ctx, c_path.as_ptr(), std::ptr::null());
-        if !read_err.is_ok() {
-            (lib.ctx_free)(ctx);
-            return Err(JobError::EngineFailed {
-                message: format!("failed to read HEIC file: {read_err}"),
-            });
-        }
-
-        let mut handle: *mut HeifImageHandle = std::ptr::null_mut();
-        let handle_err = (lib.ctx_get_primary_image_handle)(ctx, &mut handle);
-        if !handle_err.is_ok() {
-            (lib.ctx_free)(ctx);
-            return Err(JobError::EngineFailed {
-                message: format!("failed to get HEIC primary handle: {handle_err}"),
-            });
-        }
-
-        let width = (lib.handle_get_width)(handle);
-        let height = (lib.handle_get_height)(handle);
-        if width <= 0 || height <= 0 {
-            (lib.handle_release)(handle);
-            (lib.ctx_free)(ctx);
-            return Err(JobError::ValidationFailed {
-                message: format!("HEIC image has invalid dimensions: {width}x{height}"),
-            });
-        }
-
-        let mut img: *mut HeifImage = std::ptr::null_mut();
-        let decode_err = (lib.decode_image)(
-            handle,
-            &mut img,
-            HEIF_COLORSPACE_RGB,
-            HEIF_CHROMA_INTERLEAVED_RGBA,
-            std::ptr::null(),
-        );
-        (lib.handle_release)(handle);
-
-        if !decode_err.is_ok() {
-            (lib.ctx_free)(ctx);
-            return Err(JobError::EngineFailed {
-                message: format!("failed to decode HEIC pixels: {decode_err}"),
-            });
-        }
-
-        let mut stride: c_int = 0;
-        let plane_ptr = (lib.img_get_plane_ro)(img, HEIF_CHANNEL_INTERLEAVED, &mut stride);
-        if plane_ptr.is_null() {
-            (lib.img_release)(img);
-            (lib.ctx_free)(ctx);
-            return Err(JobError::EngineFailed {
-                message: "HEIC plane pointer was null during decode".to_string(),
-            });
-        }
-
-        let width_u32 = width as u32;
-        let height_u32 = height as u32;
-        let mut rgba_buffer = vec![0u8; (width_u32 as usize) * (height_u32 as usize) * 4];
-        let row_bytes = (width_u32 as usize) * 4;
-        let stride_usize = stride as usize;
-
-        for y in 0..(height_u32 as usize) {
-            let dst_offset = y * row_bytes;
-            let src_offset = y * stride_usize;
-            std::ptr::copy_nonoverlapping(
-                plane_ptr.add(src_offset),
-                rgba_buffer.as_mut_ptr().add(dst_offset),
-                row_bytes,
-            );
-        }
-
-        (lib.img_release)(img);
-        (lib.ctx_free)(ctx);
-
-        let rgba_image =
-            RgbaImage::from_raw(width_u32, height_u32, rgba_buffer).ok_or_else(|| {
-                JobError::EngineFailed {
-                    message: "failed to construct RgbaImage from decoded HEIC buffer".to_string(),
-                }
-            })?;
-
-        Ok(DynamicImage::ImageRgba8(rgba_image))
+fn private_file(path: &Path) -> Result<File, JobError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    options.open(path).map_err(io_error)
+}
+
+pub fn decode_heic_file(
+    runner: &ProcessRunner,
+    path: &Path,
+    cancellation: &CancellationToken,
+) -> Result<DynamicImage, JobError> {
+    check_cancelled(cancellation)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path).map_err(io_error)?;
+    let metadata = file.metadata().map_err(io_error)?;
+    if !metadata.is_file() || metadata.len() > MAX_ENCODED_IMAGE_BYTES {
+        return Err(invalid(
+            "HEIF input must be a regular file within the encoded size limit",
+        ));
+    }
+    let mut data = Vec::new();
+    (&mut file)
+        .take(MAX_ENCODED_IMAGE_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(io_error)?;
+    if data.len() as u64 != metadata.len()
+        || data.len() as u64 > MAX_ENCODED_IMAGE_BYTES
+        || file.metadata().map_err(io_error)?.modified().ok() != metadata.modified().ok()
+    {
+        return Err(invalid("HEIF input changed during staging"));
+    }
+    check_cancelled(cancellation)?;
+    select_primary_image(&mut data)?;
+    let temp = private_tempdir("entropy-heif-").map_err(io_error)?;
+    let input = temp.path().join("input.heif");
+    {
+        use std::io::Write;
+        private_file(&input)?.write_all(&data).map_err(io_error)?;
+    }
+    drop(data);
+    let png = temp.path().join("primary.png");
+    let spec = ProcessSpec::new(
+        EngineKind::HeifDecoder,
+        [
+            OsString::from("--quiet"),
+            OsString::from("--strict"),
+            input.into_os_string(),
+            png.as_os_str().to_owned(),
+        ],
+    )
+    .wall_timeout(Duration::from_secs(90))
+    .output_file_limit(MAX_ENCODED_IMAGE_BYTES);
+    runner
+        .run_blocking(spec, cancellation.clone(), None)
+        .map_err(JobError::from)?;
+    check_cancelled(cancellation)?;
+    // Exactly one known output. Never guess among a collection's PNG files.
+    let file = File::open(&png).map_err(io_error)?;
+    let metadata = file.metadata().map_err(io_error)?;
+    if !metadata.is_file() || metadata.len() > MAX_ENCODED_IMAGE_BYTES {
+        return Err(invalid("HEIF interchange PNG exceeds encoded bounds"));
+    }
+    let mut reader = ImageReader::with_format(BufReader::new(file), ImageFormat::Png);
+    reader.limits(image_limits());
+    let decoder = reader
+        .into_decoder()
+        .map_err(|error| invalid(error.to_string()))?;
+    let (width, height) = decoder.dimensions();
+    checked_image_bytes(
+        width,
+        height,
+        u64::from(decoder.color_type().bytes_per_pixel()).max(4),
+    )?;
+    let image = DynamicImage::from_decoder(decoder).map_err(|error| invalid(error.to_string()))?;
+    check_cancelled(cancellation)?;
+    // heif-convert already applies HEIF transformations; do not apply EXIF twice.
+    Ok(image)
+}
+
+pub fn encode_heic_file(
+    runner: &ProcessRunner,
+    encoding: HeifEncoding,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    destination: &Path,
+    cancellation: &CancellationToken,
+) -> Result<(), JobError> {
+    check_cancelled(cancellation)?;
+    if rgba.len() as u64 != checked_image_bytes(width, height, 4)? {
+        return Err(invalid("HEIF RGBA buffer size mismatch"));
+    }
+    let temp = private_tempdir("entropy-heif-").map_err(io_error)?;
+    let png = temp.path().join("input.png");
+    image::codecs::png::PngEncoder::new(private_file(&png)?)
+        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|error| invalid(error.to_string()))?;
+    check_cancelled(cancellation)?;
+    // Pin the reviewed plugin and its documented threading parameters. The
+    // x265 passthrough prefix is documented by heif-enc 1.17.6; AOM exposes
+    // "threads" and "lossless-alpha" as libheif encoder parameters.
+    let mut args: Vec<OsString> = match encoding.format {
+        HeifFormat::Avif => [
+            "-A",
+            "-e",
+            "aom",
+            "-p",
+            "threads=2",
+            "-p",
+            "lossless-alpha=true",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect(),
+        HeifFormat::Heic => [
+            "-e",
+            "x265",
+            "-p",
+            "x265:pools=2",
+            "-p",
+            "x265:frame-threads=1",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect(),
+    };
+    match encoding.compression {
+        CompressionMode::Lossless => args.extend([
+            OsString::from("-L"),
+            OsString::from("-p"),
+            OsString::from("chroma=444"),
+            OsString::from("--matrix_coefficients=0"),
+        ]),
+        CompressionMode::Lossy { quality } if (1..=100).contains(&quality) => {
+            args.extend([OsString::from("-q"), OsString::from(quality.to_string())]);
+        }
+        CompressionMode::Lossy { .. } => {
+            return Err(invalid("HEIF quality must be between 1 and 100"));
+        }
+    }
+    args.extend([
+        OsString::from("-o"),
+        destination.as_os_str().to_owned(),
+        png.into_os_string(),
+    ]);
+    let spec = ProcessSpec::new(EngineKind::HeifEncoder, args)
+        .wall_timeout(Duration::from_secs(90))
+        .output_file_limit(MAX_ENCODED_IMAGE_BYTES);
+    runner
+        .run_blocking(spec, cancellation.clone(), None)
+        .map_err(JobError::from)?;
+    check_cancelled(cancellation)
 }

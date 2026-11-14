@@ -13,7 +13,7 @@ use std::sync::Once;
 use std::time::Duration;
 
 use entropy_core::capabilities::{
-    Capability, FileManagementAction, LossClass, OperationId, WheelAction, WheelCategory, WheelItem,
+    FileManagementAction, LossClass, OperationId, WheelAction, WheelCategory, WheelItem,
 };
 use entropy_core::config::{HexColor, WheelMode};
 use entropy_core::jobs::ConvertFormat;
@@ -101,7 +101,7 @@ pub enum HitZone {
 /// `point` is relative to the wheel centre (positive-x right,
 /// positive-y down in screen coordinates). `outer_radius` and
 /// `inner_radius` define the ring boundaries. `wedge_count` is the
-/// number of displayed wedges (1..=9).
+/// number of displayed wedges (1..=MAX_WEDGES).
 ///
 /// Wedges are laid out starting from −π/2 (top of screen), proceeding
 /// clockwise. Each wedge spans `TAU / wedge_count` radians.
@@ -111,7 +111,16 @@ pub fn hit_test(
     inner_radius: f64,
     wedge_count: usize,
 ) -> HitZone {
-    if wedge_count == 0 {
+    if wedge_count == 0
+        || wedge_count > MAX_WEDGES
+        || !point.0.is_finite()
+        || !point.1.is_finite()
+        || !outer_radius.is_finite()
+        || !inner_radius.is_finite()
+        || outer_radius <= 0.0
+        || inner_radius < 0.0
+        || inner_radius >= outer_radius
+    {
         return HitZone::Outside;
     }
     let (x, y) = point;
@@ -155,7 +164,6 @@ pub fn hit_test(
 #[derive(Clone)]
 enum WheelEntry {
     Item(WheelItem),
-    Action(Capability),
     MoreActions,
 }
 
@@ -163,7 +171,6 @@ impl WheelEntry {
     fn label(&self) -> &str {
         match self {
             Self::Item(item) => item.label,
-            Self::Action(cap) => cap.label,
             Self::MoreActions => "More actions",
         }
     }
@@ -177,19 +184,9 @@ impl WheelEntry {
         }
     }
 
-    #[allow(dead_code)]
-    fn loss(&self) -> LossClass {
-        match self {
-            Self::Item(item) => item.loss,
-            Self::Action(cap) => cap.loss,
-            Self::MoreActions => LossClass::Lossless,
-        }
-    }
-
     fn action(&self) -> Option<WheelAction> {
         match self {
             Self::Item(item) => Some(item.action),
-            Self::Action(cap) => Some(WheelAction::Tool(cap.operation)),
             Self::MoreActions => Some(WheelAction::More),
         }
     }
@@ -204,20 +201,11 @@ impl WheelEntry {
                 };
                 format!("{} ({}) - {}", item.label, loss, item.description)
             }
-            Self::Action(cap) => {
-                let loss = match cap.loss {
-                    LossClass::Lossless => "lossless",
-                    LossClass::Lossy => "lossy",
-                    LossClass::Configurable => "configurable quality",
-                };
-                format!("{} ({})", cap.label, loss)
-            }
             Self::MoreActions => "Show additional operations".to_string(),
         }
     }
 }
 
-type ActivateCallback = Box<dyn Fn(OperationId)>;
 type ActionActivateCallback = Box<dyn Fn(WheelAction)>;
 
 // ── Internal state ──────────────────────────────────────────────────
@@ -264,8 +252,6 @@ struct WheelInner {
     select_tick: RefCell<Option<gtk::TickCallbackId>>,
     /// Whether the pointer button is currently held (hold mode).
     pointer_held: Cell<bool>,
-    /// Activation callback.
-    on_activate: RefCell<Option<ActivateCallback>>,
     /// Current dark-mode state for palette selection.
     is_dark: Cell<bool>,
     /// User-selected accent used for the active wedge and focus ring.
@@ -403,7 +389,6 @@ impl RadialWheel {
             open_tick: RefCell::new(None),
             select_tick: RefCell::new(None),
             pointer_held: Cell::new(false),
-            on_activate: RefCell::new(None),
             is_dark: Cell::new(false),
             accent: Cell::new((0.192, 0.341, 0.835)), // #3157D5
             focus_visible: Cell::new(false),
@@ -466,7 +451,9 @@ impl RadialWheel {
                     HitZone::Center | HitZone::Outside => set_selected(&inner, None),
                 }
             });
-            area.add_controller(motion);
+            // The `content` Fixed overlays `area` and wins picking, so pointer
+            // controllers live on the shared Overlay parent to see every event.
+            inner.root.add_controller(motion);
         }
 
         {
@@ -485,11 +472,10 @@ impl RadialWheel {
                 let count = inner.entries.borrow().len();
                 match hit_test((x - cx, y - cy), outer, dead, count) {
                     HitZone::Wedge(idx) => commit_selection(&inner, Some(idx)),
-                    HitZone::Center => cancel_wheel(&inner),
-                    HitZone::Outside => {}
+                    HitZone::Center | HitZone::Outside => cancel_wheel(&inner),
                 }
             });
-            area.add_controller(click);
+            inner.root.add_controller(click);
         }
 
         {
@@ -580,14 +566,6 @@ impl RadialWheel {
         &self.inner.root
     }
 
-    /// Replace displayed actions, preserving an explicit overflow page if needed.
-    pub fn set_actions(&self, actions: Vec<Capability>) {
-        install_entries(
-            &self.inner,
-            actions.into_iter().map(WheelEntry::Action).collect(),
-        );
-    }
-
     /// Open the wheel in the given interaction mode.
     pub fn open(&self, mode: WheelMode) {
         self.inner.mode.set(mode);
@@ -607,28 +585,6 @@ impl RadialWheel {
         cancel_wheel(&self.inner);
     }
 
-    /// Commit the highlighted action when a hold-mode activation is released.
-    /// Releasing with no highlighted wedge cancels.
-    pub fn release_hold(&self) {
-        if self.inner.mode.get() == WheelMode::Hold && self.is_open() {
-            commit_selection(&self.inner, self.inner.selected.get());
-        }
-    }
-
-    /// Whether the wheel is currently visible (opening or fully open).
-    pub fn is_open(&self) -> bool {
-        matches!(
-            self.inner.state.get(),
-            WheelState::Open | WheelState::Opening
-        )
-    }
-
-    /// Register a callback invoked when the user confirms a tool action.
-    /// The synthetic overflow wedge expands in place and is never emitted.
-    #[allow(dead_code)]
-    pub fn connect_activate(&self, f: impl Fn(OperationId) + 'static) {
-        *self.inner.on_activate.borrow_mut() = Some(Box::new(f));
-    }
     /// Set category and contextual wheel items. The first item is the
     /// file-kind-specific quick action selected by default.
     pub fn set_wheel_items(&self, category: WheelCategory, items: Vec<WheelItem>) {
@@ -638,28 +594,20 @@ impl RadialWheel {
         self.inner.category.set(category);
         install_entries(
             &self.inner,
-            items.into_iter().map(WheelEntry::Item).collect(),
+            items
+                .into_iter()
+                .filter(|item| match item.action {
+                    WheelAction::FileAction(FileManagementAction::Share) => {
+                        crate::file_actions::share_available()
+                    }
+                    WheelAction::FileAction(FileManagementAction::Terminal) => {
+                        crate::file_actions::terminal_available()
+                    }
+                    _ => true,
+                })
+                .map(WheelEntry::Item)
+                .collect(),
         );
-    }
-
-    /// Return the active wheel category.
-    #[allow(dead_code)]
-    pub fn category(&self) -> WheelCategory {
-        self.inner.category.get()
-    }
-
-    /// Update category without changing items.
-    #[allow(dead_code)]
-    pub fn set_category(&self, category: WheelCategory) {
-        if self.inner.category.get() != category {
-            if self.inner.state.get() == WheelState::Open {
-                crate::sound::play_wheel_switch_sound();
-            }
-            self.inner.category.set(category);
-            update_hub(&self.inner);
-            rebuild_entry_widgets(&self.inner);
-            self.inner.area.queue_draw();
-        }
     }
 
     /// Apply persisted size, opacity, animation, and accent preferences.
@@ -742,6 +690,9 @@ impl RadialWheel {
 
     /// Retrieve the action at coordinates (x, y). Returns `None` if dropped outside/center.
     pub fn get_action_at(&self, x: f64, y: f64) -> Option<WheelAction> {
+        if !is_interactable(&self.inner) {
+            return None;
+        }
         let (cx, cy) = widget_center(&self.inner);
         let (outer, dead) = effective_radii(&self.inner);
         let count = self.inner.entries.borrow().len();
@@ -851,6 +802,9 @@ fn operation_icon_name(operation: OperationId) -> &'static str {
 
 fn file_action_icon_name(action: FileManagementAction) -> &'static str {
     match action {
+        FileManagementAction::Share => "entropy-share-symbolic",
+        FileManagementAction::Float => "entropy-shelf-symbolic",
+        FileManagementAction::Terminal => "entropy-terminal-symbolic",
         FileManagementAction::Copy => "entropy-copy-symbolic",
         FileManagementAction::Move => "entropy-move-symbolic",
         FileManagementAction::Duplicate => "entropy-duplicate-symbolic",
@@ -1080,15 +1034,10 @@ fn commit_selection(inner: &Rc<WheelInner>, idx: Option<usize>) {
     }
 
     close_wheel_internal(inner);
-    if let Some(action) = action {
-        if let Some(callback) = inner.on_action_activate.borrow().as_ref() {
-            callback(action);
-        }
-        if let WheelAction::Tool(operation) = action
-            && let Some(callback) = inner.on_activate.borrow().as_ref()
-        {
-            callback(operation);
-        }
+    if let Some(action) = action
+        && let Some(callback) = inner.on_action_activate.borrow().as_ref()
+    {
+        callback(action);
     }
 }
 
@@ -1232,8 +1181,7 @@ fn draw_wheel(inner: &WheelInner, cr: &gtk::cairo::Context, _width: f64, _height
     let accent = inner.accent.get();
 
     let (cx, cy) = widget_center(inner);
-    let diameter = (inner.wheel_size.get() as f64).min(MAX_DIAMETER);
-    let full_outer = (diameter * RING_DIAMETER_RATIO) / 2.0;
+    let (full_outer, _) = effective_radii(inner);
     // Scale the outer radius by animation progress so the wheel
     // expands/contracts smoothly.
     let outer = full_outer * progress;
@@ -1336,6 +1284,47 @@ fn draw_wheel(inner: &WheelInner, cr: &gtk::cairo::Context, _width: f64, _height
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padded_root_coordinates_match_actual_wedge_geometry() {
+        use crate::desktop_trigger::state_machine::Point;
+        use crate::desktop_trigger::trigger::wheel_local_point_with_offset;
+
+        let anchor = Point::new(500, 400);
+        for size in [240, 280, 360, 440] {
+            let center = (
+                f64::from(size) / 2.0,
+                WHEEL_TOP_PADDING + f64::from(size) / 2.0,
+            );
+            let outer = f64::from(size) * RING_DIAMETER_RATIO / 2.0;
+            let dead = outer * DEAD_ZONE_FRACTION;
+            let zone_at = |point, count| {
+                let local = wheel_local_point_with_offset(anchor, point, size, WHEEL_TOP_PADDING);
+                hit_test((local.0 - center.0, local.1 - center.1), outer, dead, count)
+            };
+            assert_eq!(zone_at(anchor, 4), HitZone::Center);
+            assert_eq!(zone_at(Point::new(500, 330), 4), HitZone::Wedge(0));
+            assert_eq!(zone_at(Point::new(500, 330), 0), HitZone::Outside);
+            let outside = Point::new(500 + outer.ceil() as i32, 400);
+            assert_eq!(zone_at(outside, 4), HitZone::Outside);
+        }
+        let outer = 360.0 * RING_DIAMETER_RATIO / 2.0;
+        assert_eq!(
+            hit_test((160.0, 0.0), outer, outer * DEAD_ZONE_FRACTION, 4),
+            HitZone::Outside
+        );
+    }
+
+    #[test]
+    fn non_finite_or_invalid_geometry_cannot_choose_an_action() {
+        assert_eq!(hit_test((f64::NAN, 0.0), 100.0, 20.0, 4), HitZone::Outside);
+        assert_eq!(
+            hit_test((0.0, f64::INFINITY), 100.0, 20.0, 4),
+            HitZone::Outside
+        );
+        assert_eq!(hit_test((50.0, 0.0), f64::NAN, 20.0, 4), HitZone::Outside);
+        assert_eq!(hit_test((50.0, 0.0), 20.0, 100.0, 4), HitZone::Outside);
+    }
 
     // ── Deterministic pure hit-test boundary tests ──────────────
 

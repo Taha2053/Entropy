@@ -74,13 +74,22 @@ impl OperationId {
 /// Whether an operation can lose information.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LossClass {
-    /// Output is provably identical in content (e.g. lossless repack).
+    /// Successful output preserves the operation's content (not byte identity).
     Lossless,
-    /// Output may discard data (e.g. lossy compress, trim, crop).
+    /// Output may discard content, precision, structure, timing, or metadata.
     Lossy,
-    /// Loss depends on user-chosen options (e.g. convert to JPEG is lossy,
-    /// convert to PNG is lossless).
+    /// Both preserving and destructive modes exist; the chosen options decide.
     Configurable,
+}
+
+impl LossClass {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Lossy, _) | (_, Self::Lossy) => Self::Lossy,
+            (Self::Configurable, _) | (_, Self::Configurable) => Self::Configurable,
+            _ => Self::Lossless,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -150,13 +159,16 @@ pub enum WheelAction {
 /// File management actions (Alt + Drag).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FileManagementAction {
+    Share,
+    Float,
     Copy,
     Move,
-    Duplicate,
     CopyPath,
+    Terminal,
     Inspect,
-    FindDuplicates,
     Rename,
+    Duplicate,
+    FindDuplicates,
 }
 
 /// An individual item / wedge on any of the three radial wheels.
@@ -221,7 +233,7 @@ fn image_capabilities() -> Vec<Capability> {
             operation: OperationId::Rotate,
             label: "Rotate",
             icon: "object-rotate-right-symbolic",
-            loss: LossClass::Lossless,
+            loss: LossClass::Lossy,
         },
         Capability {
             operation: OperationId::RemoveMetadata,
@@ -256,7 +268,7 @@ fn video_capabilities() -> Vec<Capability> {
             operation: OperationId::Compress,
             label: "Compress",
             icon: "edit-cut-symbolic",
-            loss: LossClass::Lossy,
+            loss: LossClass::Configurable,
         },
         Capability {
             operation: OperationId::Trim,
@@ -268,7 +280,7 @@ fn video_capabilities() -> Vec<Capability> {
             operation: OperationId::ExtractAudio,
             label: "Extract Audio",
             icon: "audio-x-generic-symbolic",
-            loss: LossClass::Lossless,
+            loss: LossClass::Lossy,
         },
         Capability {
             operation: OperationId::ExtractFrames,
@@ -309,7 +321,7 @@ fn audio_capabilities() -> Vec<Capability> {
             operation: OperationId::Compress,
             label: "Compress",
             icon: "edit-cut-symbolic",
-            loss: LossClass::Lossy,
+            loss: LossClass::Configurable,
         },
         Capability {
             operation: OperationId::ChangeBitrate,
@@ -346,6 +358,18 @@ fn audio_capabilities() -> Vec<Capability> {
 
 fn pdf_capabilities() -> Vec<Capability> {
     vec![
+        Capability {
+            operation: OperationId::Convert,
+            label: "Convert",
+            icon: "document-save-as-symbolic",
+            loss: LossClass::Lossy,
+        },
+        Capability {
+            operation: OperationId::Rotate,
+            label: "Rotate Pages",
+            icon: "object-rotate-right-symbolic",
+            loss: LossClass::Lossless,
+        },
         Capability {
             operation: OperationId::Compress,
             label: "Compress",
@@ -402,7 +426,7 @@ fn document_capabilities() -> Vec<Capability> {
             operation: OperationId::Convert,
             label: "Convert",
             icon: "document-save-as-symbolic",
-            loss: LossClass::Lossless,
+            loss: LossClass::Lossy,
         },
         Capability {
             operation: OperationId::Inspect,
@@ -425,7 +449,7 @@ fn slide_capabilities() -> Vec<Capability> {
             operation: OperationId::Convert,
             label: "Convert",
             icon: "document-save-as-symbolic",
-            loss: LossClass::Lossless,
+            loss: LossClass::Lossy,
         },
         Capability {
             operation: OperationId::Inspect,
@@ -448,7 +472,7 @@ fn spreadsheet_capabilities() -> Vec<Capability> {
             operation: OperationId::Convert,
             label: "Convert",
             icon: "document-save-as-symbolic",
-            loss: LossClass::Lossless,
+            loss: LossClass::Lossy,
         },
         Capability {
             operation: OperationId::Inspect,
@@ -471,7 +495,7 @@ fn subtitle_capabilities() -> Vec<Capability> {
             operation: OperationId::Convert,
             label: "Convert",
             icon: "document-save-as-symbolic",
-            loss: LossClass::Lossless,
+            loss: LossClass::Lossy,
         },
         Capability {
             operation: OperationId::Inspect,
@@ -546,7 +570,7 @@ fn directory_capabilities() -> Vec<Capability> {
 
 /// Return the full set of capabilities for a single detected file.
 pub fn capabilities_for_file(file: &DetectedFile) -> Vec<Capability> {
-    match file.kind {
+    let mut capabilities = match file.kind {
         FileKind::Image => image_capabilities(),
         FileKind::Video => video_capabilities(),
         FileKind::Audio => audio_capabilities(),
@@ -558,7 +582,25 @@ pub fn capabilities_for_file(file: &DetectedFile) -> Vec<Capability> {
         FileKind::Archive => archive_capabilities(),
         FileKind::Directory => directory_capabilities(),
         FileKind::Unknown => Vec::new(),
+    };
+    if file.kind == FileKind::Image && file.mime == "image/svg+xml" {
+        // SVG is input-only: no SVG writer exists, so only conversions apply.
+        capabilities.retain(|cap| {
+            matches!(
+                cap.operation,
+                OperationId::Convert | OperationId::Inspect | OperationId::Rename
+            )
+        });
     }
+    if file.kind == FileKind::Image
+        && file.mime == "image/jpeg"
+        && let Some(rotate) = capabilities
+            .iter_mut()
+            .find(|cap| cap.operation == OperationId::Rotate)
+    {
+        rotate.loss = LossClass::Lossless;
+    }
+    capabilities
 }
 
 /// Compute the exact intersection of capabilities across all selected files.
@@ -577,7 +619,14 @@ pub fn common_capabilities(files: &[DetectedFile]) -> Vec<Capability> {
     for file in &files[1..] {
         let other = capabilities_for_file(file);
         // Retain only those operations also present in `other`.
-        common.retain(|cap| other.iter().any(|o| o.operation == cap.operation));
+        common.retain_mut(|cap| {
+            if let Some(matching) = other.iter().find(|other| other.operation == cap.operation) {
+                cap.loss = cap.loss.combine(matching.loss);
+                true
+            } else {
+                false
+            }
+        });
     }
 
     common
@@ -590,13 +639,39 @@ pub fn common_capabilities(files: &[DetectedFile]) -> Vec<Capability> {
 /// Displays target output formats supported for the dragged files.
 pub fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
     if files.is_empty() {
-        return vec![
+        return Vec::new();
+    }
+    if files.len() > 1 {
+        let mut common = conversion_wheel_items(&files[..1]);
+        for file in &files[1..] {
+            let other = conversion_wheel_items(std::slice::from_ref(file));
+            common.retain_mut(|item| {
+                if let Some(matching) = other.iter().find(|other| other.action == item.action) {
+                    item.loss = item.loss.combine(matching.loss);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        return common;
+    }
+
+    let mut items = match files[0].kind {
+        FileKind::Image => vec![
             WheelItem {
                 action: WheelAction::Convert(ConvertFormat::WebP),
                 label: "WebP",
                 icon: "image-x-generic-symbolic",
                 loss: LossClass::Configurable,
                 description: "Convert to WebP image",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Jpeg),
+                label: "JPG",
+                icon: "image-x-generic-symbolic",
+                loss: LossClass::Lossy,
+                description: "Convert to standard JPEG",
             },
             WheelItem {
                 action: WheelAction::Convert(ConvertFormat::Png),
@@ -606,11 +681,18 @@ pub fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
                 description: "Convert to lossless PNG",
             },
             WheelItem {
-                action: WheelAction::Convert(ConvertFormat::Jpeg),
-                label: "JPEG",
+                action: WheelAction::Convert(ConvertFormat::Heic),
+                label: "HEIC",
                 icon: "image-x-generic-symbolic",
                 loss: LossClass::Lossy,
-                description: "Convert to JPEG",
+                description: "Convert to high-efficiency HEIC",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Tiff),
+                label: "TIFF",
+                icon: "image-x-generic-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert to uncompressed TIFF",
             },
             WheelItem {
                 action: WheelAction::Convert(ConvertFormat::Avif),
@@ -620,19 +702,79 @@ pub fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
                 description: "Convert to modern AVIF",
             },
             WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Bmp),
+                label: "BMP",
+                icon: "image-x-generic-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert to bitmap BMP",
+            },
+            WheelItem {
                 action: WheelAction::Convert(ConvertFormat::Pdf),
                 label: "PDF",
                 icon: "x-office-document-symbolic",
                 loss: LossClass::Lossless,
-                description: "Convert to PDF document",
+                description: "Export image(s) to PDF document",
             },
+        ],
+        FileKind::Video => vec![
             WheelItem {
                 action: WheelAction::Convert(ConvertFormat::Mp4),
                 label: "MP4",
                 icon: "video-x-generic-symbolic",
                 loss: LossClass::Configurable,
-                description: "Convert to MP4 video",
+                description: "Convert to MP4 (H.264/AAC)",
             },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Mov),
+                label: "MOV",
+                icon: "video-x-generic-symbolic",
+                loss: LossClass::Configurable,
+                description: "Convert to QuickTime MOV",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Mkv),
+                label: "MKV",
+                icon: "video-x-generic-symbolic",
+                loss: LossClass::Configurable,
+                description: "Convert to Matroska MKV",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Webm),
+                label: "WebM",
+                icon: "video-x-generic-symbolic",
+                loss: LossClass::Configurable,
+                description: "Convert to WebM (VP9/Opus)",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Avi),
+                label: "AVI",
+                icon: "video-x-generic-symbolic",
+                loss: LossClass::Configurable,
+                description: "Convert to AVI (MPEG-4/MP3)",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Wmv),
+                label: "WMV",
+                icon: "video-x-generic-symbolic",
+                loss: LossClass::Lossy,
+                description: "Convert to Windows Media Video",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Gif),
+                label: "GIF",
+                icon: "image-x-generic-symbolic",
+                loss: LossClass::Lossy,
+                description: "Convert to animated GIF",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Mp3),
+                label: "MP3",
+                icon: "audio-x-generic-symbolic",
+                loss: LossClass::Lossy,
+                description: "Export audio stream to MP3",
+            },
+        ],
+        FileKind::Audio => vec![
             WheelItem {
                 action: WheelAction::Convert(ConvertFormat::Mp3),
                 label: "MP3",
@@ -641,476 +783,323 @@ pub fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
                 description: "Convert to MP3 audio",
             },
             WheelItem {
-                action: WheelAction::Convert(ConvertFormat::Wav),
-                label: "WAV",
-                icon: "audio-x-generic-symbolic",
-                loss: LossClass::Lossless,
-                description: "Convert to lossless WAV",
-            },
-        ];
-    }
-
-    let kinds: std::collections::HashSet<FileKind> = files.iter().map(|f| f.kind).collect();
-
-    if kinds.len() == 1 {
-        match kinds.iter().next().unwrap() {
-            FileKind::Image => vec![
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::WebP),
-                    label: "WebP",
-                    icon: "image-x-generic-symbolic",
-                    loss: LossClass::Configurable,
-                    description: "Convert to WebP image",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Jpeg),
-                    label: "JPG",
-                    icon: "image-x-generic-symbolic",
-                    loss: LossClass::Lossy,
-                    description: "Convert to standard JPEG",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Png),
-                    label: "PNG",
-                    icon: "image-x-generic-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert to lossless PNG",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Heic),
-                    label: "HEIC",
-                    icon: "image-x-generic-symbolic",
-                    loss: LossClass::Lossy,
-                    description: "Convert to high-efficiency HEIC",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Tiff),
-                    label: "TIFF",
-                    icon: "image-x-generic-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert to uncompressed TIFF",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Avif),
-                    label: "AVIF",
-                    icon: "image-x-generic-symbolic",
-                    loss: LossClass::Lossy,
-                    description: "Convert to modern AVIF",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Bmp),
-                    label: "BMP",
-                    icon: "image-x-generic-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert to bitmap BMP",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Pdf),
-                    label: "PDF",
-                    icon: "x-office-document-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Export image(s) to PDF document",
-                },
-            ],
-            FileKind::Video => vec![
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Mp4),
-                    label: "MP4",
-                    icon: "video-x-generic-symbolic",
-                    loss: LossClass::Configurable,
-                    description: "Convert to MP4 (H.264/AAC)",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Mov),
-                    label: "MOV",
-                    icon: "video-x-generic-symbolic",
-                    loss: LossClass::Configurable,
-                    description: "Convert to QuickTime MOV",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Mkv),
-                    label: "MKV",
-                    icon: "video-x-generic-symbolic",
-                    loss: LossClass::Configurable,
-                    description: "Convert to Matroska MKV",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Webm),
-                    label: "WebM",
-                    icon: "video-x-generic-symbolic",
-                    loss: LossClass::Configurable,
-                    description: "Convert to WebM (VP9/Opus)",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Avi),
-                    label: "AVI",
-                    icon: "video-x-generic-symbolic",
-                    loss: LossClass::Configurable,
-                    description: "Convert to AVI (MPEG-4/MP3)",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Wmv),
-                    label: "WMV",
-                    icon: "video-x-generic-symbolic",
-                    loss: LossClass::Lossy,
-                    description: "Convert to Windows Media Video",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Gif),
-                    label: "GIF",
-                    icon: "image-x-generic-symbolic",
-                    loss: LossClass::Lossy,
-                    description: "Convert to animated GIF",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Mp3),
-                    label: "MP3",
-                    icon: "audio-x-generic-symbolic",
-                    loss: LossClass::Lossy,
-                    description: "Export audio stream to MP3",
-                },
-            ],
-            FileKind::Audio => vec![
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Mp3),
-                    label: "MP3",
-                    icon: "audio-x-generic-symbolic",
-                    loss: LossClass::Lossy,
-                    description: "Convert to MP3 audio",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Aac),
-                    label: "M4A",
-                    icon: "audio-x-generic-symbolic",
-                    loss: LossClass::Lossy,
-                    description: "Convert to M4A (AAC) audio",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Wav),
-                    label: "WAV",
-                    icon: "audio-x-generic-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert to uncompressed WAV",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Flac),
-                    label: "FLAC",
-                    icon: "audio-x-generic-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert to lossless FLAC",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Ogg),
-                    label: "OGG",
-                    icon: "audio-x-generic-symbolic",
-                    loss: LossClass::Lossy,
-                    description: "Convert to OGG Vorbis",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Opus),
-                    label: "Opus",
-                    icon: "audio-x-generic-symbolic",
-                    loss: LossClass::Lossy,
-                    description: "Convert to high-efficiency Opus",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Aiff),
-                    label: "AIFF",
-                    icon: "audio-x-generic-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert to uncompressed AIFF",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Wma),
-                    label: "WMA",
-                    icon: "audio-x-generic-symbolic",
-                    loss: LossClass::Lossy,
-                    description: "Convert to Windows Media Audio",
-                },
-            ],
-            FileKind::Pdf => vec![
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Docx),
-                    label: "DOCX",
-                    icon: "x-office-document-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert to Microsoft Word document",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Pages),
-                    label: "PAGES",
-                    icon: "x-office-document-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert to Apple Pages document",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Pptx),
-                    label: "PPTX",
-                    icon: "x-office-document-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert to PowerPoint presentation",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Xlsx),
-                    label: "XLSX",
-                    icon: "x-office-document-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert to Excel spreadsheet",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Jpeg),
-                    label: "JPG",
-                    icon: "image-x-generic-symbolic",
-                    loss: LossClass::Lossy,
-                    description: "Render all pages to JPEG (300 DPI)",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Png),
-                    label: "PNG",
-                    icon: "image-x-generic-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Render all pages to PNG (300 DPI)",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Epub),
-                    label: "EPUB",
-                    icon: "x-office-document-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert to EPUB eBook",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Txt),
-                    label: "TXT",
-                    icon: "x-office-document-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Extract plain text from all pages",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Md),
-                    label: "MD",
-                    icon: "x-office-document-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Extract Markdown text from all pages",
-                },
-            ],
-            FileKind::Document => vec![
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Docx),
-                    label: "DOCX",
-                    icon: "x-office-document-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert to Microsoft Word document",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Pages),
-                    label: "PAGES",
-                    icon: "x-office-document-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert to Apple Pages document",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Md),
-                    label: "Markdown",
-                    icon: "x-office-document-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert to Markdown document",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Txt),
-                    label: "TXT",
-                    icon: "x-office-document-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert to plain text document",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Epub),
-                    label: "EPUB",
-                    icon: "x-office-document-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert to EPUB eBook",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Html),
-                    label: "HTML",
-                    icon: "x-office-document-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Export to HTML document",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Pdf),
-                    label: "PDF",
-                    icon: "x-office-document-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Export document to PDF",
-                },
-            ],
-            FileKind::Slide => vec![
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Pdf),
-                    label: "PDF",
-                    icon: "x-office-document-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Export presentation to PDF document",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Jpeg),
-                    label: "JPG",
-                    icon: "image-x-generic-symbolic",
-                    loss: LossClass::Lossy,
-                    description: "Render slides to high-quality JPG images",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Png),
-                    label: "PNG",
-                    icon: "image-x-generic-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Render slides to lossless PNG images",
-                },
-            ],
-            FileKind::Spreadsheet => vec![
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Xlsx),
-                    label: "XLSX",
-                    icon: "x-office-spreadsheet-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert to Microsoft Excel spreadsheet",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Ods),
-                    label: "ODS",
-                    icon: "x-office-spreadsheet-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert to OpenDocument spreadsheet",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Csv),
-                    label: "CSV",
-                    icon: "x-office-spreadsheet-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Export to Comma-Separated Values",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Tsv),
-                    label: "TSV",
-                    icon: "x-office-spreadsheet-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Export to Tab-Separated Values",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Pdf),
-                    label: "PDF",
-                    icon: "x-office-document-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Export spreadsheet to PDF document",
-                },
-            ],
-            FileKind::Subtitle => vec![
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Srt),
-                    label: "SRT",
-                    icon: "x-office-document-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert to SubRip subtitle format",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Vtt),
-                    label: "VTT",
-                    icon: "x-office-document-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert to WebVTT subtitle format",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Txt),
-                    label: "TXT",
-                    icon: "x-office-document-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Export subtitle transcript to plain text",
-                },
-            ],
-            FileKind::Archive => vec![
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Zip),
-                    label: "ZIP",
-                    icon: "package-x-generic-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert archive to ZIP",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::Tar),
-                    label: "TAR",
-                    icon: "package-x-generic-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert archive to TAR",
-                },
-                WheelItem {
-                    action: WheelAction::Convert(ConvertFormat::TarGz),
-                    label: "GZIP",
-                    icon: "package-x-generic-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Convert archive to GZIP (TAR.GZ)",
-                },
-            ],
-            _ => Vec::new(),
-        }
-    } else if kinds
-        .iter()
-        .all(|k| matches!(k, FileKind::Video | FileKind::Audio))
-    {
-        vec![
-            WheelItem {
-                action: WheelAction::Convert(ConvertFormat::Mp4),
-                label: "MP4",
-                icon: "video-x-generic-symbolic",
-                loss: LossClass::Configurable,
-                description: "Convert media to MP4",
-            },
-            WheelItem {
-                action: WheelAction::Convert(ConvertFormat::Webm),
-                label: "WebM",
-                icon: "video-x-generic-symbolic",
-                loss: LossClass::Configurable,
-                description: "Convert media to WebM",
-            },
-            WheelItem {
-                action: WheelAction::Convert(ConvertFormat::Mp3),
-                label: "MP3",
+                action: WheelAction::Convert(ConvertFormat::Aac),
+                label: "M4A",
                 icon: "audio-x-generic-symbolic",
                 loss: LossClass::Lossy,
-                description: "Extract/convert audio to MP3",
+                description: "Convert to M4A (AAC) audio",
             },
             WheelItem {
                 action: WheelAction::Convert(ConvertFormat::Wav),
                 label: "WAV",
                 icon: "audio-x-generic-symbolic",
                 loss: LossClass::Lossless,
-                description: "Extract/convert audio to WAV",
+                description: "Convert to uncompressed WAV",
             },
-        ]
-    } else {
-        // Fallback for mixed arbitrary kinds
-        vec![
             WheelItem {
-                action: WheelAction::Convert(ConvertFormat::Pdf),
-                label: "PDF",
+                action: WheelAction::Convert(ConvertFormat::Flac),
+                label: "FLAC",
+                icon: "audio-x-generic-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert to lossless FLAC",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Ogg),
+                label: "OGG",
+                icon: "audio-x-generic-symbolic",
+                loss: LossClass::Lossy,
+                description: "Convert to OGG Vorbis",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Opus),
+                label: "Opus",
+                icon: "audio-x-generic-symbolic",
+                loss: LossClass::Lossy,
+                description: "Convert to high-efficiency Opus",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Aiff),
+                label: "AIFF",
+                icon: "audio-x-generic-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert to uncompressed AIFF",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Wma),
+                label: "WMA",
+                icon: "audio-x-generic-symbolic",
+                loss: LossClass::Lossy,
+                description: "Convert to Windows Media Audio",
+            },
+        ],
+        FileKind::Pdf => vec![
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Docx),
+                label: "DOCX",
                 icon: "x-office-document-symbolic",
                 loss: LossClass::Lossless,
-                description: "Convert items to PDF",
+                description: "Convert to Microsoft Word document",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Pages),
+                label: "PAGES",
+                icon: "x-office-document-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert to Apple Pages document",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Pptx),
+                label: "PPTX",
+                icon: "x-office-document-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert to PowerPoint presentation",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Xlsx),
+                label: "XLSX",
+                icon: "x-office-document-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert to Excel spreadsheet",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Jpeg),
+                label: "JPG",
+                icon: "image-x-generic-symbolic",
+                loss: LossClass::Lossy,
+                description: "Render all pages to JPEG (300 DPI)",
             },
             WheelItem {
                 action: WheelAction::Convert(ConvertFormat::Png),
                 label: "PNG",
                 icon: "image-x-generic-symbolic",
                 loss: LossClass::Lossless,
-                description: "Convert to PNG",
+                description: "Render all pages to PNG (300 DPI)",
             },
             WheelItem {
-                action: WheelAction::Convert(ConvertFormat::WebP),
-                label: "WebP",
-                icon: "image-x-generic-symbolic",
-                loss: LossClass::Configurable,
-                description: "Convert to WebP",
+                action: WheelAction::Convert(ConvertFormat::Epub),
+                label: "EPUB",
+                icon: "x-office-document-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert to EPUB eBook",
             },
-        ]
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Txt),
+                label: "TXT",
+                icon: "x-office-document-symbolic",
+                loss: LossClass::Lossless,
+                description: "Extract plain text from all pages",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Md),
+                label: "MD",
+                icon: "x-office-document-symbolic",
+                loss: LossClass::Lossless,
+                description: "Extract Markdown text from all pages",
+            },
+        ],
+        FileKind::Document => vec![
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Docx),
+                label: "DOCX",
+                icon: "x-office-document-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert to Microsoft Word document",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Pages),
+                label: "PAGES",
+                icon: "x-office-document-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert to Apple Pages document",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Md),
+                label: "Markdown",
+                icon: "x-office-document-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert to Markdown document",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Txt),
+                label: "TXT",
+                icon: "x-office-document-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert to plain text document",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Epub),
+                label: "EPUB",
+                icon: "x-office-document-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert to EPUB eBook",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Html),
+                label: "HTML",
+                icon: "x-office-document-symbolic",
+                loss: LossClass::Lossless,
+                description: "Export to HTML document",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Pdf),
+                label: "PDF",
+                icon: "x-office-document-symbolic",
+                loss: LossClass::Lossless,
+                description: "Export document to PDF",
+            },
+        ],
+        FileKind::Slide => vec![
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Pdf),
+                label: "PDF",
+                icon: "x-office-document-symbolic",
+                loss: LossClass::Lossless,
+                description: "Export presentation to PDF document",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Jpeg),
+                label: "JPG",
+                icon: "image-x-generic-symbolic",
+                loss: LossClass::Lossy,
+                description: "Render slides to high-quality JPG images",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Png),
+                label: "PNG",
+                icon: "image-x-generic-symbolic",
+                loss: LossClass::Lossless,
+                description: "Render slides to lossless PNG images",
+            },
+        ],
+        FileKind::Spreadsheet => vec![
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Xlsx),
+                label: "XLSX",
+                icon: "x-office-spreadsheet-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert to Microsoft Excel spreadsheet",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Ods),
+                label: "ODS",
+                icon: "x-office-spreadsheet-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert to OpenDocument spreadsheet",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Csv),
+                label: "CSV",
+                icon: "x-office-spreadsheet-symbolic",
+                loss: LossClass::Lossless,
+                description: "Export to Comma-Separated Values",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Tsv),
+                label: "TSV",
+                icon: "x-office-spreadsheet-symbolic",
+                loss: LossClass::Lossless,
+                description: "Export to Tab-Separated Values",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Pdf),
+                label: "PDF",
+                icon: "x-office-document-symbolic",
+                loss: LossClass::Lossless,
+                description: "Export spreadsheet to PDF document",
+            },
+        ],
+        FileKind::Subtitle => vec![
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Srt),
+                label: "SRT",
+                icon: "x-office-document-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert to SubRip subtitle format",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Vtt),
+                label: "VTT",
+                icon: "x-office-document-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert to WebVTT subtitle format",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Txt),
+                label: "TXT",
+                icon: "x-office-document-symbolic",
+                loss: LossClass::Lossless,
+                description: "Export subtitle transcript to plain text",
+            },
+        ],
+        FileKind::Archive => vec![
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Zip),
+                label: "ZIP",
+                icon: "package-x-generic-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert archive to ZIP",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::Tar),
+                label: "TAR",
+                icon: "package-x-generic-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert archive to TAR",
+            },
+            WheelItem {
+                action: WheelAction::Convert(ConvertFormat::TarGz),
+                label: "GZIP",
+                icon: "package-x-generic-symbolic",
+                loss: LossClass::Lossless,
+                description: "Convert archive to GZIP (TAR.GZ)",
+            },
+        ],
+        _ => Vec::new(),
+    };
+    for item in &mut items {
+        if let WheelAction::Convert(format) = item.action {
+            item.loss = conversion_loss(&files[0], format, item.loss);
+        }
+    }
+    items
+}
+
+/// A lossless target codec alone does not make a conversion lossless: the
+/// source may contain animation, vectors, high-depth pixels, layout or styling
+/// that the selected backend does not preserve.
+fn conversion_loss(
+    file: &DetectedFile,
+    format: ConvertFormat,
+    target_loss: LossClass,
+) -> LossClass {
+    match file.kind {
+        FileKind::Pdf
+        | FileKind::Document
+        | FileKind::Slide
+        | FileKind::Spreadsheet
+        | FileKind::Subtitle
+        | FileKind::Video
+        | FileKind::Audio => LossClass::Lossy,
+        FileKind::Image => match format {
+            ConvertFormat::Png | ConvertFormat::Tiff | ConvertFormat::Bmp | ConvertFormat::Pdf
+                if matches!(
+                    file.mime.as_str(),
+                    "image/jpeg" | "image/bmp" | "image/x-ms-bmp"
+                ) =>
+            {
+                LossClass::Lossless
+            }
+            ConvertFormat::WebP
+                if matches!(
+                    file.mime.as_str(),
+                    "image/jpeg" | "image/bmp" | "image/x-ms-bmp"
+                ) =>
+            {
+                LossClass::Configurable
+            }
+            _ => LossClass::Lossy,
+        },
+        _ => target_loss,
     }
 }
 
@@ -1118,348 +1107,304 @@ pub fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
 /// Displays operations such as compression, resizing, cropping, trimming, and PDF organization.
 pub fn processing_tools_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
     if files.is_empty() {
-        return vec![
+        return Vec::new();
+    }
+    if files.len() > 1 {
+        let mut common = processing_tools_wheel_items(&files[..1]);
+        for file in &files[1..] {
+            let other = processing_tools_wheel_items(std::slice::from_ref(file));
+            common.retain_mut(|item| {
+                if let Some(matching) = other.iter().find(|other| other.action == item.action) {
+                    item.loss = item.loss.combine(matching.loss);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        // Merge is meaningful only for a homogeneous PDF selection.
+        if files.iter().all(|file| file.kind == FileKind::Pdf) {
+            common.insert(
+                1,
+                WheelItem {
+                    action: WheelAction::Tool(OperationId::Merge),
+                    label: "Merge",
+                    icon: "list-add-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Combine PDFs into a single file",
+                },
+            );
+        }
+        return common;
+    }
+
+    let mut items = match files[0].kind {
+        FileKind::Image if files[0].mime == "image/svg+xml" => Vec::new(),
+        FileKind::Image => vec![
             WheelItem {
                 action: WheelAction::Tool(OperationId::Compress),
                 label: "Compress",
                 icon: "view-dual-symbolic",
                 loss: LossClass::Configurable,
-                description: "Optimize or compress file size",
+                description: "Lossless optimization or lossy compression",
             },
             WheelItem {
                 action: WheelAction::Tool(OperationId::Resize),
                 label: "Resize",
                 icon: "view-fullscreen-symbolic",
                 loss: LossClass::Configurable,
-                description: "Resize dimensions",
+                description: "Resize image dimensions",
             },
             WheelItem {
                 action: WheelAction::Tool(OperationId::Crop),
                 label: "Crop",
                 icon: "edit-cut-symbolic",
                 loss: LossClass::Lossy,
-                description: "Crop image bounds",
+                description: "Crop image area",
             },
             WheelItem {
                 action: WheelAction::Tool(OperationId::Rotate),
                 label: "Rotate",
                 icon: "object-rotate-right-symbolic",
                 loss: LossClass::Lossless,
-                description: "Rotate 90 degrees",
+                description: "Rotate 90 degrees clockwise",
             },
             WheelItem {
-                action: WheelAction::Tool(OperationId::OrganizePdf),
-                label: "Organize PDF",
-                icon: "view-paged-symbolic",
+                action: WheelAction::Tool(OperationId::RemoveMetadata),
+                label: "Strip Metadata",
+                icon: "edit-clear-symbolic",
                 loss: LossClass::Lossless,
-                description: "Visual PDF page organizer workspace",
+                description: "Scrub EXIF and metadata",
+            },
+        ],
+        FileKind::Video => vec![
+            WheelItem {
+                action: WheelAction::Tool(OperationId::Compress),
+                label: "Compress",
+                icon: "view-dual-symbolic",
+                loss: LossClass::Lossy,
+                description: "Compress video stream",
             },
             WheelItem {
                 action: WheelAction::Tool(OperationId::Trim),
                 label: "Trim",
                 icon: "edit-cut-symbolic",
                 loss: LossClass::Lossy,
-                description: "Trim start and end duration",
+                description: "Trim video duration",
+            },
+            WheelItem {
+                action: WheelAction::Tool(OperationId::ExtractAudio),
+                label: "Extract Audio",
+                icon: "audio-x-generic-symbolic",
+                loss: LossClass::Configurable,
+                description: "Extract audio soundtrack",
+            },
+            WheelItem {
+                action: WheelAction::Tool(OperationId::RemoveAudio),
+                label: "Mute Audio",
+                icon: "audio-volume-muted-symbolic",
+                loss: LossClass::Lossless,
+                description: "Remove audio stream from video",
+            },
+            WheelItem {
+                action: WheelAction::Tool(OperationId::ExtractFrames),
+                label: "Extract Frames",
+                icon: "camera-photo-symbolic",
+                loss: LossClass::Lossy,
+                description: "Extract still frames",
+            },
+        ],
+        FileKind::Audio => vec![
+            WheelItem {
+                action: WheelAction::Tool(OperationId::Compress),
+                label: "Compress",
+                icon: "view-dual-symbolic",
+                loss: LossClass::Lossy,
+                description: "Compress audio bitrate",
+            },
+            WheelItem {
+                action: WheelAction::Tool(OperationId::Trim),
+                label: "Trim",
+                icon: "edit-cut-symbolic",
+                loss: LossClass::Lossy,
+                description: "Trim audio clip",
+            },
+            WheelItem {
+                action: WheelAction::Tool(OperationId::ChangeBitrate),
+                label: "Bitrate",
+                icon: "audio-volume-high-symbolic",
+                loss: LossClass::Configurable,
+                description: "Adjust audio bitrate",
             },
             WheelItem {
                 action: WheelAction::Tool(OperationId::RemoveMetadata),
                 label: "Strip Metadata",
                 icon: "edit-clear-symbolic",
                 loss: LossClass::Lossless,
-                description: "Remove EXIF and tracking metadata",
+                description: "Scrub ID3 and audio tags",
             },
-        ];
-    }
-
-    let kinds: std::collections::HashSet<FileKind> = files.iter().map(|f| f.kind).collect();
-
-    if kinds.len() == 1 {
-        match kinds.iter().next().unwrap() {
-            FileKind::Image => vec![
+        ],
+        FileKind::Pdf => {
+            let mut items = vec![
+                WheelItem {
+                    action: WheelAction::Tool(OperationId::OrganizePdf),
+                    label: "Organize PDF",
+                    icon: "view-paged-symbolic",
+                    loss: LossClass::Lossless,
+                    description: "Visual page organizer workspace",
+                },
                 WheelItem {
                     action: WheelAction::Tool(OperationId::Compress),
-                    label: "Compress",
+                    label: "Optimize",
                     icon: "view-dual-symbolic",
-                    loss: LossClass::Configurable,
-                    description: "Lossless optimization or lossy compression",
-                },
-                WheelItem {
-                    action: WheelAction::Tool(OperationId::Resize),
-                    label: "Resize",
-                    icon: "view-fullscreen-symbolic",
-                    loss: LossClass::Configurable,
-                    description: "Resize image dimensions",
-                },
-                WheelItem {
-                    action: WheelAction::Tool(OperationId::Crop),
-                    label: "Crop",
-                    icon: "edit-cut-symbolic",
-                    loss: LossClass::Lossy,
-                    description: "Crop image area",
+                    loss: LossClass::Lossless,
+                    description: "Lossless PDF structure optimization",
                 },
                 WheelItem {
                     action: WheelAction::Tool(OperationId::Rotate),
-                    label: "Rotate",
+                    label: "Rotate Pages",
                     icon: "object-rotate-right-symbolic",
                     loss: LossClass::Lossless,
-                    description: "Rotate 90 degrees clockwise",
+                    description: "Rotate document pages",
                 },
                 WheelItem {
-                    action: WheelAction::Tool(OperationId::RemoveMetadata),
-                    label: "Strip Metadata",
-                    icon: "edit-clear-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Scrub EXIF and metadata",
-                },
-            ],
-            FileKind::Video => vec![
-                WheelItem {
-                    action: WheelAction::Tool(OperationId::Compress),
-                    label: "Compress",
-                    icon: "view-dual-symbolic",
-                    loss: LossClass::Lossy,
-                    description: "Compress video stream",
-                },
-                WheelItem {
-                    action: WheelAction::Tool(OperationId::Trim),
-                    label: "Trim",
+                    action: WheelAction::Tool(OperationId::Split),
+                    label: "Split",
                     icon: "edit-cut-symbolic",
-                    loss: LossClass::Lossy,
-                    description: "Trim video duration",
-                },
-                WheelItem {
-                    action: WheelAction::Tool(OperationId::ExtractAudio),
-                    label: "Extract Audio",
-                    icon: "audio-x-generic-symbolic",
-                    loss: LossClass::Configurable,
-                    description: "Extract audio soundtrack",
-                },
-                WheelItem {
-                    action: WheelAction::Tool(OperationId::RemoveAudio),
-                    label: "Mute Audio",
-                    icon: "audio-volume-muted-symbolic",
                     loss: LossClass::Lossless,
-                    description: "Remove audio stream from video",
+                    description: "Split PDF into pages or ranges",
                 },
-                WheelItem {
-                    action: WheelAction::Tool(OperationId::ExtractFrames),
-                    label: "Extract Frames",
-                    icon: "camera-photo-symbolic",
-                    loss: LossClass::Lossy,
-                    description: "Extract still frames",
-                },
-            ],
-            FileKind::Audio => vec![
-                WheelItem {
-                    action: WheelAction::Tool(OperationId::Compress),
-                    label: "Compress",
-                    icon: "view-dual-symbolic",
-                    loss: LossClass::Lossy,
-                    description: "Compress audio bitrate",
-                },
-                WheelItem {
-                    action: WheelAction::Tool(OperationId::Trim),
-                    label: "Trim",
-                    icon: "edit-cut-symbolic",
-                    loss: LossClass::Lossy,
-                    description: "Trim audio clip",
-                },
-                WheelItem {
-                    action: WheelAction::Tool(OperationId::ChangeBitrate),
-                    label: "Bitrate",
-                    icon: "audio-volume-high-symbolic",
-                    loss: LossClass::Configurable,
-                    description: "Adjust audio bitrate",
-                },
-                WheelItem {
-                    action: WheelAction::Tool(OperationId::RemoveMetadata),
-                    label: "Strip Metadata",
-                    icon: "edit-clear-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Scrub ID3 and audio tags",
-                },
-            ],
-            FileKind::Pdf => {
-                let mut items = vec![
+            ];
+            if files.len() >= 2 {
+                items.insert(
+                    1,
                     WheelItem {
-                        action: WheelAction::Tool(OperationId::OrganizePdf),
-                        label: "Organize PDF",
-                        icon: "view-paged-symbolic",
+                        action: WheelAction::Tool(OperationId::Merge),
+                        label: "Merge",
+                        icon: "list-add-symbolic",
                         loss: LossClass::Lossless,
-                        description: "Visual page organizer workspace",
+                        description: "Combine PDFs into a single file",
                     },
-                    WheelItem {
-                        action: WheelAction::Tool(OperationId::Compress),
-                        label: "Optimize",
-                        icon: "view-dual-symbolic",
-                        loss: LossClass::Lossless,
-                        description: "Lossless PDF structure optimization",
-                    },
-                    WheelItem {
-                        action: WheelAction::Tool(OperationId::Rotate),
-                        label: "Rotate Pages",
-                        icon: "object-rotate-right-symbolic",
-                        loss: LossClass::Lossless,
-                        description: "Rotate document pages",
-                    },
-                    WheelItem {
-                        action: WheelAction::Tool(OperationId::Split),
-                        label: "Split",
-                        icon: "edit-cut-symbolic",
-                        loss: LossClass::Lossless,
-                        description: "Split PDF into pages or ranges",
-                    },
-                ];
-                if files.len() >= 2 {
-                    items.insert(
-                        1,
-                        WheelItem {
-                            action: WheelAction::Tool(OperationId::Merge),
-                            label: "Merge",
-                            icon: "list-add-symbolic",
-                            loss: LossClass::Lossless,
-                            description: "Combine PDFs into a single file",
-                        },
-                    );
-                }
-                items
+                );
             }
-            FileKind::Document => vec![WheelItem {
-                action: WheelAction::Tool(OperationId::Inspect),
-                label: "Inspect",
-                icon: "dialog-information-symbolic",
-                loss: LossClass::Lossless,
-                description: "Inspect document metadata and structure",
-            }],
-            FileKind::Slide => vec![WheelItem {
-                action: WheelAction::Tool(OperationId::Inspect),
-                label: "Inspect",
-                icon: "dialog-information-symbolic",
-                loss: LossClass::Lossless,
-                description: "Inspect presentation slides and metadata",
-            }],
-            FileKind::Spreadsheet => vec![WheelItem {
-                action: WheelAction::Tool(OperationId::Inspect),
-                label: "Inspect",
-                icon: "dialog-information-symbolic",
-                loss: LossClass::Lossless,
-                description: "Inspect spreadsheet structure and sheets",
-            }],
-            FileKind::Subtitle => vec![WheelItem {
-                action: WheelAction::Tool(OperationId::Inspect),
-                label: "Inspect",
-                icon: "dialog-information-symbolic",
-                loss: LossClass::Lossless,
-                description: "Inspect subtitle cues and timing",
-            }],
-            FileKind::Archive => vec![
-                WheelItem {
-                    action: WheelAction::Tool(OperationId::ExtractArchive),
-                    label: "Extract",
-                    icon: "package-x-generic-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Extract archive safely",
-                },
-                WheelItem {
-                    action: WheelAction::Tool(OperationId::Inspect),
-                    label: "Inspect",
-                    icon: "dialog-information-symbolic",
-                    loss: LossClass::Lossless,
-                    description: "Inspect archive contents",
-                },
-            ],
-            FileKind::Directory => vec![WheelItem {
-                action: WheelAction::Tool(OperationId::CreateArchive),
-                label: "Create Archive",
+            items
+        }
+        FileKind::Document => vec![WheelItem {
+            action: WheelAction::Tool(OperationId::Inspect),
+            label: "Inspect",
+            icon: "dialog-information-symbolic",
+            loss: LossClass::Lossless,
+            description: "Inspect document metadata and structure",
+        }],
+        FileKind::Slide => vec![WheelItem {
+            action: WheelAction::Tool(OperationId::Inspect),
+            label: "Inspect",
+            icon: "dialog-information-symbolic",
+            loss: LossClass::Lossless,
+            description: "Inspect presentation slides and metadata",
+        }],
+        FileKind::Spreadsheet => vec![WheelItem {
+            action: WheelAction::Tool(OperationId::Inspect),
+            label: "Inspect",
+            icon: "dialog-information-symbolic",
+            loss: LossClass::Lossless,
+            description: "Inspect spreadsheet structure and sheets",
+        }],
+        FileKind::Subtitle => vec![WheelItem {
+            action: WheelAction::Tool(OperationId::Inspect),
+            label: "Inspect",
+            icon: "dialog-information-symbolic",
+            loss: LossClass::Lossless,
+            description: "Inspect subtitle cues and timing",
+        }],
+        FileKind::Archive => vec![
+            WheelItem {
+                action: WheelAction::Tool(OperationId::ExtractArchive),
+                label: "Extract",
                 icon: "package-x-generic-symbolic",
                 loss: LossClass::Lossless,
-                description: "Compress folder into archive",
-            }],
-            FileKind::Unknown => Vec::new(),
-        }
-    } else {
-        // Mixed files
-        let mut items = Vec::new();
-        if kinds.iter().all(|k| {
-            matches!(
-                k,
-                FileKind::Image | FileKind::Video | FileKind::Audio | FileKind::Pdf
-            )
-        }) {
-            items.push(WheelItem {
-                action: WheelAction::Tool(OperationId::Compress),
-                label: "Compress",
-                icon: "view-dual-symbolic",
-                loss: LossClass::Configurable,
-                description: "Compress selected files",
-            });
-            items.push(WheelItem {
-                action: WheelAction::Tool(OperationId::RemoveMetadata),
-                label: "Strip Metadata",
-                icon: "edit-clear-symbolic",
+                description: "Extract archive safely",
+            },
+            WheelItem {
+                action: WheelAction::Tool(OperationId::Inspect),
+                label: "Inspect",
+                icon: "dialog-information-symbolic",
                 loss: LossClass::Lossless,
-                description: "Remove metadata from selection",
-            });
+                description: "Inspect archive contents",
+            },
+        ],
+        FileKind::Directory => vec![WheelItem {
+            action: WheelAction::Tool(OperationId::CreateArchive),
+            label: "Create Archive",
+            icon: "package-x-generic-symbolic",
+            loss: LossClass::Lossless,
+            description: "Compress folder into archive",
+        }],
+        FileKind::Unknown => Vec::new(),
+    };
+    let capabilities = capabilities_for_file(&files[0]);
+    for item in &mut items {
+        if let WheelAction::Tool(operation) = item.action
+            && let Some(capability) = capabilities.iter().find(|cap| cap.operation == operation)
+        {
+            item.loss = capability.loss;
         }
-        if kinds.contains(&FileKind::Pdf) {
-            items.push(WheelItem {
-                action: WheelAction::Tool(OperationId::OrganizePdf),
-                label: "Organize PDF",
-                icon: "view-paged-symbolic",
-                loss: LossClass::Lossless,
-                description: "Open PDF organizer",
-            });
-        }
-        items
     }
+    items
 }
 
 /// Generate contextual items for the File Actions Wheel (Alt + Drag).
 /// Displays operations such as copying, moving, duplicating, copying paths, and other file-management actions.
-pub fn file_actions_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
-    let _ = files;
+pub fn file_actions_wheel_items(_files: &[DetectedFile]) -> Vec<WheelItem> {
     vec![
         WheelItem {
-            action: WheelAction::FileAction(FileManagementAction::Duplicate),
-            label: "Duplicate",
-            icon: "document-new-symbolic",
+            action: WheelAction::FileAction(FileManagementAction::Share),
+            label: "Share",
+            icon: "document-send-symbolic",
             loss: LossClass::Lossless,
-            description: "Create duplicate copy beside original",
+            description: "Choose a Bluetooth recipient to send files",
         },
         WheelItem {
-            action: WheelAction::FileAction(FileManagementAction::CopyPath),
-            label: "Copy Path",
-            icon: "edit-paste-symbolic",
+            action: WheelAction::FileAction(FileManagementAction::Float),
+            label: "Float Shelf",
+            icon: "view-restore-symbolic",
             loss: LossClass::Lossless,
-            description: "Copy absolute file path to clipboard",
+            description: "Keep files in a floating shelf window",
         },
         WheelItem {
             action: WheelAction::FileAction(FileManagementAction::Copy),
             label: "Copy",
             icon: "edit-copy-symbolic",
             loss: LossClass::Lossless,
-            description: "Copy file to target destination",
+            description: "Copy files to clipboard ready to paste",
         },
         WheelItem {
             action: WheelAction::FileAction(FileManagementAction::Move),
             label: "Move",
             icon: "edit-cut-symbolic",
             loss: LossClass::Lossless,
-            description: "Move file to target destination",
+            description: "Choose destination and move files there",
+        },
+        WheelItem {
+            action: WheelAction::FileAction(FileManagementAction::CopyPath),
+            label: "Copy Path",
+            icon: "edit-paste-symbolic",
+            loss: LossClass::Lossless,
+            description: "Copy file paths to clipboard (one per line)",
+        },
+        WheelItem {
+            action: WheelAction::FileAction(FileManagementAction::Terminal),
+            label: "Terminal",
+            icon: "utilities-terminal-symbolic",
+            loss: LossClass::Lossless,
+            description: "Open containing folder in Terminal",
         },
         WheelItem {
             action: WheelAction::FileAction(FileManagementAction::Inspect),
             label: "Inspect",
             icon: "dialog-information-symbolic",
             loss: LossClass::Lossless,
-            description: "Inspect file metadata, hashes, and size",
-        },
-        WheelItem {
-            action: WheelAction::FileAction(FileManagementAction::FindDuplicates),
-            label: "Find Duplicates",
-            icon: "edit-find-symbolic",
-            loss: LossClass::Lossless,
-            description: "Scan for identical files using BLAKE3",
+            description: "Inspect file metadata and hashes",
         },
         WheelItem {
             action: WheelAction::FileAction(FileManagementAction::Rename),
@@ -1467,6 +1412,20 @@ pub fn file_actions_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
             icon: "document-edit-symbolic",
             loss: LossClass::Lossless,
             description: "Batch rename or normalize filename",
+        },
+        WheelItem {
+            action: WheelAction::FileAction(FileManagementAction::Duplicate),
+            label: "Duplicate",
+            icon: "document-new-symbolic",
+            loss: LossClass::Lossless,
+            description: "Create a duplicate beside the original",
+        },
+        WheelItem {
+            action: WheelAction::FileAction(FileManagementAction::FindDuplicates),
+            label: "Find Duplicates",
+            icon: "edit-find-symbolic",
+            loss: LossClass::Lossless,
+            description: "Find identical files using BLAKE3",
         },
     ]
 }
@@ -1564,7 +1523,8 @@ mod tests {
         assert!(ops.contains(&OperationId::Split));
         assert!(ops.contains(&OperationId::OrganizePdf));
         assert!(ops.contains(&OperationId::ExtractPages));
-        assert!(!ops.contains(&OperationId::Convert));
+        assert!(ops.contains(&OperationId::Convert));
+        assert!(ops.contains(&OperationId::Rotate));
     }
 
     #[test]
@@ -1846,9 +1806,9 @@ mod tests {
         assert!(doc_items.iter().any(|i| i.label == "EPUB"));
         assert!(doc_items.iter().any(|i| i.label == "HTML"));
         assert!(doc_items.iter().any(|i| i.label == "PDF"));
-        // Empty selection produces valid default formats
-        let empty_items = conversion_wheel_items(&[]);
-        assert!(!empty_items.is_empty());
+        // No operation can execute without an input selection.
+        assert!(conversion_wheel_items(&[]).is_empty());
+        assert!(processing_tools_wheel_items(&[]).is_empty());
     }
 
     #[test]
@@ -1905,5 +1865,153 @@ mod tests {
         assert_eq!(WheelCategory::Conversion.title(), "CONVERT (Shift)");
         assert_eq!(WheelCategory::ProcessingTools.title(), "TOOLS (Ctrl)");
         assert_eq!(WheelCategory::FileActions.title(), "FILE ACTIONS (Alt)");
+    }
+
+    #[test]
+    fn conversion_inventory_preserves_every_agreed_target() {
+        for (kind, expected) in [
+            (
+                FileKind::Slide,
+                vec![ConvertFormat::Pdf, ConvertFormat::Jpeg, ConvertFormat::Png],
+            ),
+            (
+                FileKind::Spreadsheet,
+                vec![
+                    ConvertFormat::Xlsx,
+                    ConvertFormat::Ods,
+                    ConvertFormat::Csv,
+                    ConvertFormat::Tsv,
+                    ConvertFormat::Pdf,
+                ],
+            ),
+            (
+                FileKind::Subtitle,
+                vec![ConvertFormat::Srt, ConvertFormat::Vtt, ConvertFormat::Txt],
+            ),
+            (
+                FileKind::Archive,
+                vec![ConvertFormat::Zip, ConvertFormat::Tar, ConvertFormat::TarGz],
+            ),
+        ] {
+            let actual: Vec<_> = conversion_wheel_items(&[make_file(kind)])
+                .into_iter()
+                .filter_map(|item| match item.action {
+                    WheelAction::Convert(format) => Some(format),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(actual, expected, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn mixed_conversion_targets_are_the_exact_intersection_in_both_orders() {
+        let image = make_file(FileKind::Image);
+        let pdf = make_file(FileKind::Pdf);
+        for files in [[image.clone(), pdf.clone()], [pdf, image]] {
+            let formats: std::collections::HashSet<_> = conversion_wheel_items(&files)
+                .into_iter()
+                .map(|item| item.action)
+                .collect();
+            assert_eq!(
+                formats,
+                std::collections::HashSet::from([
+                    WheelAction::Convert(ConvertFormat::Jpeg),
+                    WheelAction::Convert(ConvertFormat::Png),
+                ])
+            );
+        }
+        assert!(
+            conversion_wheel_items(&[make_file(FileKind::Image), make_file(FileKind::Audio),])
+                .is_empty()
+        );
+        assert!(
+            conversion_wheel_items(&[make_file(FileKind::Pdf), make_file(FileKind::Unknown),])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn mixed_tools_never_offer_an_operation_unsupported_by_one_input() {
+        let files = [make_file(FileKind::Image), make_file(FileKind::Video)];
+        let tools = processing_tools_wheel_items(&files);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].action, WheelAction::Tool(OperationId::Compress));
+        assert!(
+            !processing_tools_wheel_items(&[make_file(FileKind::Pdf), make_file(FileKind::Image),])
+                .iter()
+                .any(|item| item.action == WheelAction::Tool(OperationId::OrganizePdf))
+        );
+    }
+
+    #[test]
+    fn content_loss_and_selection_loss_do_not_depend_on_first_file() {
+        let pdf_items = conversion_wheel_items(&[make_file(FileKind::Pdf)]);
+        assert!(pdf_items.iter().all(|item| item.loss == LossClass::Lossy));
+        let mut jpeg = make_file(FileKind::Image);
+        jpeg.mime = "image/jpeg".into();
+        let mut svg = make_file(FileKind::Image);
+        svg.mime = "image/svg+xml".into();
+        let jpeg_rotate = capabilities_for_file(&jpeg)
+            .into_iter()
+            .find(|cap| cap.operation == OperationId::Rotate)
+            .unwrap();
+        assert_eq!(jpeg_rotate.loss, LossClass::Lossless);
+        assert!(
+            conversion_wheel_items(std::slice::from_ref(&svg))
+                .iter()
+                .all(|item| item.loss == LossClass::Lossy)
+        );
+        let mut webp = make_file(FileKind::Image);
+        webp.mime = "image/webp".into();
+        for files in [[jpeg.clone(), webp.clone()], [webp, jpeg]] {
+            let rotate = common_capabilities(&files)
+                .into_iter()
+                .find(|cap| cap.operation == OperationId::Rotate)
+                .unwrap();
+            assert_eq!(rotate.loss, LossClass::Lossy);
+            let wheel_rotate = processing_tools_wheel_items(&files)
+                .into_iter()
+                .find(|item| item.action == WheelAction::Tool(OperationId::Rotate))
+                .unwrap();
+            assert_eq!(wheel_rotate.loss, rotate.loss);
+        }
+    }
+
+    #[test]
+    fn svg_is_input_only_with_conversions_but_no_tools() {
+        let mut svg = make_file(FileKind::Image);
+        svg.mime = "image/svg+xml".into();
+        let ops: Vec<_> = capabilities_for_file(&svg)
+            .into_iter()
+            .map(|cap| cap.operation)
+            .collect();
+        for tool in [
+            OperationId::Compress,
+            OperationId::Resize,
+            OperationId::Crop,
+            OperationId::Rotate,
+            OperationId::RemoveMetadata,
+        ] {
+            assert!(!ops.contains(&tool), "{tool:?} offered for SVG");
+        }
+        assert!(ops.contains(&OperationId::Convert));
+        assert!(processing_tools_wheel_items(std::slice::from_ref(&svg)).is_empty());
+        let targets: Vec<_> = conversion_wheel_items(std::slice::from_ref(&svg))
+            .into_iter()
+            .map(|item| item.action)
+            .collect();
+        for format in [
+            ConvertFormat::Png,
+            ConvertFormat::Jpeg,
+            ConvertFormat::WebP,
+            ConvertFormat::Heic,
+            ConvertFormat::Avif,
+            ConvertFormat::Tiff,
+            ConvertFormat::Bmp,
+            ConvertFormat::Pdf,
+        ] {
+            assert!(targets.contains(&WheelAction::Convert(format)));
+        }
     }
 }

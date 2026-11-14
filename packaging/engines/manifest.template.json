@@ -1,11 +1,21 @@
 {
   "schema_version": 1,
   "engines": {
+    "bsdtar": {
+      "path": "engines/bsdtar",
+      "version": null,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "license": "BSD-2-Clause",
+      "source": null,
+      "executable": true,
+      "libraries": []
+    },
     "ffmpeg": {
       "path": "engines/ffmpeg",
       "version": "8.1.3-34-ga35157abb9",
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "license": "GPL-3.0-or-later",
+      "source": "https://github.com/BtbN/FFmpeg-Builds/releases/tag/autobuild-2026-11-05-12-48",
       "executable": true,
       "libraries": []
     },
@@ -14,14 +24,52 @@
       "version": "8.1.3-34-ga35157abb9",
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "license": "GPL-3.0-or-later",
+      "source": "https://github.com/BtbN/FFmpeg-Builds/releases/tag/autobuild-2026-11-05-12-48",
       "executable": true,
       "libraries": []
     },
     "ghostscript": {
       "path": "engines/gs",
-      "version": "10.05",
+      "version": "10.05.0",
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "license": "AGPL-3.0-or-later",
+      "source": "https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/tag/gs10050",
+      "executable": true,
+      "libraries": []
+    },
+    "heif-dec": {
+      "path": "engines/heif-dec",
+      "version": null,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "license": "MIT",
+      "source": null,
+      "executable": true,
+      "libraries": []
+    },
+    "heif-enc": {
+      "path": "engines/heif-enc",
+      "version": null,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "license": "MIT",
+      "source": null,
+      "executable": true,
+      "libraries": []
+    },
+    "jpegtran": {
+      "path": "engines/jpegtran",
+      "version": null,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "license": null,
+      "source": null,
+      "executable": true,
+      "libraries": []
+    },
+    "libreoffice": {
+      "path": "engines/libreoffice/program/soffice.bin",
+      "version": null,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "license": null,
+      "source": null,
       "executable": true,
       "libraries": []
     },
@@ -30,20 +78,27 @@
       "version": "159.0.8138.0",
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "license": "BSD-3-Clause",
+      "source": "https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium/8138",
       "executable": false,
       "libraries": []
     },
     "qpdf": {
       "path": "engines/qpdf",
-      "version": "12.4",
+      "version": "12.4.0",
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "license": "Apache-2.0",
+      "source": "https://github.com/qpdf/qpdf/releases/tag/v12.4.0",
       "executable": true,
       "libraries": []
     }
   },
   "libraries": {},
+  "resources": {},
   "recognized_dependencies": [
+    "libarchive.so.*",
+    "libaom.so.*",
+    "libde265.so.*",
+    "libx265.so.*",
     "libavcodec.so.*",
     "libavdevice.so.*",
     "libavfilter.so.*",
@@ -61,6 +116,9 @@
     "libgmp.so.*",
     "libgnutls.so.*",
     "libgs.so.*",
+    "libheif.so.*",
+    "heif_dec_*.so",
+    "heif_enc_*.so",
     "libhogweed.so.*",
     "libidn2.so.*",
     "libijs*.so.*",
