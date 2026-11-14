@@ -599,6 +599,10 @@ impl Backend for DocumentBackend {
                 .and_then(|s| s.to_str())
                 .unwrap_or("document");
 
+            // TXT is the one target with no container: a document with an
+            // empty body legitimately yields an empty file. Validate it by
+            // exact UTF-8 content instead of rejecting zero bytes.
+            let mut expected_txt: Option<Vec<u8>> = None;
             if opts.format == ConvertFormat::Pdf {
                 let mut doc = match text_pages_to_pdf(&pages) {
                     Ok(d) => d,
@@ -654,6 +658,9 @@ impl Backend for DocumentBackend {
                     }
                 };
 
+                if opts.format == ConvertFormat::Txt {
+                    expected_txt = Some(bytes.clone());
+                }
                 if let Err(e) = fs::write(tx.staging_path(), bytes) {
                     errors.push(JobError::EngineFailed {
                         message: format!("failed writing staging file: {e}"),
@@ -662,7 +669,30 @@ impl Backend for DocumentBackend {
                 }
             }
 
-            match tx.commit_cancellable(&NonEmptyValidator, &context.cancellation) {
+            let committed = match &expected_txt {
+                Some(expected) => {
+                    let validator = |path: &Path| -> Result<(), crate::EngineError> {
+                        let meta = fs::symlink_metadata(path).map_err(crate::EngineError::Io)?;
+                        let written = fs::read(path).map_err(crate::EngineError::Io)?;
+                        if !meta.file_type().is_file()
+                            || written != *expected
+                            || std::str::from_utf8(&written).is_err()
+                        {
+                            return Err(crate::EngineError::ValidationFailed {
+                                message: format!(
+                                    "TXT output does not match its source: {}",
+                                    path.display()
+                                ),
+                            });
+                        }
+                        Ok(())
+                    };
+                    tx.commit_cancellable(&validator, &context.cancellation)
+                }
+                None => tx.commit_cancellable(&NonEmptyValidator, &context.cancellation),
+            };
+
+            match committed {
                 Ok(p) => outputs.push(p),
                 Err(e) => errors.push(e.into()),
             }
