@@ -1244,10 +1244,14 @@ pub fn present_settings(
     advanced_page.add(&reset_group);
 
     if let Some(header) = find_header_bar(window.upcast_ref()) {
-        // Title on the left; search and Save together on the right.
-        header.set_show_title(false);
+        // "Entropy" on the left; search and Save together on the right. The
+        // centered title slot also hosts the search entry, so keep it shown
+        // and only blank the centered title text.
+        if let Some(centered) = find_descendant::<adw::WindowTitle>(header.upcast_ref()) {
+            centered.set_title("");
+        }
         let title = gtk::Label::builder()
-            .label("Settings")
+            .label("Entropy")
             .css_classes(["title"])
             .margin_start(6)
             .build();
