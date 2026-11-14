@@ -924,30 +924,40 @@ fn natural_size(widget: &impl IsA<gtk::Widget>) -> (f64, f64) {
 /// Shrink `label` (ellipsizing) until `widget`'s measured natural size
 /// satisfies `fits`, keeping at least `min_chars` characters. Returns the
 /// final size and whether it fits.
+///
+/// `GtkFixed` allocates children at their *minimum* size, and an ellipsizing
+/// label's minimum is just "…". The fitted label's natural width is therefore
+/// pinned as its minimum so the allocation shows the measured text.
 fn fit_label(
     widget: &impl IsA<gtk::Widget>,
     label: &gtk::Label,
     min_chars: i32,
     fits: impl Fn(f64, f64) -> bool,
 ) -> ((f64, f64), bool) {
+    label.set_size_request(-1, -1);
     label.set_max_width_chars(-1);
     let mut chars = label.text().chars().count() as i32;
-    loop {
+    let result = loop {
         let size = natural_size(widget);
         if fits(size.0, size.1) {
-            return (size, true);
+            break (size, true);
         }
         if chars <= min_chars.max(1) {
-            return (size, false);
+            break (size, false);
         }
         chars -= 1;
         label.set_max_width_chars(chars);
-    }
+    };
+    let (_, label_width, _, _) = label.measure(gtk::Orientation::Horizontal, -1);
+    label.set_size_request(label_width, -1);
+    result
 }
 
-/// Whether an axis-aligned `w`×`h` box centred at `(px, py)` (relative to
-/// the wheel centre) lies inside one petal: between `r_in` and `r_out`, and
-/// at least half a petal gap plus margin away from both petal edges.
+/// Whether a `w`×`h` label box centred at `(px, py)` (relative to the wheel
+/// centre) lies inside one petal: between `r_in` and `r_out`, and at least
+/// half a petal gap plus margin away from both petal edges. Centered icon and
+/// text content leaves the box corners empty, so corners are rounded by a
+/// third of the shorter side before testing.
 #[allow(clippy::too_many_arguments)]
 fn box_fits_petal(
     (px, py): (f64, f64),
@@ -975,13 +985,26 @@ fn box_fits_petal(
         let slack = half_angle - d.abs();
         slack >= 0.0 && (slack >= FRAC_PI_2 || r * slack.sin() >= side_clearance)
     };
-    (0..=STEPS).all(|i| {
-        let f = f64::from(i) / f64::from(STEPS);
-        point_ok(l + w * f, t)
-            && point_ok(l + w * f, t + h)
-            && point_ok(l, t + h * f)
-            && point_ok(l + w, t + h * f)
-    })
+    let corner = w.min(h) / 3.0;
+    let (hw, hh) = (w / 2.0 - corner, h / 2.0 - corner);
+    let straight_edges_ok = (0..=STEPS).all(|i| {
+        let f = f64::from(i) / f64::from(STEPS) * 2.0 - 1.0;
+        point_ok(px + hw * f, t)
+            && point_ok(px + hw * f, t + h)
+            && point_ok(l, py + hh * f)
+            && point_ok(l + w, py + hh * f)
+    });
+    straight_edges_ok
+        && (0..4).all(|quadrant| {
+            let (sx, sy) = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][quadrant];
+            (0..=STEPS).all(|i| {
+                let a = f64::from(i) / f64::from(STEPS) * FRAC_PI_2;
+                point_ok(
+                    px + sx * (hw + corner * a.cos()),
+                    py + sy * (hh + corner * a.sin()),
+                )
+            })
+        })
 }
 
 fn position_static_widgets(inner: &WheelInner) {
@@ -1012,13 +1035,18 @@ fn position_static_widgets(inner: &WheelInner) {
     );
 
     // Hub content stays inside the cancel circle.
-    let text_radius = (dead - 8.0).max(8.0);
+    let text_radius = (dead - 3.0).max(8.0);
     let in_hub = |w: f64, h: f64| {
         let half_h = h / 2.0;
         half_h <= text_radius && w / 2.0 <= (text_radius * text_radius - half_h * half_h).sqrt()
     };
     inner.hub_size.set_visible(false);
-    fit_label(&inner.hub, &inner.hub_label, 1, in_hub);
+    inner.hub_label.remove_css_class("compact");
+    let full = inner.hub_label.text().chars().count() as i32;
+    if !fit_label(&inner.hub, &inner.hub_label, full, in_hub).1 {
+        inner.hub_label.add_css_class("compact");
+        fit_label(&inner.hub, &inner.hub_label, 1, in_hub);
+    }
     if !inner.hub_size.text().is_empty() {
         inner.hub_size.set_visible(true);
         let (w, h) = natural_size(&inner.hub);
@@ -1142,7 +1170,7 @@ fn rebuild_entry_widgets(inner: &Rc<WheelInner>) {
         let label = gtk::Label::builder()
             .label(entry.label())
             .ellipsize(gtk::pango::EllipsizeMode::End)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .wrap_mode(gtk::pango::WrapMode::Word)
             .justify(gtk::Justification::Center)
             .css_classes(["wheel-wedge-label"])
             .build();
@@ -1181,23 +1209,27 @@ fn rebuild_entry_widgets(inner: &Rc<WheelInner>) {
         });
 
         let mid_angle = -FRAC_PI_2 + (index as f64 + 0.5) * wedge_angle;
-        // A single petal is a full ring; its label sits at the bottom.
-        let center = (
-            label_radius * mid_angle.cos(),
-            label_radius * mid_angle.sin(),
-        );
-        let fits = |w: f64, h: f64| {
-            box_fits_petal(
-                center,
-                w,
-                h,
-                mid_angle,
-                wedge_angle / 2.0,
-                r_in,
-                outer,
-                count,
-            )
+        // Axis-aligned label boxes fit diagonal petals best slightly off the
+        // radial midpoint, so search radii outward from the midpoint.
+        let place = |w: f64, h: f64| -> Option<(f64, f64)> {
+            (0..40).find_map(|step| {
+                let offset = f64::from((step + 1) / 2) * if step % 2 == 0 { 2.0 } else { -2.0 };
+                let radius = label_radius + offset;
+                let center = (radius * mid_angle.cos(), radius * mid_angle.sin());
+                box_fits_petal(
+                    center,
+                    w,
+                    h,
+                    mid_angle,
+                    wedge_angle / 2.0,
+                    r_in,
+                    outer,
+                    count,
+                )
+                .then_some(center)
+            })
         };
+        let fits = |w: f64, h: f64| place(w, h).is_some();
         // Measure inside the styled tree so theme CSS and fonts apply.
         inner.content.put(&button, 0.0, 0.0);
         let variants: &[PetalVariant] = if entry.is_format() {
@@ -1205,20 +1237,36 @@ fn rebuild_entry_widgets(inner: &Rc<WheelInner>) {
         } else {
             &ICON_VARIANTS
         };
+        // Prefer any variant that shows the full name; ellipsize only when
+        // no variant fits untruncated.
+        let full_chars = entry.label().chars().count() as i32;
         let mut size = (0.0, 0.0);
-        for &variant in variants {
-            apply_variant(&button, &image, &label, variant);
-            let (measured, ok) = if variant.lines > 0 {
-                fit_label(&button, &label, variant.min_chars, fits)
-            } else {
-                let measured = natural_size(&button);
-                (measured, fits(measured.0, measured.1))
-            };
-            size = measured;
-            if ok {
-                break;
+        'fit: for truncate in [false, true] {
+            for &variant in variants {
+                apply_variant(&button, &image, &label, variant);
+                let (measured, ok) = if variant.lines > 0 {
+                    let min_chars = if truncate {
+                        variant.min_chars
+                    } else {
+                        full_chars
+                    };
+                    fit_label(&button, &label, min_chars, fits)
+                } else if truncate {
+                    let measured = natural_size(&button);
+                    (measured, fits(measured.0, measured.1))
+                } else {
+                    continue;
+                };
+                size = measured;
+                if ok {
+                    break 'fit;
+                }
             }
         }
+        let center = place(size.0, size.1).unwrap_or((
+            label_radius * mid_angle.cos(),
+            label_radius * mid_angle.sin(),
+        ));
         inner.content.move_(
             &button,
             cx + center.0 - size.0 / 2.0,
@@ -2020,6 +2068,23 @@ mod tests {
                     for (i, button) in buttons.iter().enumerate() {
                         let (bx, by, bw, bh) = rect(button.upcast_ref());
                         assert!(bw > 0.0 && bh > 0.0, "button {i} allocated @ {case}");
+                        // GtkFixed allocates minimum size; an ellipsizing
+                        // label must still get its fitted natural width.
+                        let mut child = button.first_child();
+                        while let Some(w) = child {
+                            if let Some(label) = w.downcast_ref::<gtk::Label>()
+                                && label.is_visible()
+                            {
+                                let (_, nat, _, _) =
+                                    label.measure(gtk::Orientation::Horizontal, -1);
+                                assert!(
+                                    label.width() >= nat,
+                                    "label {i} squeezed to {} < {nat} @ {case}",
+                                    label.width()
+                                );
+                            }
+                            child = w.first_child().or_else(|| w.next_sibling());
+                        }
                         for (px, py) in [
                             (bx, by),
                             (bx + bw, by),

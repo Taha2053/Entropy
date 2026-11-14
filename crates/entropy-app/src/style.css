@@ -171,6 +171,11 @@
     font-weight: 600;
 }
 
+.wheel-hub-label.compact {
+    padding: 1px 4px;
+    font-size: 10px;
+}
+
 .wheel-hub-size {
     margin-top: 2px;
     font-size: 9px;
