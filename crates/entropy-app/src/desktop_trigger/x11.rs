@@ -816,6 +816,16 @@ impl X11Client {
         Ok(())
     }
 
+    /// Returns the window's actual top-left corner in physical root coordinates,
+    /// including any window-manager reparenting or placement adjustment.
+    pub fn window_root_origin(&self, window: Window) -> Result<Point, X11Error> {
+        let reply = self
+            .conn
+            .translate_coordinates(window, self.root, 0, 0)?
+            .reply()?;
+        Ok(Point::new(i32::from(reply.dst_x), i32::from(reply.dst_y)))
+    }
+
     /// Helper to send `_NET_WM_STATE` ClientMessage to root.
     fn send_net_wm_state_message(
         &self,

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use entropy_core::capabilities::WheelCategory;
 use entropy_core::config::{ModifierKey, Settings};
 use gtk::glib;
+use gtk::prelude::*;
 
 use crate::desktop_trigger::atspi::DolphinResolver;
 use crate::desktop_trigger::state_machine::{
@@ -196,11 +197,16 @@ pub fn start_trigger_daemon(
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_clone = stop_flag.clone();
     let initial_settings = settings.borrow().clone();
+    // The raw XDND target lives in physical root pixels; match the GTK wheel's
+    // scaled diameter so the whole visible disc accepts drops.
+    let target_size = initial_settings
+        .wheel_size
+        .saturating_mul(display_scale_factor());
 
     let thread = thread::Builder::new()
         .name("entropy-desktop-trigger".to_string())
         .spawn(move || {
-            run_daemon_loop(sender, stop_clone, initial_settings);
+            run_daemon_loop(sender, stop_clone, initial_settings, target_size);
         })
         .ok()?;
 
@@ -208,6 +214,14 @@ pub fn start_trigger_daemon(
         stop_flag,
         thread: Some(thread),
     })
+}
+
+/// Integer GDK surface scale (`GDK_SCALE`); X11 applies one scale to all monitors.
+fn display_scale_factor() -> u32 {
+    gtk::gdk::Display::default()
+        .and_then(|display| display.monitors().item(0))
+        .and_then(|monitor| monitor.downcast::<gtk::gdk::Monitor>().ok())
+        .map_or(1, |monitor| monitor.scale_factor().max(1) as u32)
 }
 
 fn build_modifier_bindings(settings: &Settings) -> ModifierBindings {
@@ -254,6 +268,7 @@ fn run_daemon_loop(
     ui_sender: Sender<DaemonUiMessage>,
     stop_flag: Arc<AtomicBool>,
     settings: Settings,
+    xdnd_target_size: u32,
 ) {
     let client = match X11Client::connect() {
         Ok(c) => c,
@@ -264,7 +279,7 @@ fn run_daemon_loop(
 
     let xdnd_controller = if settings.drag_trigger_enabled {
         match XdndController::spawn(XdndConfig::new(
-            settings.wheel_size,
+            xdnd_target_size,
             settings.drag_distance_threshold_px,
             Duration::from_millis(u64::from(settings.drag_hover_delay_ms)),
         )) {

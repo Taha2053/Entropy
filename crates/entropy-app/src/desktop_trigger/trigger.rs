@@ -85,18 +85,37 @@ pub trait Trigger {
     fn cancel(&self);
 }
 
-/// Convert a root-coordinate pointer into wheel-local coordinates for an overlay
-/// centered on `anchor` with a custom top padding offset.
-pub fn wheel_local_point_with_offset(
+/// Physical X11 geometry `(x, y, width, height)` placing an overlay window of
+/// `logical_size` so the logical point `center` inside it lands on the physical
+/// root `anchor`. `scale` is the integer GDK surface scale (`GDK_SCALE`).
+pub fn overlay_physical_geometry(
     anchor: Point,
-    point: Point,
-    wheel_size: u32,
-    top_offset: f64,
-) -> (f64, f64) {
-    let half = f64::from(wheel_size) / 2.0;
+    logical_size: (i32, i32),
+    center: (f64, f64),
+    scale: i32,
+) -> (i32, i32, u32, u32) {
+    let scale = scale.max(1);
+    let s = f64::from(scale);
     (
-        half + f64::from(point.x) - f64::from(anchor.x),
-        half + top_offset + f64::from(point.y) - f64::from(anchor.y),
+        anchor.x.saturating_sub((center.0 * s).round() as i32),
+        anchor.y.saturating_sub((center.1 * s).round() as i32),
+        logical_size.0.max(1).saturating_mul(scale) as u32,
+        logical_size.1.max(1).saturating_mul(scale) as u32,
+    )
+}
+
+/// Convert a physical root pointer into logical widget-local coordinates given the
+/// window's actual physical root origin and the widget's logical offset inside it.
+pub fn root_to_widget_local(
+    point: Point,
+    window_origin: Point,
+    scale: i32,
+    widget_offset: (f64, f64),
+) -> (f64, f64) {
+    let s = f64::from(scale.max(1));
+    (
+        (f64::from(point.x) - f64::from(window_origin.x)) / s - widget_offset.0,
+        (f64::from(point.y) - f64::from(window_origin.y)) / s - widget_offset.1,
     )
 }
 
@@ -119,32 +138,54 @@ mod tests {
     }
 
     #[test]
-    fn padded_coordinates_preserve_cancel_center_and_large_root_coordinates() {
-        let anchor = Point::new(i32::MIN, i32::MAX);
+    fn root_mapping_preserves_direction_and_extreme_root_coordinates() {
+        let origin = Point::new(i32::MIN, i32::MAX);
         assert_eq!(
-            wheel_local_point_with_offset(anchor, anchor, 360, 62.0),
-            (180.0, 242.0)
+            root_to_widget_local(Point::new(i32::MAX, i32::MIN), origin, 1, (0.0, 0.0)),
+            (4_294_967_295.0, -4_294_967_295.0)
         );
+        let (x, y, _, _) = overlay_physical_geometry(
+            Point::new(i32::MIN, i32::MIN),
+            (320, 420),
+            (160.0, 222.0),
+            2,
+        );
+        assert_eq!((x, y), (i32::MIN, i32::MIN));
+    }
+
+    #[test]
+    fn scaled_overlay_places_wheel_center_under_physical_anchor() {
+        let anchor = Point::new(1000, 800);
+        // 320 logical wheel, 62 px top padding, GDK_SCALE=2.
+        let center = (160.0, 62.0 + 160.0);
+        let (x, y, w, h) = overlay_physical_geometry(anchor, (320, 420), center, 2);
+        assert_eq!((x, y, w, h), (680, 356, 640, 840));
+        let origin = Point::new(x, y);
+        assert_eq!(root_to_widget_local(anchor, origin, 2, (0.0, 0.0)), center);
+        // 100 physical px right is 50 logical px at scale 2.
         assert_eq!(
-            wheel_local_point_with_offset(anchor, Point::new(i32::MAX, i32::MIN), 360, 0.0),
-            (4_294_967_475.0, -4_294_967_115.0)
+            root_to_widget_local(Point::new(1100, 800), origin, 2, (0.0, 0.0)),
+            (210.0, 222.0)
+        );
+        // Moving up at scale 1 moves up the same logical amount.
+        let (x, y, _, _) = overlay_physical_geometry(anchor, (320, 420), center, 1);
+        assert_eq!(
+            root_to_widget_local(Point::new(1000, 680), Point::new(x, y), 1, (0.0, 0.0)),
+            (160.0, 102.0)
         );
     }
 
     #[test]
-    fn wheel_local_point_preserves_center_and_direction() {
-        let anchor = Point::new(500, 300);
+    fn local_mapping_follows_actual_window_origin_and_widget_offset() {
+        // WM shifted the window 30,40 physical px from requested; widget sits 8,4
+        // logical px inside the window (CSS/container offset) at scale 2.
+        let actual_origin = Point::new(710, 396);
+        let local = root_to_widget_local(Point::new(1000, 800), actual_origin, 2, (8.0, 4.0));
+        assert_eq!(local, (137.0, 198.0));
+        // Scale values below 1 are treated as 1 instead of dividing by zero.
         assert_eq!(
-            wheel_local_point_with_offset(anchor, anchor, 360, 0.0),
-            (180.0, 180.0)
-        );
-        assert_eq!(
-            wheel_local_point_with_offset(anchor, Point::new(500, 180), 360, 0.0),
-            (180.0, 60.0)
-        );
-        assert_eq!(
-            wheel_local_point_with_offset(anchor, Point::new(700, 300), 360, 0.0),
-            (380.0, 180.0)
+            root_to_widget_local(Point::new(10, 10), Point::new(0, 0), 0, (0.0, 0.0)),
+            (10.0, 10.0)
         );
     }
 }

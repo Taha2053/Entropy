@@ -225,7 +225,7 @@ impl Default for Settings {
             conversion_modifier: ModifierKey::Shift,
             tools_modifier: ModifierKey::Control,
             actions_modifier: ModifierKey::Alt,
-            wheel_size: 280,
+            wheel_size: 320,
             wheel_opacity: 0.96,
             hold_delay_ms: 350,
             sticky_keys_mode: false,
@@ -384,7 +384,7 @@ impl fmt::Display for ValidationError {
                 write!(f, "conversion, tools, and actions modifiers must be unique")
             }
             Self::WheelSizeOutOfRange { value } => {
-                write!(f, "wheel size {value} is outside 280–440 logical pixels")
+                write!(f, "wheel size {value} is outside 240–440 logical pixels")
             }
             Self::WheelOpacityOutOfRange { value } => {
                 write!(f, "wheel opacity {value} is outside 0.65–1.0")
@@ -1219,7 +1219,8 @@ concurrency = 2
         assert_eq!(loaded.conversion_modifier, ModifierKey::Shift);
         assert_eq!(loaded.tools_modifier, ModifierKey::Control);
         assert_eq!(loaded.actions_modifier, ModifierKey::Alt);
-        assert_eq!(loaded.wheel_size, 280);
+        let explicit: Settings = toml::from_str("wheel_size = 280\n").expect("saved size");
+        assert_eq!(explicit.wheel_size, 280, "explicit preference is preserved");
         assert!((loaded.wheel_opacity - 0.96).abs() < f64::EPSILON);
         assert_eq!(loaded.hold_delay_ms, 350);
         assert!(loaded.conversion_enabled);

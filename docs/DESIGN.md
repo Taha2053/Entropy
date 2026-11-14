@@ -46,7 +46,8 @@ Left-align instructional copy. Center only the drop target and wheel because the
 - Hold mode starts on shortcut press and commits on release outside the dead zone. Toggle mode commits with click or Enter; Escape cancels.
 - Arrow keys rotate selection; Home clears; Enter confirms. Labels remain horizontal and never rotate with wedges.
 - Motion duration: 120 ms open, 80 ms selection. Reduced-motion removes interpolation but preserves state changes.
-- The wheel scales from 280 to 440 logical px and is clamped to the active monitor work area where the platform exposes it.
+- The wheel defaults to 320 logical px, adjustable from 240 to 440; explicit saved sizes remain unchanged.
+- Drawing, labels, hover, and pointer activation share the configured wheel geometry. Rectangular label bounds do not override wedge selection. X11 placement and drag targets account for display scale; sampled root coordinates map through the actual window origin into logical widget coordinates.
 
 ## Accessibility
 

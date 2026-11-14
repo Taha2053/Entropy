@@ -29,7 +29,7 @@ pub const MIN_DIAMETER: f64 = 240.0;
 /// Maximum wheel diameter in logical pixels.
 pub const MAX_DIAMETER: f64 = 440.0;
 /// Default wheel diameter in logical pixels.
-pub const DEFAULT_WHEEL_SIZE: i32 = 280;
+pub const DEFAULT_WHEEL_SIZE: i32 = 320;
 /// Top padding above the wheel circle to allow comfortable clearance for the category buttons.
 pub const WHEEL_TOP_PADDING: f64 = 62.0;
 /// Extra vertical space in the widget allocation for top buttons and bottom badge.
@@ -287,13 +287,15 @@ impl RadialWheel {
         area.set_focusable(true);
         area.set_content_width(w);
         area.set_content_height(h);
-        area.set_halign(gtk::Align::Center);
-        area.set_valign(gtk::Align::Center);
+        // Renderer, button layer, and pointer controllers (on `root`) share
+        // the root origin; geometry derives only from the configured size.
+        area.set_halign(gtk::Align::Start);
+        area.set_valign(gtk::Align::Start);
         area.update_property(&[gtk::accessible::Property::Label("Action wheel")]);
 
         let content = gtk::Fixed::new();
-        content.set_halign(gtk::Align::Center);
-        content.set_valign(gtk::Align::Center);
+        content.set_halign(gtk::Align::Start);
+        content.set_valign(gtk::Align::Start);
         content.set_size_request(w, h);
         content.set_opacity(0.0);
 
@@ -890,6 +892,10 @@ fn rebuild_entry_widgets(inner: &Rc<WheelInner>) {
             .tooltip_text(entry.accessible_description())
             .width_request(button_width)
             .height_request(button_height)
+            // Pointer hover/click resolve through polar `hit_test` on the
+            // root; rectangular button hit areas overlap neighbouring
+            // wedges. Buttons stay focusable and keyboard/AT activatable.
+            .can_target(false)
             .build();
         button.update_property(&[
             gtk::accessible::Property::Label(entry.label()),
@@ -898,15 +904,6 @@ fn rebuild_entry_widgets(inner: &Rc<WheelInner>) {
         if inner.selected.get() == Some(index) {
             button.add_css_class("selected");
         }
-
-        let motion = gtk::EventControllerMotion::new();
-        let weak = Rc::downgrade(inner);
-        motion.connect_enter(move |_, _, _| {
-            if let Some(inner) = weak.upgrade() {
-                set_selected(&inner, Some(index));
-            }
-        });
-        button.add_controller(motion);
 
         let weak = Rc::downgrade(inner);
         button.connect_clicked(move |_| {
@@ -953,26 +950,26 @@ fn is_interactable(inner: &WheelInner) -> bool {
 }
 
 fn widget_center(inner: &WheelInner) -> (f64, f64) {
-    let w = inner.area.width() as f64;
-    let size = inner.wheel_size.get() as f64;
-    let cx = if w <= 0.0 { size / 2.0 } else { w / 2.0 };
-    let cy = WHEEL_TOP_PADDING + size / 2.0;
-    (cx, cy)
+    wheel_center(inner.wheel_size.get())
 }
 
-/// Compute outer and dead-zone radii from the current logical-pixel
-/// allocation. The natural request is the usable minimum, but constrained
-/// monitors may allocate less; never draw outside that allocation.
 fn effective_radii(inner: &WheelInner) -> (f64, f64) {
-    let width = inner.area.width().max(0) as f64;
-    let height = inner.area.height().max(0) as f64;
-    let mut diameter = width.min(height).min(MAX_DIAMETER);
-    if diameter <= 0.0 {
-        diameter = (inner.wheel_size.get() as f64).min(MAX_DIAMETER);
-    }
+    wheel_radii(inner.wheel_size.get())
+}
+
+/// Wheel centre in root-widget logical coordinates for a configured size.
+/// Derived from the size, never from a possibly stale allocation, so
+/// placement right after a resize matches drawing and hit-testing.
+fn wheel_center(size: i32) -> (f64, f64) {
+    let size = f64::from(size);
+    (size / 2.0, WHEEL_TOP_PADDING + size / 2.0)
+}
+
+/// Outer and dead-zone radii for a configured size.
+fn wheel_radii(size: i32) -> (f64, f64) {
+    let diameter = f64::from(size).clamp(MIN_DIAMETER, MAX_DIAMETER);
     let outer = (diameter * RING_DIAMETER_RATIO) / 2.0;
-    let dead = outer * DEAD_ZONE_FRACTION;
-    (outer, dead)
+    (outer, outer * DEAD_ZONE_FRACTION)
 }
 
 fn set_selected(inner: &Rc<WheelInner>, idx: Option<usize>) {
@@ -1286,33 +1283,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn padded_root_coordinates_match_actual_wedge_geometry() {
-        use crate::desktop_trigger::state_machine::Point;
-        use crate::desktop_trigger::trigger::wheel_local_point_with_offset;
-
-        let anchor = Point::new(500, 400);
-        for size in [240, 280, 360, 440] {
-            let center = (
-                f64::from(size) / 2.0,
-                WHEEL_TOP_PADDING + f64::from(size) / 2.0,
-            );
-            let outer = f64::from(size) * RING_DIAMETER_RATIO / 2.0;
-            let dead = outer * DEAD_ZONE_FRACTION;
-            let zone_at = |point, count| {
-                let local = wheel_local_point_with_offset(anchor, point, size, WHEEL_TOP_PADDING);
-                hit_test((local.0 - center.0, local.1 - center.1), outer, dead, count)
-            };
-            assert_eq!(zone_at(anchor, 4), HitZone::Center);
-            assert_eq!(zone_at(Point::new(500, 330), 4), HitZone::Wedge(0));
-            assert_eq!(zone_at(Point::new(500, 330), 0), HitZone::Outside);
-            let outside = Point::new(500 + outer.ceil() as i32, 400);
-            assert_eq!(zone_at(outside, 4), HitZone::Outside);
+    fn configured_size_alone_defines_wheel_geometry() {
+        for size in [240, 280, 320, 360, 440] {
+            let (cx, cy) = wheel_center(size);
+            let (outer, dead) = wheel_radii(size);
+            assert_eq!(cx, f64::from(size) / 2.0);
+            assert_eq!(cy, WHEEL_TOP_PADDING + f64::from(size) / 2.0);
+            assert_eq!(outer, f64::from(size) * RING_DIAMETER_RATIO / 2.0);
+            let zone_at = |x: f64, y: f64, count| hit_test((x - cx, y - cy), outer, dead, count);
+            assert_eq!(zone_at(cx, cy, 4), HitZone::Center);
+            assert_eq!(zone_at(cx, cy - (outer + dead) / 2.0, 4), HitZone::Wedge(0));
+            assert_eq!(zone_at(cx, cy - (outer + dead) / 2.0, 0), HitZone::Outside);
+            assert_eq!(zone_at(cx + outer.ceil() + 1.0, cy, 4), HitZone::Outside);
         }
-        let outer = 360.0 * RING_DIAMETER_RATIO / 2.0;
-        assert_eq!(
-            hit_test((160.0, 0.0), outer, outer * DEAD_ZONE_FRACTION, 4),
-            HitZone::Outside
-        );
     }
 
     #[test]
@@ -1461,5 +1444,231 @@ mod tests {
             "Ctrl + Drag"
         );
         assert_eq!(WheelCategory::FileActions.shortcut_hint(), "Alt + Drag");
+    }
+
+    /// Real GTK + X11 regression: mounts the wheel, resizes it, and drives
+    /// the pointer through XTest. Run on an isolated Xvfb only, e.g.
+    /// `DISPLAY=:99 GDK_BACKEND=x11 GDK_SCALE=2 cargo test -p entropy-app
+    /// wheel_gtk_pointer_matches_rendered_wedges -- --ignored --test-threads=1`.
+    #[test]
+    #[ignore = "needs an isolated X11 display (Xvfb) without a window manager"]
+    fn wheel_gtk_pointer_matches_rendered_wedges() {
+        use std::time::{Duration, Instant};
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{self, ConnectionExt as _};
+        use x11rb::protocol::xtest::ConnectionExt as _;
+
+        const TITLE: &str = "entropy-wheel-geometry-test";
+        gtk::init().expect("GTK init");
+        let pump = |ms: u64| {
+            let ctx = glib::MainContext::default();
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                while ctx.iteration(false) {}
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let wheel = RadialWheel::new();
+        let committed = Rc::new(RefCell::new(Vec::<WheelAction>::new()));
+        {
+            let committed = committed.clone();
+            wheel.connect_action_activate(move |a| committed.borrow_mut().push(a));
+        }
+        let window = gtk::Window::builder()
+            .title(TITLE)
+            .decorated(false)
+            .child(wheel.widget())
+            .build();
+        window.present();
+        pump(300);
+
+        let (conn, screen) = x11rb::connect(None).expect("X11 connection");
+        let root_win = conn.setup().roots[screen].root;
+        let net_wm_name = conn
+            .intern_atom(false, b"_NET_WM_NAME")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let toplevel = conn
+            .query_tree(root_win)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .children
+            .into_iter()
+            .find(|&w| {
+                conn.get_property(false, w, net_wm_name, xproto::AtomEnum::ANY, 0, 64)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .is_some_and(|p| p.value == TITLE.as_bytes())
+            })
+            .expect("test toplevel on X root");
+        let move_to = |x: f64, y: f64| {
+            // Wheel coordinates are logical root-widget coordinates; X11 root
+            // coordinates are physical pixels.
+            let scale = f64::from(window.scale_factor());
+            let origin = wheel
+                .widget()
+                .compute_point(&window, &gtk::graphene::Point::new(0.0, 0.0))
+                .expect("wheel inside window");
+            let (sx, sy) = window.surface_transform();
+            let lx = f64::from(origin.x()) + sx + x;
+            let ly = f64::from(origin.y()) + sy + y;
+            let t = conn
+                .translate_coordinates(toplevel, root_win, 0, 0)
+                .unwrap()
+                .reply()
+                .unwrap();
+            let px = (f64::from(t.dst_x) + lx * scale).round() as i16;
+            let py = (f64::from(t.dst_y) + ly * scale).round() as i16;
+            conn.xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 0, 0, root_win, px, py, 0)
+                .unwrap();
+            conn.flush().unwrap();
+        };
+        let click = || {
+            for kind in [xproto::BUTTON_PRESS_EVENT, xproto::BUTTON_RELEASE_EVENT] {
+                conn.xtest_fake_input(kind, 1, 0, root_win, 0, 0, 0)
+                    .unwrap();
+            }
+            conn.flush().unwrap();
+        };
+
+        let actions = [
+            FileManagementAction::Float,
+            FileManagementAction::Copy,
+            FileManagementAction::Move,
+            FileManagementAction::CopyPath,
+            FileManagementAction::Inspect,
+            FileManagementAction::Rename,
+            FileManagementAction::Duplicate,
+            FileManagementAction::FindDuplicates,
+        ];
+        let accent = HexColor {
+            r: 0x31,
+            g: 0x57,
+            b: 0xD5,
+        };
+        let mut overlap_cases = 0;
+        for size in [240_u32, 440, 320] {
+            for count in [4_usize, 8] {
+                let items = actions[..count]
+                    .iter()
+                    .map(|&a| WheelItem {
+                        action: WheelAction::FileAction(a),
+                        label: "Action",
+                        icon: "",
+                        loss: LossClass::Lossless,
+                        description: "",
+                    })
+                    .collect();
+                wheel.set_visual_options(size, 1.0, false, &accent);
+                wheel.set_wheel_items(WheelCategory::FileActions, items);
+                wheel.open(WheelMode::Toggle);
+                pump(250);
+
+                let inner = &wheel.inner;
+                let root = inner.root.clone();
+                let origin = |w: &gtk::Widget| {
+                    let p = w
+                        .compute_point(&root, &gtk::graphene::Point::new(0.0, 0.0))
+                        .expect("descendant of wheel root");
+                    (f64::from(p.x()), f64::from(p.y()))
+                };
+                // Renderer (area), button layer (content), and pointer
+                // controllers (root) must share one coordinate origin.
+                assert_eq!(
+                    origin(inner.area.upcast_ref()),
+                    (0.0, 0.0),
+                    "area origin @ {size}"
+                );
+                assert_eq!(
+                    origin(inner.content.upcast_ref()),
+                    (0.0, 0.0),
+                    "content origin @ {size}"
+                );
+                let (cx, cy) = widget_center(inner);
+                let (outer, dead) = effective_radii(inner);
+                assert!(
+                    (cx - f64::from(size) / 2.0).abs() < 0.5,
+                    "cx @ {size}: {cx}"
+                );
+                assert!(
+                    (outer - f64::from(size) * RING_DIAMETER_RATIO / 2.0).abs() < 0.5,
+                    "outer radius follows configured size {size}: {outer}"
+                );
+
+                let buttons = inner.entry_buttons.borrow().clone();
+                assert_eq!(buttons.len(), count);
+                let mut overlap = None;
+                for (i, button) in buttons.iter().enumerate() {
+                    let (bx, by) = origin(button.upcast_ref());
+                    let (bw, bh) = (f64::from(button.width()), f64::from(button.height()));
+                    let zone =
+                        hit_test((bx + bw / 2.0 - cx, by + bh / 2.0 - cy), outer, dead, count);
+                    assert_eq!(zone, HitZone::Wedge(i), "button {i} centre @ size {size}");
+                    // A point inside button i's rectangle that is polar-wise in another wedge.
+                    for step_y in 1..10 {
+                        for step_x in 1..10 {
+                            let (px, py) = (
+                                bx + bw * f64::from(step_x) / 10.0,
+                                by + bh * f64::from(step_y) / 10.0,
+                            );
+                            if let HitZone::Wedge(j) =
+                                hit_test((px - cx, py - cy), outer, dead, count)
+                                && j != i
+                                && overlap.is_none()
+                            {
+                                overlap = Some((px, py, j));
+                            }
+                        }
+                    }
+                }
+
+                // Hover over a wedge interior first, then the overlap point.
+                let radius = (outer + dead) / 2.0;
+                let angle = -FRAC_PI_2 + TAU / (2.0 * count as f64);
+                move_to(cx + radius * angle.cos(), cy + radius * angle.sin());
+                pump(150);
+                assert_eq!(
+                    inner.selected.get(),
+                    Some(0),
+                    "polar hover @ {size}/{count}"
+                );
+                let Some((px, py, j)) = overlap else {
+                    wheel.close();
+                    pump(100);
+                    continue;
+                };
+                overlap_cases += 1;
+                move_to(px, py);
+                pump(150);
+                assert_eq!(
+                    inner.selected.get(),
+                    Some(j),
+                    "rect/polar overlap hover @ {size}/{count}"
+                );
+                for (k, b) in buttons.iter().enumerate() {
+                    assert_eq!(
+                        b.has_css_class("selected"),
+                        k == j,
+                        "highlight {k} @ {size}/{count}"
+                    );
+                }
+                committed.borrow_mut().clear();
+                click();
+                pump(200);
+                assert_eq!(
+                    committed.borrow().as_slice(),
+                    &[WheelAction::FileAction(actions[j])],
+                    "click commits polar wedge @ {size}/{count}"
+                );
+                pump(100);
+            }
+        }
+        assert!(overlap_cases > 0, "no rectangular/polar overlap exercised");
+        window.close();
+        pump(50);
     }
 }

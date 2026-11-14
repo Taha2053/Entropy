@@ -12,7 +12,8 @@ use entropy_core::config::{CollisionPolicy as ConfigCollisionPolicy, Settings};
 use gtk::{gdk, glib};
 
 use crate::app::{StatusModel, detect_files_helper, execute_wheel_action};
-use crate::desktop_trigger::trigger::wheel_local_point_with_offset;
+use crate::desktop_trigger::state_machine::Point;
+use crate::desktop_trigger::trigger::{overlay_physical_geometry, root_to_widget_local};
 use crate::desktop_trigger::xdnd::validate_local_paths;
 use crate::platform::NotificationController;
 use crate::processing::ProcessingService;
@@ -36,6 +37,10 @@ pub struct OverlaySession {
     notifications: NotificationController,
     settings: Rc<RefCell<Settings>>,
     x11_client: RefCell<Option<crate::desktop_trigger::x11::X11Client>>,
+    /// Physical root origin last requested for the daemon window; used when the
+    /// actual origin cannot be queried.
+    placed_origin: Cell<(i32, i32)>,
+    overlay_xid: Rc<Cell<Option<u32>>>,
 }
 fn compute_total_size(paths: &[PathBuf]) -> Option<String> {
     let sum: u64 = paths
@@ -133,6 +138,8 @@ impl OverlaySession {
             notifications,
             settings,
             x11_client: RefCell::new(x11_client),
+            placed_origin: Cell::new((0, 0)),
+            overlay_xid: Rc::new(Cell::new(None)),
         })
     }
 
@@ -363,13 +370,34 @@ impl OverlaySession {
         self.processing.clone()
     }
 
+    /// Wheel widget's logical offset inside the X11 window (surface transform plus
+    /// container layout); zero before the first allocation.
+    fn widget_offset(&self) -> (f64, f64) {
+        let (sx, sy) = self.window.surface_transform();
+        let p = self
+            .wheel
+            .widget()
+            .compute_point(&self.window, &gtk::graphene::Point::new(0.0, 0.0))
+            .map_or((0.0, 0.0), |p| (f64::from(p.x()), f64::from(p.y())));
+        (sx + p.0, sy + p.1)
+    }
+
+    /// Map a physical X11 root point to logical wheel-widget coordinates using the
+    /// window's actual root origin and GDK scale.
     fn local_point(&self, root_x: i32, root_y: i32) -> (f64, f64) {
-        let (ax, ay) = self.anchor.get();
-        wheel_local_point_with_offset(
-            crate::desktop_trigger::state_machine::Point::new(ax, ay),
-            crate::desktop_trigger::state_machine::Point::new(root_x, root_y),
-            self.wheel_size.get() as u32,
-            crate::wheel::WHEEL_TOP_PADDING,
+        let actual = self.x11_client.borrow().as_ref().and_then(|client| {
+            let xid = self.overlay_xid.get()?;
+            client.window_root_origin(xid).ok()
+        });
+        let origin = actual.unwrap_or_else(|| {
+            let (x, y) = self.placed_origin.get();
+            Point::new(x, y)
+        });
+        root_to_widget_local(
+            Point::new(root_x, root_y),
+            origin,
+            self.window.scale_factor(),
+            self.widget_offset(),
         )
     }
 
@@ -385,13 +413,18 @@ impl OverlaySession {
     fn reposition_x11(&self, root_x: i32, root_y: i32) {
         let w = self.wheel_size.get();
         let h = w + crate::wheel::WHEEL_EXTRA_HEIGHT as i32;
-        let cx = w / 2;
-        let cy = crate::wheel::WHEEL_TOP_PADDING as i32 + w / 2;
-        let x = root_x - cx;
-        let y = root_y - cy;
-        let size_w = w as u32;
-        let size_h = h as u32;
-
+        let (ox, oy) = self.widget_offset();
+        let center = (
+            ox + f64::from(w) / 2.0,
+            oy + crate::wheel::WHEEL_TOP_PADDING + f64::from(w) / 2.0,
+        );
+        let (x, y, size_w, size_h) = overlay_physical_geometry(
+            Point::new(root_x, root_y),
+            (w, h),
+            center,
+            self.window.scale_factor(),
+        );
+        self.placed_origin.set((x, y));
         let mut client_opt = self.x11_client.borrow_mut();
         if client_opt.is_none() {
             *client_opt = crate::desktop_trigger::x11::X11Client::connect().ok();
@@ -400,10 +433,12 @@ impl OverlaySession {
             && let Ok(Some(xid)) =
                 client.find_window_by_pid_and_title(Some(std::process::id()), DAEMON_OVERLAY_TITLE)
         {
+            self.overlay_xid.set(Some(xid));
             let _ = client.configure_overlay_window_properties(xid);
             let _ = client.configure_window_position_and_size(xid, x, y, size_w, size_h);
         }
 
+        let overlay_xid = self.overlay_xid.clone();
         glib::timeout_add_local_once(Duration::from_millis(1), move || {
             let Ok(client) = crate::desktop_trigger::x11::X11Client::connect() else {
                 return;
@@ -413,6 +448,7 @@ impl OverlaySession {
             else {
                 return;
             };
+            overlay_xid.set(Some(xid));
             let _ = client.configure_overlay_window_properties(xid);
             let _ = client.configure_window_position_and_size(xid, x, y, size_w, size_h);
             eprintln!("[drag] visual-mapped anchor={root_x},{root_y}");
@@ -436,14 +472,19 @@ fn center_standalone_overlay_on_pointer(window: &adw::ApplicationWindow, w: i32,
     let Ok(pointer) = client.poll_snapshot() else {
         return;
     };
-    let x = i32::from(pointer.root_x) - w / 2;
-    let y = i32::from(pointer.root_y) - (crate::wheel::WHEEL_TOP_PADDING as i32 + w / 2);
-    window.connect_map(move |_| {
+    let anchor = Point::new(i32::from(pointer.root_x), i32::from(pointer.root_y));
+    window.connect_map(move |window| {
         let Ok(windows) = client.find_windows_by_pid_and_title(pid, TITLE) else {
             return;
         };
+        let center = (
+            f64::from(w) / 2.0,
+            crate::wheel::WHEEL_TOP_PADDING + f64::from(w) / 2.0,
+        );
+        let (x, y, pw, ph) =
+            overlay_physical_geometry(anchor, (w, h), center, window.scale_factor());
         if let Some(xid) = windows.into_iter().find(|xid| !existing.contains(xid)) {
-            let _ = client.configure_window_position_and_size(xid, x, y, w as u32, h as u32);
+            let _ = client.configure_window_position_and_size(xid, x, y, pw, ph);
         }
     });
 }
@@ -642,4 +683,72 @@ pub fn build_overlay_window(
     };
     wheel.open(configured_mode);
     wheel.widget().grab_focus();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Isolated-X11 smoke: run under Xvfb with `GDK_BACKEND=x11` and `GDK_SCALE=1`
+    /// or `2`: `cargo test -p entropy-app overlay::tests -- --ignored`.
+    #[test]
+    #[ignore = "requires an isolated X11 display (Xvfb)"]
+    fn daemon_overlay_maps_physical_anchor_to_logical_wheel_center() {
+        adw::init().expect("GTK/X11 display");
+        let app = adw::Application::new(
+            Some("dev.entropy.OverlaySmoke"),
+            gtk::gio::ApplicationFlags::NON_UNIQUE,
+        );
+        app.register(None::<&gtk::gio::Cancellable>)
+            .expect("register");
+        let settings = Rc::new(RefCell::new(Settings::default()));
+        let size = settings.borrow().wheel_size as f64;
+        let session = OverlaySession::new(
+            &app,
+            settings,
+            None,
+            Rc::new(Cell::new(false)),
+            NotificationController::new(&app, false),
+        );
+        let anchor = (900, 700);
+        session.show_at(anchor.0, anchor.1, WheelCategory::Conversion, &[], &[]);
+
+        let ctx = glib::MainContext::default();
+        let settle = |ms| {
+            let deadline = std::time::Instant::now() + Duration::from_millis(ms);
+            while std::time::Instant::now() < deadline {
+                while ctx.iteration(false) {}
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        settle(2000);
+        // Re-place after allocation so widget offsets are real, then settle.
+        session.reposition_x11(anchor.0, anchor.1);
+        settle(500);
+
+        let scale = session.window.scale_factor();
+        let xid = session.overlay_xid.get().expect("overlay window mapped");
+        let client = crate::desktop_trigger::x11::X11Client::connect().expect("x11");
+        let origin = client.window_root_origin(xid).expect("origin");
+        let (ox, oy) = session.widget_offset();
+        let center = (size / 2.0, crate::wheel::WHEEL_TOP_PADDING + size / 2.0);
+        assert_eq!(
+            (
+                f64::from(anchor.0 - origin.x),
+                f64::from(anchor.1 - origin.y)
+            ),
+            (
+                (ox + center.0) * f64::from(scale),
+                (oy + center.1) * f64::from(scale)
+            ),
+            "window placed in physical pixels at scale {scale}"
+        );
+        let (lx, ly) = session.local_point(anchor.0, anchor.1);
+        assert!(
+            (lx - center.0).abs() < 0.5 && (ly - center.1).abs() < 0.5,
+            "{lx},{ly}"
+        );
+        let (rx, _) = session.local_point(anchor.0 + 100 * scale, anchor.1);
+        assert!((rx - (center.0 + 100.0)).abs() < 0.5, "{rx}");
+    }
 }
