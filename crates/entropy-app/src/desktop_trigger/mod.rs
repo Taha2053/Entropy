@@ -14,11 +14,20 @@
 #![allow(clippy::redundant_closure)]
 #![allow(clippy::map_identity)]
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Native KDE Plasma/X11 trigger primitives.
+//! Desktop trigger primitives: native KDE Plasma/X11 on Linux, Windows 10/11 on Windows.
 
+#[cfg(unix)]
 pub mod atspi;
+#[cfg(unix)]
 pub mod daemon;
+#[cfg(windows)]
+#[path = "win_daemon.rs"]
+pub mod daemon;
+pub mod paths;
 pub mod state_machine;
 pub mod trigger;
+pub mod window;
+#[cfg(unix)]
 pub mod x11;
+#[cfg(unix)]
 pub mod xdnd;

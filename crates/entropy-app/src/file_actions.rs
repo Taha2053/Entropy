@@ -18,7 +18,7 @@ fn validate(paths: &[PathBuf]) -> Result<(), String> {
     if paths.is_empty() || paths.len() > 500 {
         return Err("Select between 1 and 500 local items".into());
     }
-    crate::desktop_trigger::xdnd::validate_local_paths(paths).map_err(|e| e.to_string())?;
+    crate::desktop_trigger::paths::validate_local_paths(paths).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -350,7 +350,7 @@ mod tests {
         for path in paths {
             let file = gio::File::for_path(&path);
             let uri = file.uri();
-            let restored = crate::desktop_trigger::xdnd::parse_local_file_uri(&uri).unwrap();
+            let restored = crate::desktop_trigger::paths::parse_local_file_uri(&uri).unwrap();
             assert_eq!(restored, path);
             assert_eq!(std::fs::read(path).unwrap(), b"original");
         }

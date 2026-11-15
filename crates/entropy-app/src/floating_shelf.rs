@@ -19,20 +19,20 @@
 //! Dropped paths are validated with the same checks applied to the XDND
 //! destination (absolute, no symlinks, regular files and directories only).
 //!
-//! ## Edge pin (X11 only)
+//! ## Edge pin (X11 and Windows)
 //!
-//! On X11 sessions the shelf can be pinned to the left or right screen edge.
-//! Pinning uses `x11rb` to read the root window geometry and reposition the
-//! GTK window via `ConfigureWindow`. On Wayland the pin button is hidden
-//! because the compositor does not expose absolute window positioning to
-//! clients.
+//! The shelf can be pinned to the left or right screen edge on X11 sessions
+//! (via `x11rb`) and on Windows (via `SetWindowPos` within the monitor work
+//! area). On Wayland the pin button is hidden because the compositor does not
+//! expose absolute window positioning to clients.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use x11rb::connection::Connection as _;
 
 use adw::prelude::*;
-use gtk::{gdk, gio, glib};
+use gtk::{gdk, gio};
+
+use crate::desktop_trigger::window::{self, ScreenEdge};
 
 /// Maximum number of items the shelf will hold to bound memory.
 const MAX_SHELF_ITEMS: usize = 500;
@@ -45,6 +45,9 @@ const SHELF_MIN_HEIGHT: i32 = 200;
 
 /// Shelf window maximum height in logical pixels.
 const SHELF_MAX_HEIGHT: i32 = 800;
+
+/// Title of the shelf window.
+const SHELF_TITLE: &str = "Entropy Shelf";
 
 // ── Edge pin ───────────────────────────────────────────────
 
@@ -99,7 +102,7 @@ pub(crate) fn show(paths: &[PathBuf]) -> Result<(), String> {
 fn build_shelf(initial_paths: &[PathBuf]) -> ShelfState {
     // ── Window ──────────────────────────────────────────
     let window = gtk::Window::builder()
-        .title("Entropy Shelf")
+        .title(SHELF_TITLE)
         .default_width(SHELF_WIDTH)
         .default_height(
             SHELF_MIN_HEIGHT
@@ -114,7 +117,7 @@ fn build_shelf(initial_paths: &[PathBuf]) -> ShelfState {
     }
 
     // Utility type hint — stays above main windows, no taskbar entry.
-    window.set_type_hint_compat();
+    window::mark_shelf_window(&window, SHELF_TITLE);
 
     // ── Header bar ──────────────────────────────────────
     let header = gtk::HeaderBar::new();
@@ -132,16 +135,16 @@ fn build_shelf(initial_paths: &[PathBuf]) -> ShelfState {
     drag_all_btn.add_css_class("flat");
     header.pack_start(&drag_all_btn);
 
-    // Pin button (X11 only)
-    let is_x11 = is_x11_session();
+    // Pin button (only where the platform lets clients position windows)
+    let pin_available = window::shelf_edge_pin_available();
     let pin_btn = gtk::Button::builder()
         .icon_name("view-pin-symbolic")
-        .tooltip_text(if is_x11 {
+        .tooltip_text(if pin_available {
             "Pin to screen edge"
         } else {
             "Edge pinning requires X11"
         })
-        .visible(is_x11)
+        .visible(pin_available)
         .build();
     pin_btn.update_property(&[gtk::accessible::Property::Label("Pin shelf to screen edge")]);
     pin_btn.add_css_class("flat");
@@ -402,7 +405,7 @@ fn validated_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     if paths.len() > MAX_SHELF_ITEMS {
         return Err(format!("The shelf holds at most {MAX_SHELF_ITEMS} items"));
     }
-    crate::desktop_trigger::xdnd::validate_local_paths(paths).map_err(|e| e.to_string())
+    crate::desktop_trigger::paths::validate_local_paths(paths).map_err(|e| e.to_string())
 }
 
 fn new_paths(existing: &[PathBuf], incoming: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
@@ -429,146 +432,22 @@ fn export_files(paths: &[PathBuf]) -> Result<Vec<gio::File>, String> {
         .collect())
 }
 
-/// Detect whether the current session is X11 (GDK_BACKEND=x11 or
-/// `GdkX11Display`).
-fn is_x11_session() -> bool {
-    gdk::Display::default()
-        .map(|d| d.type_().name() == "GdkX11Display")
-        .unwrap_or(false)
-}
-
-/// Position the shelf at an X11 screen edge, reporting unavailable placement.
+/// Position the shelf at a screen edge, reporting unavailable placement.
 fn apply_pin(pin: PinEdge, window: &gtk::Window) -> Result<(), String> {
-    if pin == PinEdge::None {
-        return Ok(());
-    }
-    if !is_x11_session() {
-        return Err("Edge placement requires X11".into());
-    }
-    let x11 = crate::desktop_trigger::x11::X11Client::connect().map_err(|e| e.to_string())?;
-
-    // Find the shelf window by PID + title.
-    let xid = x11
-        .find_window_by_pid_and_title(Some(std::process::id()), "Entropy Shelf")
-        .map_err(|e| e.to_string())?
-        .ok_or("Shelf window is not mapped")?;
-
-    // Read root (screen) geometry for the screen the connection was opened on.
-    let screen = x11.connection().setup().roots.get(x11.screen_num());
-    let screen = screen.ok_or("X11 screen is unavailable")?;
-    let screen_w = screen.width_in_pixels as i32;
-    let screen_h = screen.height_in_pixels as i32;
-
-    let win_w = window.width().max(SHELF_WIDTH) as u32;
-    let win_h = window.height().max(SHELF_MIN_HEIGHT) as u32;
-
-    let x = match pin {
-        PinEdge::Left => 0,
-        PinEdge::Right => (screen_w - win_w as i32).max(0),
+    let edge = match pin {
         PinEdge::None => return Ok(()),
+        PinEdge::Left => ScreenEdge::Left,
+        PinEdge::Right => ScreenEdge::Right,
     };
-    let y = (screen_h as u32).saturating_sub(win_h) / 2;
-
-    x11.configure_window_position_and_size(xid, x, y as i32, win_w, win_h)
-        .map_err(|e| e.to_string())
-}
-
-// ── GTK 4 compat shim ─────────────────────────────────────
-
-/// GTK 4 does not expose `set_type_hint` directly. On X11 we set
-/// `_NET_WM_WINDOW_TYPE_UTILITY` after realisation via x11rb. On Wayland the
-/// window is a regular top-level; the compositor decides stacking.
-trait TypeHintCompat {
-    fn set_type_hint_compat(&self);
-}
-
-impl TypeHintCompat for gtk::Window {
-    fn set_type_hint_compat(&self) {
-        if !is_x11_session() {
-            return;
-        }
-        // After the surface is realised, apply the X11 property.
-        self.connect_realize(move |_| {
-            let Ok(x11) = crate::desktop_trigger::x11::X11Client::connect() else {
-                return;
-            };
-            let Ok(Some(xid)) =
-                x11.find_window_by_pid_and_title(Some(std::process::id()), "Entropy Shelf")
-            else {
-                // Window not yet in client list; try after a short delay.
-                let x11_retry = move || -> glib::ControlFlow {
-                    let Ok(x11) = crate::desktop_trigger::x11::X11Client::connect() else {
-                        return glib::ControlFlow::Break;
-                    };
-                    if let Ok(Some(xid)) =
-                        x11.find_window_by_pid_and_title(Some(std::process::id()), "Entropy Shelf")
-                    {
-                        let _ = set_utility_type(&x11, xid);
-                    }
-                    glib::ControlFlow::Break
-                };
-                glib::timeout_add_local_once(std::time::Duration::from_millis(50), move || {
-                    x11_retry();
-                });
-                return;
-            };
-            let _ = set_utility_type(&x11, xid);
-        });
-    }
-}
-
-fn set_utility_type(
-    x11: &crate::desktop_trigger::x11::X11Client,
-    xid: x11rb::protocol::xproto::Window,
-) -> Result<(), crate::desktop_trigger::x11::X11Error> {
-    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, PropMode};
-
-    // Set _NET_WM_WINDOW_TYPE = UTILITY.
-    let type_atom = x11.atoms().net_wm_window_type;
-    let utility_atom = x11.atoms().net_wm_window_type_utility;
-    let data = utility_atom.to_ne_bytes();
-    x11.connection()
-        .change_property(
-            PropMode::REPLACE,
-            xid,
-            type_atom,
-            u32::from(AtomEnum::ATOM),
-            32,
-            1,
-            &data,
-        )?
-        .check()?;
-
-    // Set _NET_WM_STATE: above + skip_taskbar + skip_pager.
-    let state_atom = x11.atoms().net_wm_state;
-    let above = x11.atoms().net_wm_state_above;
-    let skip_tb = x11.atoms().net_wm_state_skip_taskbar;
-    let skip_pg = x11.atoms().net_wm_state_skip_pager;
-    let state_data: Vec<u8> = [above, skip_tb, skip_pg]
-        .iter()
-        .flat_map(|a| a.to_ne_bytes())
-        .collect();
-    x11.connection()
-        .change_property(
-            PropMode::REPLACE,
-            xid,
-            state_atom,
-            u32::from(AtomEnum::ATOM),
-            32,
-            3,
-            &state_data,
-        )?
-        .check()?;
-
-    x11.connection().flush()?;
-    Ok(())
+    window::apply_shelf_edge(window, SHELF_TITLE, edge, (SHELF_WIDTH, SHELF_MIN_HEIGHT))
 }
 
 // ── Tests ──────────────────────────────────────────────────
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use gtk::glib;
 
     #[test]
     fn rejects_unsafe_paths() {
@@ -790,7 +669,7 @@ mod tests {
         let raw_uris = read_clipboard_bytes(&context, &clipboard, "text/uri-list");
         let raw_uris = std::str::from_utf8(&raw_uris).unwrap();
         assert_eq!(
-            crate::desktop_trigger::xdnd::parse_and_validate_uri_list(raw_uris).unwrap(),
+            crate::desktop_trigger::paths::parse_and_validate_uri_list(raw_uris).unwrap(),
             vec![byte_path.clone()]
         );
         crate::file_actions::copy_paths(&[byte_path.clone(), file_b.clone()]).unwrap();
@@ -838,7 +717,7 @@ mod tests {
         });
         remove_button.emit_clicked();
         assert_eq!(std::fs::read(&file_a).unwrap(), b"a");
-        if is_x11_session() {
+        if crate::desktop_trigger::window::shelf_edge_pin_available() {
             apply_pin(PinEdge::Left, &window).expect("left pin");
             apply_pin(PinEdge::Right, &window).expect("right pin");
             println!("GTK smoke: X11 left/right shelf placement requests accepted");

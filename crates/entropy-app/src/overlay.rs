@@ -4,7 +4,6 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
 
 use adw::prelude::*;
 use entropy_core::capabilities::{WheelAction, WheelCategory, wheel_items_for_category};
@@ -12,9 +11,8 @@ use entropy_core::config::{CollisionPolicy as ConfigCollisionPolicy, Settings};
 use gtk::{gdk, glib};
 
 use crate::app::{StatusModel, detect_files_helper, execute_wheel_action};
-use crate::desktop_trigger::state_machine::Point;
-use crate::desktop_trigger::trigger::{overlay_physical_geometry, root_to_widget_local};
-use crate::desktop_trigger::xdnd::validate_local_paths;
+use crate::desktop_trigger::paths::validate_local_paths;
+use crate::desktop_trigger::window::{self, OverlayWindow};
 use crate::platform::NotificationController;
 use crate::processing::ProcessingService;
 use crate::wheel::RadialWheel;
@@ -36,11 +34,10 @@ pub struct OverlaySession {
     poll_active: Rc<Cell<bool>>,
     notifications: NotificationController,
     settings: Rc<RefCell<Settings>>,
-    x11_client: RefCell<Option<crate::desktop_trigger::x11::X11Client>>,
-    /// Physical root origin last requested for the daemon window; used when the
+    native: OverlayWindow,
+    /// Physical screen origin last requested for the daemon window; used when the
     /// actual origin cannot be queried.
     placed_origin: Cell<(i32, i32)>,
-    overlay_xid: Rc<Cell<Option<u32>>>,
 }
 fn compute_total_size(paths: &[PathBuf]) -> Option<String> {
     let sum: u64 = paths
@@ -119,9 +116,9 @@ impl OverlaySession {
 
         window.set_content(Some(&container));
 
-        let x11_client = crate::desktop_trigger::x11::X11Client::connect().ok();
+        let native = OverlayWindow::new(&window);
 
-        Rc::new(Self {
+        let session = Rc::new(Self {
             window,
             wheel,
             current_category: Cell::new(WheelCategory::Conversion),
@@ -137,10 +134,12 @@ impl OverlaySession {
             poll_active,
             notifications,
             settings,
-            x11_client: RefCell::new(x11_client),
+            native,
             placed_origin: Cell::new((0, 0)),
-            overlay_xid: Rc::new(Cell::new(None)),
-        })
+        });
+        #[cfg(windows)]
+        session.install_drop_target();
+        session
     }
 
     /// Display overlay centered at the given root pointer position without stealing focus.
@@ -176,7 +175,7 @@ impl OverlaySession {
         self.wheel.open(entropy_core::config::WheelMode::Hold);
         self.window.set_visible(true);
 
-        self.reposition_x11(root_x, root_y);
+        self.reposition(root_x, root_y);
     }
 
     /// Arm a drag gesture after the raw XDND target has been mapped.
@@ -248,7 +247,7 @@ impl OverlaySession {
                 let (x, y) = self.anchor.get();
                 self.wheel.open(entropy_core::config::WheelMode::Hold);
                 self.window.set_visible(true);
-                self.reposition_x11(x, y);
+                self.reposition(x, y);
             }
         } else if self.window.is_visible() {
             self.wheel.close();
@@ -356,6 +355,16 @@ impl OverlaySession {
         self.hide();
     }
 
+    /// Hide only if the drag armed by `begin_drag_at` is still pending (no
+    /// payload was ever accepted or executed); anything else is left untouched.
+    // Used by the Windows drag trigger; the Linux XDND path never leaves a pending drag.
+    #[cfg_attr(unix, allow(dead_code))]
+    pub fn cancel_pending_drag(&self) {
+        if self.drag_active.get() {
+            self.hide();
+        }
+    }
+
     /// Hide window and reset wheel state.
     pub fn hide(&self) {
         self.drag_active.set(false);
@@ -402,7 +411,7 @@ impl OverlaySession {
         );
         if self.window.is_visible() {
             let (x, y) = self.anchor.get();
-            self.reposition_x11(x, y);
+            self.reposition(x, y);
             let (x, y) = self.pointer.get();
             self.update_root_pointer(x, y);
         }
@@ -420,7 +429,7 @@ impl OverlaySession {
         self.processing.clone()
     }
 
-    /// Wheel widget's logical offset inside the X11 window (surface transform plus
+    /// Wheel widget's logical offset inside the native window (surface transform plus
     /// container layout); zero before the first allocation.
     fn widget_offset(&self) -> (f64, f64) {
         let (sx, sy) = self.window.surface_transform();
@@ -432,21 +441,17 @@ impl OverlaySession {
         (sx + p.0, sy + p.1)
     }
 
-    /// Map a physical X11 root point to logical wheel-widget coordinates using the
-    /// window's actual root origin and GDK scale.
+    /// Map a physical screen point to logical wheel-widget coordinates using the
+    /// window's actual screen origin and surface scale.
     fn local_point(&self, root_x: i32, root_y: i32) -> (f64, f64) {
-        let actual = self.x11_client.borrow().as_ref().and_then(|client| {
-            let xid = self.overlay_xid.get()?;
-            client.window_root_origin(xid).ok()
-        });
-        let origin = actual.unwrap_or_else(|| {
-            let (x, y) = self.placed_origin.get();
-            Point::new(x, y)
-        });
-        root_to_widget_local(
-            Point::new(root_x, root_y),
+        let origin = self
+            .native
+            .origin()
+            .unwrap_or_else(|| self.placed_origin.get());
+        window::root_to_local(
+            &self.window,
+            (root_x, root_y),
             origin,
-            self.window.scale_factor(),
             self.widget_offset(),
         )
     }
@@ -460,7 +465,7 @@ impl OverlaySession {
         self.wheel.get_action_at(x, y).is_some()
     }
 
-    fn reposition_x11(&self, root_x: i32, root_y: i32) {
+    fn reposition(&self, root_x: i32, root_y: i32) {
         let w = self.wheel_size.get();
         let h = w + crate::wheel::WHEEL_EXTRA_HEIGHT as i32;
         let (ox, oy) = self.widget_offset();
@@ -468,75 +473,48 @@ impl OverlaySession {
             ox + f64::from(w) / 2.0,
             oy + crate::wheel::WHEEL_TOP_PADDING + f64::from(w) / 2.0,
         );
-        let (x, y, size_w, size_h) = overlay_physical_geometry(
-            Point::new(root_x, root_y),
-            (w, h),
-            center,
-            self.window.scale_factor(),
-        );
-        self.placed_origin.set((x, y));
-        let mut client_opt = self.x11_client.borrow_mut();
-        if client_opt.is_none() {
-            *client_opt = crate::desktop_trigger::x11::X11Client::connect().ok();
-        }
-        if let Some(client) = client_opt.as_ref()
-            && let Ok(Some(xid)) =
-                client.find_window_by_pid_and_title(Some(std::process::id()), DAEMON_OVERLAY_TITLE)
-        {
-            self.overlay_xid.set(Some(xid));
-            let _ = client.configure_overlay_window_properties(xid);
-            let _ = client.configure_window_position_and_size(xid, x, y, size_w, size_h);
-        }
-
-        let overlay_xid = self.overlay_xid.clone();
-        glib::timeout_add_local_once(Duration::from_millis(1), move || {
-            let Ok(client) = crate::desktop_trigger::x11::X11Client::connect() else {
-                return;
-            };
-            let Ok(Some(xid)) =
-                client.find_window_by_pid_and_title(Some(std::process::id()), DAEMON_OVERLAY_TITLE)
-            else {
-                return;
-            };
-            overlay_xid.set(Some(xid));
-            let _ = client.configure_overlay_window_properties(xid);
-            let _ = client.configure_window_position_and_size(xid, x, y, size_w, size_h);
-            eprintln!("[drag] visual-mapped anchor={root_x},{root_y}");
-        });
+        let geometry = window::overlay_geometry(&self.window, (root_x, root_y), (w, h), center);
+        self.placed_origin.set((geometry.0, geometry.1));
+        self.native
+            .place(DAEMON_OVERLAY_TITLE, geometry, (root_x, root_y));
     }
-}
 
-/// Centers the standalone wheel on the root pointer once its X11 window maps.
-///
-/// Windows already carrying the shared overlay title (the daemon session) are
-/// excluded so only the newly mapped standalone window is moved.
-fn center_standalone_overlay_on_pointer(window: &adw::ApplicationWindow, w: i32, h: i32) {
-    const TITLE: &str = OVERLAY_TITLE;
-    let Ok(client) = crate::desktop_trigger::x11::X11Client::connect() else {
-        return;
-    };
-    let pid = std::process::id();
-    let existing = client
-        .find_windows_by_pid_and_title(pid, TITLE)
-        .unwrap_or_default();
-    let Ok(pointer) = client.poll_snapshot() else {
-        return;
-    };
-    let anchor = Point::new(i32::from(pointer.root_x), i32::from(pointer.root_y));
-    window.connect_map(move |window| {
-        let Ok(windows) = client.find_windows_by_pid_and_title(pid, TITLE) else {
-            return;
-        };
-        let center = (
-            f64::from(w) / 2.0,
-            crate::wheel::WHEEL_TOP_PADDING + f64::from(w) / 2.0,
-        );
-        let (x, y, pw, ph) =
-            overlay_physical_geometry(anchor, (w, h), center, window.scale_factor());
-        if let Some(xid) = windows.into_iter().find(|xid| !existing.contains(xid)) {
-            let _ = client.configure_window_position_and_size(xid, x, y, pw, ph);
-        }
-    });
+    /// Windows has no raw XDND destination: the armed drag wheel itself is the
+    /// drop destination. Copy-only `FileList` payloads are revalidated as one
+    /// transaction and dispatched at the pointer's physical screen position.
+    #[cfg(windows)]
+    fn install_drop_target(self: &Rc<Self>) {
+        let target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+        let session = Rc::downgrade(self);
+        target.connect_drop(move |_, value, _, _| {
+            let Some(session) = session.upgrade() else {
+                return false;
+            };
+            let Ok(list) = value.get::<gdk::FileList>() else {
+                session.hide();
+                return false;
+            };
+            let Some(paths) = list
+                .files()
+                .iter()
+                .map(|file| file.path())
+                .collect::<Option<Vec<_>>>()
+            else {
+                session.hide();
+                return false;
+            };
+            let Ok(paths) = validate_local_paths(&paths) else {
+                session.hide();
+                return false;
+            };
+            let Some((root_x, root_y)) = window::pointer_position() else {
+                session.hide();
+                return false;
+            };
+            session.drop_paths(root_x, root_y, paths)
+        });
+        self.window.add_controller(target);
+    }
 }
 
 /// Build and display the dedicated radial overlay window (for standalone ServiceMenu invocation).
@@ -726,7 +704,15 @@ pub fn build_overlay_window(
         }
     });
 
-    center_standalone_overlay_on_pointer(&window, w, h);
+    window::center_standalone_on_pointer(
+        &window,
+        OVERLAY_TITLE,
+        (w, h),
+        (
+            f64::from(w) / 2.0,
+            crate::wheel::WHEEL_TOP_PADDING + f64::from(w) / 2.0,
+        ),
+    );
     window.present();
     let configured_mode = {
         let configured = settings.borrow();
@@ -740,9 +726,10 @@ pub fn build_overlay_window(
     wheel.widget().grab_focus();
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     /// Isolated-X11 smoke: run under Xvfb with `GDK_BACKEND=x11` and `GDK_SCALE=1`
     /// or `2`: `cargo test -p entropy-app overlay::tests -- --ignored`.
@@ -778,11 +765,11 @@ mod tests {
         };
         settle(2000);
         // Re-place after allocation so widget offsets are real, then settle.
-        session.reposition_x11(anchor.0, anchor.1);
+        session.reposition(anchor.0, anchor.1);
         settle(500);
 
         let scale = session.window.scale_factor();
-        let xid = session.overlay_xid.get().expect("overlay window mapped");
+        let xid = session.native.xid().expect("overlay window mapped");
         let client = crate::desktop_trigger::x11::X11Client::connect().expect("x11");
         let origin = client.window_root_origin(xid).expect("origin");
         let (ox, oy) = session.widget_offset();
@@ -808,9 +795,10 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod drag_visibility_tests {
     use super::*;
+    use std::time::Duration;
 
     /// Run under Xvfb with `GDK_BACKEND=x11`:
     /// `cargo test -p entropy-app overlay::drag_visibility_tests -- --ignored`.

@@ -979,12 +979,24 @@ pub fn present_settings(
             0.0,
         ))
         .build();
+    #[cfg(unix)]
+    let (a11y_title, a11y_subtitle, a11y_active) = (
+        "Dolphin AT-SPI accessibility",
+        "Required for selection reading without clipboard interference",
+        crate::desktop_trigger::atspi::DolphinResolver::probe_available(),
+    );
+    #[cfg(windows)]
+    let (a11y_title, a11y_subtitle, a11y_active) = (
+        "Global triggers",
+        "Modifier-hold and drag triggers over File Explorer selections",
+        crate::desktop_trigger::window::global_triggers_available(),
+    );
     let a11y_status_row = adw::ActionRow::builder()
-        .title("Dolphin AT-SPI accessibility")
-        .subtitle("Required for selection reading without clipboard interference")
+        .title(a11y_title)
+        .subtitle(a11y_subtitle)
         .build();
     let a11y_status_label = gtk::Label::builder().valign(gtk::Align::Center).build();
-    if crate::desktop_trigger::atspi::DolphinResolver::probe_available() {
+    if a11y_active {
         a11y_status_label.set_text("Active");
         a11y_status_label.add_css_class("success");
     } else {
