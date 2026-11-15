@@ -51,6 +51,7 @@ Left-align instructional copy. Center only the drop target and wheel because the
 - Petals are separated rounded segments; labels are measured and fitted inside their petal (ellipsized with full name in tooltip and caption), never overlapping. The center shows the selected item; a caption below names the action. Modifier hints sit above the ring as compact pills.
 - Drags show nothing until a fully validated local file selection with available actions exists. Sources that do not offer `text/uri-list` (browser text, tabs) release the target immediately.
 - Settings → Actions lets users hide individual wedges per file type; a mixed selection hides an action if any selected type hides it.
+- Crop, Resize and Rotate on a single raster image open a small editor (`image_editor.rs`) showing the oriented picture with only that edit: a draggable crop box with handles, thirds guides and aspect presets; width/height with an aspect lock and 25/50/75 % shortcuts; quarter-turn buttons with a live preview. Every visual control has numeric fields. Multi-file selections, PDFs and formats without an in-process preview (HEIC/AVIF) keep the numeric dialog or direct action.
 
 ## Output naming
 

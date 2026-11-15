@@ -5,6 +5,7 @@ mod app;
 mod desktop_trigger;
 mod file_actions;
 mod floating_shelf;
+mod image_editor;
 mod operation_dialog;
 mod overlay;
 mod pdf_organizer;

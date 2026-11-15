@@ -1315,7 +1315,6 @@ pub(crate) fn wheel_action_requires_dialog(action: &WheelAction) -> bool {
         WheelAction::Tool(operation) => !matches!(
             operation,
             OperationId::Compress
-                | OperationId::Rotate
                 | OperationId::RemoveMetadata
                 | OperationId::ExtractAudio
                 | OperationId::RemoveAudio
@@ -1361,6 +1360,58 @@ pub(crate) fn execute_wheel_action(
         status
             .set_fatal("The complete file selection is no longer readable; select the files again");
         return false;
+    }
+
+    // A single raster image opens the visual editor for crop/resize/rotate.
+    if let WheelAction::Tool(op @ (OperationId::Resize | OperationId::Crop | OperationId::Rotate)) =
+        action
+        && let Some(window) = window
+        && let [file] = detected
+        && file.kind == entropy_core::detection::FileKind::Image
+        && file.mime != "image/svg+xml"
+        && let Ok(preview) = crate::image_editor::load_preview(&file.path)
+    {
+        let overlay_parent = crate::overlay::is_overlay_window(window);
+        if overlay_parent {
+            window.set_focusable(true);
+        }
+        let inputs = vec![file.path.clone()];
+        let (status, processing, poll_active, notifications, settings) = (
+            status.clone(),
+            processing.cloned(),
+            poll_active.clone(),
+            notifications.clone(),
+            settings.clone(),
+        );
+        let close_parent = window.clone();
+        crate::image_editor::present_image_editor(
+            window,
+            op,
+            preview,
+            move |options| {
+                let request = JobRequest {
+                    id: JobId::new(),
+                    operation: op,
+                    inputs,
+                    output: settings_output_spec(&settings.borrow(), &options, false),
+                    options,
+                };
+                submit_direct_request(
+                    request,
+                    &status,
+                    processing.as_ref(),
+                    &poll_active,
+                    &notifications,
+                );
+            },
+            move || {
+                if overlay_parent {
+                    close_parent.set_focusable(false);
+                    close_parent.close();
+                }
+            },
+        );
+        return true;
     }
 
     match action {
@@ -1476,6 +1527,12 @@ pub(crate) fn execute_wheel_action(
             };
             let ok = submit_direct_request(request, status, processing, poll_active, notifications);
             status.set_info(format!("Rotating {} file(s)", paths.len()));
+            // Rotate keeps the overlay open in case it becomes an editor; a
+            // direct batch rotate has no window to show, so release it.
+            if let Some(window) = window.filter(|w| crate::overlay::is_overlay_window(*w)) {
+                window.set_focusable(false);
+                window.close();
+            }
             ok
         }
         WheelAction::Tool(OperationId::RemoveMetadata) => {

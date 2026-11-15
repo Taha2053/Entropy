@@ -724,6 +724,7 @@ dependencies = [
  "entropy-core",
  "entropy-engine",
  "gtk4",
+ "image",
  "libadwaita",
  "libc",
  "serde",

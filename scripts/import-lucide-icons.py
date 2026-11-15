@@ -99,6 +99,8 @@ UI_ICONS: dict[str, str] = {
     "entropy-advanced-symbolic.svg": "wrench.svg",
     "entropy-add-symbolic.svg": "plus.svg",
     "entropy-undo-symbolic.svg": "undo-2.svg",
+    "entropy-rotate-left-symbolic.svg": "rotate-ccw.svg",
+    "entropy-link-symbolic.svg": "link.svg",
     "entropy-redo-symbolic.svg": "redo-2.svg",
     "entropy-trash-symbolic.svg": "trash-2.svg",
     "entropy-export-symbolic.svg": "download.svg",
