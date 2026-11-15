@@ -32,11 +32,18 @@ mod tests {
 
     #[test]
     fn detection_preserves_non_unicode_path_bytes() {
-        use std::os::unix::ffi::OsStringExt;
+        #[cfg(unix)]
+        let name = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(b"selected-\xff.txt".to_vec())
+        };
+        #[cfg(windows)]
+        let name = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0x73, 0xD800, 0x2E, 0x74])
+        };
         let directory = tempfile::tempdir().unwrap();
-        let path = directory
-            .path()
-            .join(std::ffi::OsString::from_vec(b"selected-\xff.txt".to_vec()));
+        let path = directory.path().join(name);
         std::fs::write(&path, b"selected content").unwrap();
         let files = detect_selection(std::slice::from_ref(&path)).unwrap();
         assert_eq!(files.len(), 1);

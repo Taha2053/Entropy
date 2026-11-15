@@ -1,13 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Small event contract shared by desktop gesture triggers.
 
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(any(unix, test))]
 use std::sync::Arc;
+#[cfg(any(unix, test))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(unix, test))]
 use std::time::Instant;
 
-use crate::desktop_trigger::state_machine::{ModifierSnapshot, Point};
+#[cfg(unix)]
+use crate::desktop_trigger::state_machine::ModifierSnapshot;
+#[cfg(any(unix, test))]
+use crate::desktop_trigger::state_machine::Point;
 
+#[cfg(unix)]
 /// Why an active trigger ended without committing an action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CancelReason {
@@ -21,6 +29,7 @@ pub enum CancelReason {
     Shutdown,
 }
 
+#[cfg(any(unix, test))]
 /// Revocable, single-use authorization for a GTK drop dispatch.
 #[derive(Debug, Clone)]
 pub struct DropPermit {
@@ -28,6 +37,7 @@ pub struct DropPermit {
     deadline: Instant,
 }
 
+#[cfg(any(unix, test))]
 impl DropPermit {
     pub fn new(deadline: Instant) -> Self {
         Self {
@@ -49,6 +59,7 @@ impl DropPermit {
     }
 }
 
+#[cfg(unix)]
 /// Platform-neutral events consumed by the daemon coordinator.
 #[derive(Debug, Clone)]
 pub enum TriggerEvent {
@@ -75,6 +86,7 @@ pub enum TriggerEvent {
     Failed { message: String },
 }
 
+#[cfg(unix)]
 /// Minimal plug-in point for gesture sources.
 ///
 /// Implementations own their platform resources and publish bounded events. Calling
@@ -85,6 +97,7 @@ pub trait Trigger {
     fn cancel(&self);
 }
 
+#[cfg(any(unix, test))]
 /// Physical X11 geometry `(x, y, width, height)` placing an overlay window of
 /// `logical_size` so the logical point `center` inside it lands on the physical
 /// root `anchor`. `scale` is the integer GDK surface scale (`GDK_SCALE`).
@@ -104,6 +117,7 @@ pub fn overlay_physical_geometry(
     )
 }
 
+#[cfg(any(unix, test))]
 /// Convert a physical root pointer into logical widget-local coordinates given the
 /// window's actual physical root origin and the widget's logical offset inside it.
 pub fn root_to_widget_local(

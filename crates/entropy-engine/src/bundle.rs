@@ -129,16 +129,41 @@ pub struct EngineBundle {
 }
 
 struct BundleInventory<'a> {
-    manifest: &'a EngineManifest,
     manifest_path: &'a Path,
+    /// Basename lookup used for ELF SONAME/NEEDED resolution.
     files: HashMap<&'a std::ffi::OsStr, (&'a Path, &'a str)>,
+    /// Normalized relative path lookup of every engine and library.
+    by_relative: HashMap<String, (&'a Path, &'a str)>,
+    /// Normalized relative paths of manifest resources.
+    resource_keys: HashSet<String>,
     library_dirs: HashSet<&'a Path>,
     checked_search_dirs: std::cell::RefCell<HashSet<PathBuf>>,
+}
+
+/// Canonical manifest lookup key for a relative path: '/' separators, and
+/// case-folded on Windows where the filesystem is case-insensitive.
+fn manifest_key(path: &Path) -> String {
+    manifest_key_with(path, cfg!(windows))
+}
+
+fn manifest_key_with(path: &Path, windows: bool) -> String {
+    let key = path.to_string_lossy();
+    if windows {
+        key.replace('\\', "/").to_lowercase()
+    } else {
+        key.into_owned()
+    }
 }
 
 impl<'a> BundleInventory<'a> {
     fn new(manifest: &'a EngineManifest, manifest_path: &'a Path) -> Result<Self, EngineError> {
         let mut files: HashMap<&std::ffi::OsStr, (&Path, &str)> = HashMap::new();
+        let mut by_relative: HashMap<String, (&Path, &str)> = HashMap::new();
+        let resource_keys: HashSet<String> = manifest
+            .resources
+            .keys()
+            .map(|key| manifest_key(Path::new(key)))
+            .collect();
         let mut library_dirs = HashSet::new();
         for (path, hash, library) in manifest
             .libraries
@@ -158,16 +183,26 @@ impl<'a> BundleInventory<'a> {
                     path: manifest_path.to_path_buf(),
                     reason: format!("invalid binary path: {}", path.display()),
                 })?;
-            if manifest
-                .resources
-                .contains_key(&path.to_string_lossy().into_owned())
-            {
+            let key = manifest_key(path);
+            if resource_keys.contains(&key) {
                 return Err(EngineError::ManifestInvalid {
                     path: manifest_path.to_path_buf(),
                     reason: format!("binary/resource inventory overlap: {}", path.display()),
                 });
             }
+            if let Some((_, previous_hash)) = by_relative.insert(key, (path, hash))
+                && !hash.eq_ignore_ascii_case(previous_hash)
+            {
+                return Err(EngineError::ManifestInvalid {
+                    path: manifest_path.to_path_buf(),
+                    reason: format!("conflicting manifest entries for {}", path.display()),
+                });
+            }
+            // ELF resolves dependencies by bare SONAME, so one name with two
+            // hashes is ambiguous. PE resolves per directory via `by_relative`,
+            // where identical DLL names beside different engines are normal.
             if let Some((_, previous_hash)) = files.insert(name, (path, hash))
+                && cfg!(unix)
                 && !hash.eq_ignore_ascii_case(previous_hash)
             {
                 return Err(EngineError::ManifestInvalid {
@@ -180,9 +215,10 @@ impl<'a> BundleInventory<'a> {
             }
         }
         Ok(Self {
-            manifest,
             manifest_path,
             files,
+            by_relative,
+            resource_keys,
             library_dirs,
             checked_search_dirs: std::cell::RefCell::new(HashSet::new()),
         })
@@ -205,6 +241,8 @@ impl EngineBundle {
                 .join(install_root)
         };
 
+        #[cfg(windows)]
+        Self::check_trusted_root(&install_root)?;
         Self::check_ancestors(&install_root)?;
         Self::check_directory(&install_root)?;
         let manifest_path = Self::checked_path(
@@ -343,12 +381,7 @@ impl EngineBundle {
         ] {
             let directory = install_root.join(relative);
             if directory.exists() || directory.is_symlink() {
-                Self::verify_directory_inventory(
-                    &install_root,
-                    &directory,
-                    &manifest,
-                    &manifest_path,
-                )?;
+                Self::verify_directory_inventory(&install_root, &directory, &inventory)?;
             }
         }
         if verified_paths.contains_key(&EngineKind::Ghostscript)
@@ -423,7 +456,7 @@ impl EngineBundle {
         install_root: &Path,
         rel_path: &Path,
         expected_sha256: &str,
-        require_executable: bool,
+        #[cfg_attr(windows, allow(unused_variables))] require_executable: bool,
         is_resource: bool,
         inventory: &BundleInventory<'_>,
     ) -> Result<PathBuf, EngineError> {
@@ -485,16 +518,23 @@ impl EngineBundle {
         }
 
         if !is_resource {
-            let Object::Elf(elf) =
-                Object::parse(&bytes).map_err(|error| EngineError::ManifestInvalid {
-                    path: full_path.clone(),
-                    reason: format!("invalid native ELF: {error}"),
-                })?
-            else {
-                return Err(EngineError::ManifestInvalid {
-                    path: full_path,
-                    reason: "processing engines and libraries must be ELF".into(),
-                });
+            let object = Object::parse(&bytes).map_err(|error| EngineError::ManifestInvalid {
+                path: full_path.clone(),
+                reason: format!("invalid native binary: {error}"),
+            })?;
+            let elf = match object {
+                Object::Elf(elf) if cfg!(unix) => elf,
+                Object::PE(pe) if cfg!(windows) => {
+                    Self::verify_pe(&pe, &full_path, rel_path, inventory)?;
+                    return Ok(full_path);
+                }
+                _ => {
+                    return Err(EngineError::ManifestInvalid {
+                        path: full_path,
+                        reason: "processing engines and libraries must be native to this platform"
+                            .into(),
+                    });
+                }
             };
             if !elf.is_64
                 || !elf.little_endian
@@ -558,12 +598,7 @@ impl EngineBundle {
                         .borrow_mut()
                         .insert(directory.clone())
                     {
-                        Self::verify_directory_inventory(
-                            install_root,
-                            &absolute,
-                            inventory.manifest,
-                            manifest_path,
-                        )?;
+                        Self::verify_directory_inventory(install_root, &absolute, inventory)?;
                     }
                     search_dirs.insert(directory);
                 }
@@ -614,6 +649,7 @@ impl EngineBundle {
         )
     }
 
+    #[cfg_attr(not(unix), allow(unused_variables))]
     fn check_permissions(path: &Path, metadata: &fs::Metadata) -> Result<(), EngineError> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
@@ -657,6 +693,74 @@ impl EngineBundle {
                     });
                 }
             }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                // Junctions and mount points are reparse points, not symlinks.
+                if metadata.file_attributes() & 0x400 != 0 {
+                    return Err(EngineError::NotRegularFile(ancestor.to_path_buf()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Windows has no per-file owner/mode bits to check cheaply. Engines are
+    /// trusted only inside Program Files, which standard users cannot modify.
+    #[cfg(windows)]
+    fn check_trusted_root(install_root: &Path) -> Result<(), EngineError> {
+        let trusted = ["ProgramW6432", "ProgramFiles"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .any(|base| {
+                let base = base.to_string_lossy().to_lowercase();
+                let root = install_root.to_string_lossy().to_lowercase();
+                root.strip_prefix(base.trim_end_matches('\\'))
+                    .is_some_and(|rest| rest.starts_with('\\'))
+            });
+        if trusted {
+            Ok(())
+        } else {
+            Err(EngineError::ManifestInvalid {
+                path: install_root.to_path_buf(),
+                reason: "Entropy must be installed under Program Files".into(),
+            })
+        }
+    }
+
+    /// A PE engine or DLL is x86-64 and imports only Windows system DLLs or
+    /// verified DLLs from its own directory (the first place Windows loads
+    /// dependencies from for an application).
+    fn verify_pe(
+        pe: &goblin::pe::PE<'_>,
+        full_path: &Path,
+        rel_path: &Path,
+        inventory: &BundleInventory<'_>,
+    ) -> Result<(), EngineError> {
+        let invalid = |reason: String| EngineError::ManifestInvalid {
+            path: full_path.to_path_buf(),
+            reason,
+        };
+        if !pe.is_64 || pe.header.coff_header.machine != goblin::pe::header::COFF_MACHINE_X86_64 {
+            return Err(invalid("native component must be an x86-64 PE".into()));
+        }
+        let own_dir = rel_path.parent().unwrap_or_else(|| Path::new(""));
+        for import in &pe.libraries {
+            if import.is_empty() || import.contains(['/', '\\']) {
+                return Err(invalid(format!("invalid DLL import: {import}")));
+            }
+            if is_windows_system_dll(import) {
+                continue;
+            }
+            // Resolved exactly as Windows does: beside the importer, matched
+            // case-insensitively, and it must be a manifest-listed binary.
+            let key = manifest_key(&own_dir.join(import));
+            if !inventory.by_relative.contains_key(&key) {
+                return Err(invalid(format!(
+                    "unverified DLL dependency beside importer: {import}"
+                )));
+            }
         }
         Ok(())
     }
@@ -689,26 +793,22 @@ impl EngineBundle {
     fn verify_directory_inventory(
         root: &Path,
         directory: &Path,
-        manifest: &EngineManifest,
-        manifest_path: &Path,
+        inventory: &BundleInventory<'_>,
     ) -> Result<(), EngineError> {
+        let manifest_path = inventory.manifest_path;
         Self::check_directory(directory)?;
         for entry in fs::read_dir(directory).map_err(EngineError::Io)? {
             let entry = entry.map_err(EngineError::Io)?;
             let path = entry.path();
             let metadata = fs::symlink_metadata(&path).map_err(EngineError::Io)?;
             if metadata.is_dir() {
-                Self::verify_directory_inventory(root, &path, manifest, manifest_path)?;
+                Self::verify_directory_inventory(root, &path, inventory)?;
             } else {
                 let relative = path.strip_prefix(root).expect("root-confined inventory");
-                let key = relative.to_string_lossy();
+                let key = manifest_key(relative);
                 if !metadata.is_file()
-                    || (!manifest.libraries.contains_key(key.as_ref())
-                        && !manifest.resources.contains_key(key.as_ref())
-                        && !manifest
-                            .engines
-                            .values()
-                            .any(|engine| engine.path == relative))
+                    || (!inventory.by_relative.contains_key(&key)
+                        && !inventory.resource_keys.contains(&key))
                 {
                     return Err(EngineError::ManifestInvalid {
                         path: manifest_path.to_path_buf(),
@@ -764,6 +864,112 @@ fn is_system_runtime(name: &str) -> bool {
         || name.starts_with("libmvec.")
         || name.starts_with("libBrokenLocale.")
         || name.starts_with("libthread_db.")
+}
+
+/// DLLs that ship with every supported Windows 10/11 install and are loaded
+/// from System32 (KnownDLLs or the system directory), never the bundle.
+/// The Visual C++ and GCC runtimes are deliberately absent: those are bundled.
+fn is_windows_system_dll(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    if name.starts_with("api-ms-win-") || name.starts_with("ext-ms-") {
+        return true;
+    }
+    matches!(
+        name.as_str(),
+        "kernel32.dll"
+            | "kernelbase.dll"
+            | "ntdll.dll"
+            | "user32.dll"
+            | "gdi32.dll"
+            | "gdiplus.dll"
+            | "advapi32.dll"
+            | "shell32.dll"
+            | "shlwapi.dll"
+            | "ole32.dll"
+            | "oleaut32.dll"
+            | "oleacc.dll"
+            | "comdlg32.dll"
+            | "comctl32.dll"
+            | "ws2_32.dll"
+            | "wsock32.dll"
+            | "mswsock.dll"
+            | "msvcrt.dll"
+            | "ucrtbase.dll"
+            | "version.dll"
+            | "winmm.dll"
+            | "crypt32.dll"
+            | "bcrypt.dll"
+            | "bcryptprimitives.dll"
+            | "ncrypt.dll"
+            | "secur32.dll"
+            | "sspicli.dll"
+            | "setupapi.dll"
+            | "cfgmgr32.dll"
+            | "imm32.dll"
+            | "winspool.drv"
+            | "dwrite.dll"
+            | "d2d1.dll"
+            | "d3d9.dll"
+            | "d3d11.dll"
+            | "d3d12.dll"
+            | "dxgi.dll"
+            | "dxva2.dll"
+            | "dwmapi.dll"
+            | "uxtheme.dll"
+            | "iphlpapi.dll"
+            | "userenv.dll"
+            | "rpcrt4.dll"
+            | "mpr.dll"
+            | "netapi32.dll"
+            | "psapi.dll"
+            | "dbghelp.dll"
+            | "normaliz.dll"
+            | "wldap32.dll"
+            | "propsys.dll"
+            | "usp10.dll"
+            | "powrprof.dll"
+            | "opengl32.dll"
+            | "msimg32.dll"
+            | "hid.dll"
+            | "wtsapi32.dll"
+            | "winhttp.dll"
+            | "wininet.dll"
+            | "urlmon.dll"
+            | "credui.dll"
+            | "shcore.dll"
+            | "avrt.dll"
+            | "mfplat.dll"
+            | "mf.dll"
+            | "mfreadwrite.dll"
+            | "evr.dll"
+            | "ksuser.dll"
+            | "dnsapi.dll"
+            | "winhttpcom.dll"
+            | "wintrust.dll"
+            | "msi.dll"
+            | "dbgeng.dll"
+            | "dcomp.dll"
+            | "d3dcompiler_47.dll"
+            | "windowscodecs.dll"
+            | "mscms.dll"
+            | "comsvcs.dll"
+            | "srvcli.dll"
+            | "netutils.dll"
+            | "mlang.dll"
+            | "esent.dll"
+            | "shfolder.dll"
+            | "msacm32.dll"
+            | "glu32.dll"
+            | "avicap32.dll"
+            | "msvfw32.dll"
+            | "xmllite.dll"
+            | "activeds.dll"
+            | "mfplay.dll"
+            | "oledlg.dll"
+            | "httpapi.dll"
+            | "wer.dll"
+            | "fontsub.dll"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1013,6 +1219,7 @@ pub(crate) mod test_fixture {
             );
         }
 
+        #[cfg_attr(not(unix), allow(unused_variables))]
         pub(crate) fn write_file(&self, relative: &Path, bytes: &[u8], mode: u32) {
             let mut directory = self.root().to_path_buf();
             for component in relative.parent().unwrap().components() {
@@ -1047,6 +1254,22 @@ pub(crate) mod test_fixture {
 mod tests {
     use super::test_fixture::NativeBundle;
     use super::*;
+
+    #[test]
+    fn manifest_key_normalizes_windows_paths() {
+        assert_eq!(
+            manifest_key_with(Path::new(r"Engines\FFmpeg\LibStdC++-6.DLL"), true),
+            "engines/ffmpeg/libstdc++-6.dll"
+        );
+        assert_eq!(
+            manifest_key_with(Path::new("engines/ffmpeg/a.dll"), true),
+            "engines/ffmpeg/a.dll"
+        );
+        assert_eq!(
+            manifest_key_with(Path::new("Engines/A.so"), false),
+            "Engines/A.so"
+        );
+    }
     use crate::process::private_tempdir;
 
     #[test]

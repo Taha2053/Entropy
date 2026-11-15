@@ -1,15 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! StatusNotifierItem integration without a GTK 3 indicator dependency.
 
+#[cfg(windows)]
+#[path = "tray_windows.rs"]
+mod imp;
+#[cfg(windows)]
+pub use imp::*;
+
+#[cfg(unix)]
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(unix)]
 use adw::prelude::*;
+#[cfg(unix)]
 use glib::variant::{ObjectPath, ToVariant};
+#[cfg(unix)]
 use gtk::{gio, glib};
 
+#[cfg(unix)]
 static TRIGGERS_PAUSED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 const ITEM_XML: &str = r#"<node><interface name="org.kde.StatusNotifierItem">
 <method name="Activate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
 <method name="ContextMenu"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
@@ -21,6 +34,7 @@ const ITEM_XML: &str = r#"<node><interface name="org.kde.StatusNotifierItem">
 <property name="Menu" type="o" access="read"/>
 </interface></node>"#;
 
+#[cfg(unix)]
 const MENU_XML: &str = r#"<node><interface name="com.canonical.dbusmenu">
 <method name="GetLayout"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="as" direction="in"/><arg type="u" direction="out"/><arg type="(ia{sv}av)" direction="out"/></method>
 <method name="GetGroupProperties"><arg type="ai" direction="in"/><arg type="as" direction="in"/><arg type="a(ia{sv})" direction="out"/></method>
@@ -34,6 +48,7 @@ const MENU_XML: &str = r#"<node><interface name="com.canonical.dbusmenu">
 <signal name="LayoutUpdated"><arg type="u"/><arg type="i"/></signal><signal name="ItemsPropertiesUpdated"><arg type="a(ia{sv})"/><arg type="a(ias)"/></signal>
 </interface></node>"#;
 
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerStatus {
     Active,
@@ -41,6 +56,7 @@ pub enum TriggerStatus {
     WaylandUnavailable,
 }
 
+#[cfg(unix)]
 pub fn trigger_status() -> TriggerStatus {
     if crate::platform::is_wayland_session() {
         TriggerStatus::WaylandUnavailable
@@ -51,14 +67,17 @@ pub fn trigger_status() -> TriggerStatus {
     }
 }
 
+#[cfg(unix)]
 pub fn set_triggers_paused(paused: bool) {
     TRIGGERS_PAUSED.store(paused, Ordering::Relaxed);
 }
 
+#[cfg(unix)]
 pub fn triggers_paused() -> bool {
     crate::platform::is_wayland_session() || TRIGGERS_PAUSED.load(Ordering::Relaxed)
 }
 
+#[cfg(unix)]
 fn item_properties(id: i32) -> HashMap<String, glib::Variant> {
     let mut properties = HashMap::new();
     let status = trigger_status();
@@ -86,11 +105,13 @@ fn item_properties(id: i32) -> HashMap<String, glib::Variant> {
     properties
 }
 
+#[cfg(unix)]
 fn menu_item(id: i32) -> glib::Variant {
     let children = glib::Variant::array_from_iter::<glib::Variant>(std::iter::empty());
     glib::Variant::tuple_from_iter([id.to_variant(), item_properties(id).to_variant(), children])
 }
 
+#[cfg(unix)]
 fn menu_layout() -> glib::Variant {
     let children = glib::Variant::array_from_iter::<glib::Variant>(
         (1..=5).map(|id| glib::Variant::from_variant(&menu_item(id))),
@@ -98,6 +119,7 @@ fn menu_layout() -> glib::Variant {
     glib::Variant::tuple_from_iter([0i32.to_variant(), item_properties(0).to_variant(), children])
 }
 
+#[cfg(unix)]
 fn activate_menu_item(app: &adw::Application, id: i32) {
     match id {
         1 => app.activate(),
@@ -120,6 +142,7 @@ fn activate_menu_item(app: &adw::Application, id: i32) {
     }
 }
 
+#[cfg(unix)]
 pub fn install(app: &adw::Application) -> Result<(), glib::Error> {
     let connection = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)?;
     let item_info = gio::DBusNodeInfo::for_xml(ITEM_XML)?

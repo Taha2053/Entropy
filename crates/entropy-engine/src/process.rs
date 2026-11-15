@@ -196,41 +196,59 @@ impl ProcessRunner {
 
         // 4. Clear environment and inject only safe minimal variables
         cmd.env_clear();
-        cmd.env("LC_ALL", "C.UTF-8");
-        cmd.env("LANG", "C.UTF-8");
         cmd.env("TZ", "UTC");
-
-        // Only directories of verified companion files participate in lookup.
-        let mut library_dirs = self
-            .bundle
-            .library_paths()
-            .filter_map(|path| path.parent())
-            .collect::<Vec<_>>();
-        library_dirs.sort_unstable();
-        library_dirs.dedup();
-        if !library_dirs.is_empty() {
-            cmd.env(
-                "LD_LIBRARY_PATH",
-                std::env::join_paths(library_dirs).map_err(|error| {
-                    EngineError::ManifestInvalid {
-                        path: self.bundle.install_root().to_path_buf(),
-                        reason: format!("invalid library search directory: {error}"),
-                    }
-                })?,
-            );
+        cmd.env("OMP_NUM_THREADS", "2");
+        cmd.env("OPENBLAS_NUM_THREADS", "2");
+        cmd.env("RAYON_NUM_THREADS", "2");
+        #[cfg(unix)]
+        {
+            cmd.env("LC_ALL", "C.UTF-8");
+            cmd.env("LANG", "C.UTF-8");
+            // Only directories of verified companion files participate in lookup.
+            let mut library_dirs = self
+                .bundle
+                .library_paths()
+                .filter_map(|path| path.parent())
+                .collect::<Vec<_>>();
+            library_dirs.sort_unstable();
+            library_dirs.dedup();
+            if !library_dirs.is_empty() {
+                cmd.env(
+                    "LD_LIBRARY_PATH",
+                    std::env::join_paths(library_dirs).map_err(|error| {
+                        EngineError::ManifestInvalid {
+                            path: self.bundle.install_root().to_path_buf(),
+                            reason: format!("invalid library search directory: {error}"),
+                        }
+                    })?,
+                );
+            }
+            cmd.env("TMPDIR", temp_dir.path());
+            cmd.env("HOME", temp_dir.path());
+            cmd.env("XDG_CACHE_HOME", temp_dir.path().join("cache"));
+            cmd.env("XDG_CONFIG_HOME", temp_dir.path().join("config"));
+            cmd.env("XDG_DATA_HOME", temp_dir.path().join("data"));
+        }
+        #[cfg(windows)]
+        {
+            // Windows DLLs resolve from the engine's own directory first, then
+            // System32. PATH is not set, so no foreign directory participates.
+            // SystemRoot is required by Winsock, COM and the CRT.
+            for name in ["SystemRoot", "windir", "SystemDrive"] {
+                if let Some(value) = std::env::var_os(name) {
+                    cmd.env(name, value);
+                }
+            }
+            cmd.env("TEMP", temp_dir.path());
+            cmd.env("TMP", temp_dir.path());
+            cmd.env("USERPROFILE", temp_dir.path());
+            cmd.env("APPDATA", temp_dir.path().join("AppData/Roaming"));
+            cmd.env("LOCALAPPDATA", temp_dir.path().join("AppData/Local"));
         }
         cmd.env(
             "LIBHEIF_PLUGIN_PATH",
             self.bundle.install_root().join("lib/heif/plugins"),
         );
-        cmd.env("TMPDIR", temp_dir.path());
-        cmd.env("HOME", temp_dir.path());
-        cmd.env("XDG_CACHE_HOME", temp_dir.path().join("cache"));
-        cmd.env("XDG_CONFIG_HOME", temp_dir.path().join("config"));
-        cmd.env("XDG_DATA_HOME", temp_dir.path().join("data"));
-        cmd.env("OMP_NUM_THREADS", "2");
-        cmd.env("OPENBLAS_NUM_THREADS", "2");
-        cmd.env("RAYON_NUM_THREADS", "2");
         if spec.engine == EngineKind::Ghostscript {
             let share = self.bundle.install_root().join("share/ghostscript");
             cmd.env(
@@ -250,14 +268,23 @@ impl ProcessRunner {
                 .bundle
                 .install_root()
                 .join("engines/libreoffice/program");
-            let fonts = self.bundle.install_root().join("share/entropy/fonts");
-            let mut bootstrap = OsString::from("vnd.sun.star.pathname:");
-            bootstrap.push(program.join("fundamentalrc"));
-            cmd.env("URE_BOOTSTRAP", bootstrap);
-            cmd.env("SAL_USE_VCLPLUGIN", "svp");
+            #[cfg(unix)]
+            {
+                let fonts = self.bundle.install_root().join("share/entropy/fonts");
+                let mut bootstrap = OsString::from("vnd.sun.star.pathname:");
+                bootstrap.push(program.join("fundamentalrc"));
+                cmd.env("URE_BOOTSTRAP", bootstrap);
+                cmd.env("SAL_USE_VCLPLUGIN", "svp");
+                cmd.env("FONTCONFIG_FILE", fonts.join("fonts.conf"));
+                cmd.env("FONTCONFIG_PATH", fonts);
+            }
+            #[cfg(windows)]
+            {
+                let mut bootstrap = OsString::from("vnd.sun.star.pathname:");
+                bootstrap.push(program.join("fundamental.ini"));
+                cmd.env("URE_BOOTSTRAP", bootstrap);
+            }
             cmd.env("SAL_DISABLE_OPENCL", "1");
-            cmd.env("FONTCONFIG_FILE", fonts.join("fonts.conf"));
-            cmd.env("FONTCONFIG_PATH", fonts);
         }
         cmd.current_dir(spec.cwd.as_deref().unwrap_or_else(|| temp_dir.path()));
 
@@ -297,6 +324,8 @@ impl ProcessRunner {
                 Ok(())
             });
         }
+        #[cfg(windows)]
+        cmd.creation_flags(crate::win_job::CREATION_FLAGS);
 
         cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::piped());
@@ -310,8 +339,32 @@ impl ProcessRunner {
                 source,
             })?;
 
-        let pid = child.id().map(|p| p as i32);
-        let mut process_group_guard = ProcessGroupGuard(pid);
+        #[cfg(unix)]
+        let mut containment = Containment::group(child.id().map(|p| p as i32));
+        #[cfg(windows)]
+        let mut containment = {
+            let process = child
+                .raw_handle()
+                .ok_or_else(|| EngineError::Io(std::io::Error::other("engine exited at spawn")))?;
+            match Containment::job(
+                process,
+                &crate::win_job::JobLimits {
+                    process_memory_bytes: 16 * 1024 * 1024 * 1024,
+                    cpu_seconds: spec
+                        .wall_timeout
+                        .as_secs()
+                        .saturating_add(1)
+                        .min(DEFAULT_WALL_TIMEOUT.as_secs()),
+                },
+            ) {
+                Ok(containment) => containment,
+                Err(error) => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    return Err(EngineError::Io(error));
+                }
+            }
+        };
 
         let stdout_pipe = child.stdout.take().expect("piped stdout");
         let stderr_pipe = child.stderr.take().expect("piped stderr");
@@ -335,7 +388,7 @@ impl ProcessRunner {
                 let wait = async {
                     let status = child.wait().await;
                     // Close descendant-held pipes once the leader exits.
-                    kill_process_group(pid);
+                    containment.kill();
                     status
                 };
                 let (status, (stdout, stderr)) = tokio::join!(wait, &mut readers);
@@ -355,11 +408,11 @@ impl ProcessRunner {
             tokio::pin!(execution);
             tokio::select! {
                 _ = cancellation.cancelled() => {
-                    kill_process_group(pid);
+                    containment.kill();
                     Err(EngineError::ProcessCancelled)
                 }
                 _ = tokio::time::sleep(spec.wall_timeout) => {
-                    kill_process_group(pid);
+                    containment.kill();
                     Err(EngineError::ProcessLimitExceeded { limit: "wall-clock" })
                 }
                 result = &mut execution => result,
@@ -373,33 +426,80 @@ impl ProcessRunner {
         ) {
             let _ = child.wait().await;
         }
-        process_group_guard.0 = None;
+        containment.disarm();
         result
     }
 }
 
-/// A synchronous fallback is essential: an aborted future cannot await cleanup.
-pub(crate) struct ProcessGroupGuard(pub Option<i32>);
-
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        kill_process_group(self.0);
-    }
+/// Kills an engine's whole process tree when dropped or on [`Self::kill`].
+///
+/// Unix: the engine leads its own session/process group. Windows: the engine
+/// runs in a dedicated Job Object (see `win_job`). A synchronous fallback is
+/// essential: an aborted future cannot await cleanup.
+pub(crate) struct Containment {
+    #[cfg(unix)]
+    group: Option<i32>,
+    #[cfg(windows)]
+    job: Option<crate::win_job::Job>,
 }
 
-fn kill_process_group(pid: Option<i32>) {
+impl Containment {
     #[cfg(unix)]
-    if let Some(pid) = pid {
-        // Kill descendants even when the group leader already exited.
-        unsafe {
-            libc::kill(-pid, libc::SIGTERM);
-            libc::kill(-pid, libc::SIGKILL);
+    pub(crate) fn group(leader: Option<i32>) -> Self {
+        Self { group: leader }
+    }
+
+    /// Adopt a process spawned with `win_job::CREATION_FLAGS`.
+    #[cfg(windows)]
+    pub(crate) fn job(
+        process: std::os::windows::io::RawHandle,
+        limits: &crate::win_job::JobLimits,
+    ) -> std::io::Result<Self> {
+        let job = crate::win_job::Job::new(limits)?;
+        job.adopt_and_resume(process)?;
+        Ok(Self { job: Some(job) })
+    }
+
+    pub(crate) fn kill(&self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.group {
+            // Kill descendants even when the group leader already exited.
+            unsafe {
+                libc::kill(-pid, libc::SIGTERM);
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+    }
+
+    /// The engine finished normally; nothing is left to kill.
+    pub(crate) fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.group = None;
+        }
+        #[cfg(windows)]
+        {
+            // Closing the job still kills stray descendants (KILL_ON_JOB_CLOSE),
+            // which is the desired end state after a normal exit.
+            self.job = None;
         }
     }
 }
 
-/// Install hard limits before re-executing the isolated PDF parser worker.
-pub(crate) fn limit_pdf_worker(command: &mut std::process::Command) -> std::io::Result<()> {
+impl Drop for Containment {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Spawn the isolated PDF parser worker under hard limits and contain it.
+pub(crate) fn spawn_pdf_worker(
+    command: &mut std::process::Command,
+) -> std::io::Result<(std::process::Child, Containment)> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -426,15 +526,30 @@ pub(crate) fn limit_pdf_worker(command: &mut std::process::Command) -> std::io::
                 Ok(())
             });
         }
-        Ok(())
+        let child = command.spawn()?;
+        let containment = Containment::group(Some(child.id() as i32));
+        Ok((child, containment))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = command;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "PDF worker resource limits require Unix",
-        ))
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(crate::win_job::CREATION_FLAGS);
+        let mut child = command.spawn()?;
+        match Containment::job(
+            child.as_raw_handle(),
+            &crate::win_job::JobLimits {
+                process_memory_bytes: 1024 * 1024 * 1024,
+                cpu_seconds: 30,
+            },
+        ) {
+            Ok(containment) => Ok((child, containment)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(error)
+            }
+        }
     }
 }
 
@@ -486,7 +601,7 @@ fn restrict_processing_network() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(all(unix, not(all(target_os = "linux", target_arch = "x86_64"))))]
 fn restrict_processing_network() -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -911,7 +1026,7 @@ mod tests {
             }
         }
         drop(writer);
-        let guard = ProcessGroupGuard(Some(leader));
+        let guard = Containment::group(Some(leader));
         let mut ready = libc::pollfd {
             fd: reader.as_raw_fd(),
             events: libc::POLLIN,

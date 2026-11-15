@@ -1882,6 +1882,7 @@ mod tests {
     /// the pointer through XTest. Run on an isolated Xvfb only, e.g.
     /// `DISPLAY=:99 GDK_BACKEND=x11 GDK_SCALE=2 cargo test -p entropy-app
     /// wheel_gtk_pointer_matches_rendered_wedges -- --ignored --test-threads=1`.
+    #[cfg(unix)]
     #[test]
     #[ignore = "needs an isolated X11 display (Xvfb) without a window manager"]
     fn wheel_gtk_pointer_matches_rendered_wedges() {

@@ -30,6 +30,10 @@ use entropy_core::jobs::{
 
 use crate::output::OutputTransaction;
 use crate::scheduler::{Backend, JobContext};
+use crate::secure_fs::{
+    FileState, absolute_entry, create_regular, ensure_directory, file_state, is_cross_device,
+    open_regular, path_state, remove_entry, rename_noreplace, verify_parent,
+};
 
 const MAX_RENAME_INPUTS: usize = 10_000;
 const MAX_SCAN_ENTRIES: usize = 100_000;
@@ -54,41 +58,6 @@ fn path_present(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn absolute_entry(path: &Path) -> io::Result<PathBuf> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let mut clean = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            std::path::Component::ParentDir => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "parent traversal is not allowed",
-                ));
-            }
-            std::path::Component::CurDir => {}
-            _ => clean.push(component),
-        }
-    }
-    Ok(clean)
-}
-
-fn same_file_state(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    left.is_file()
-        && right.is_file()
-        && left.dev() == right.dev()
-        && left.ino() == right.ino()
-        && left.len() == right.len()
-        && left.nlink() == right.nlink()
-        && left.mtime() == right.mtime()
-        && left.mtime_nsec() == right.mtime_nsec()
-        && left.ctime() == right.ctime()
-        && left.ctime_nsec() == right.ctime_nsec()
-}
 // ---------------------------------------------------------------------------
 // Helper Data Structures
 // ---------------------------------------------------------------------------
@@ -330,7 +299,7 @@ impl FileUtilitiesBackend {
                 return Err(JobError::Cancelled);
             }
             let abs = absolute_entry(input).map_err(utility_error)?;
-            secure_parent(&abs).map_err(utility_error)?;
+            verify_parent(&abs).map_err(utility_error)?;
             let metadata = fs::symlink_metadata(&abs).map_err(utility_error)?;
             if !metadata.is_file() && !metadata.is_dir() {
                 return Err(utility_error(format!(
@@ -667,12 +636,7 @@ impl FileUtilitiesBackend {
         }
         match rename_noreplace(from, to) {
             Ok(()) => Ok(()),
-            Err(error)
-                if error.kind() == io::ErrorKind::CrossesDevices
-                    || error.raw_os_error() == Some(libc::EXDEV) =>
-            {
-                Self::copy_then_remove(from, to, cancellation)
-            }
+            Err(error) if is_cross_device(&error) => Self::copy_then_remove(from, to, cancellation),
             Err(error) => Err(error.into()),
         }
     }
@@ -683,9 +647,9 @@ impl FileUtilitiesBackend {
         cancellation: &CancellationToken,
     ) -> Result<(), MoveFailure> {
         use std::io::Write;
-        use std::os::unix::fs::MetadataExt;
         let mut source = open_regular(from)?;
         let metadata = source.metadata()?;
+        let initial = file_state(&source)?;
         if metadata.len() > MAX_FILE_BYTES {
             return Err(io::Error::other("cross-device rename exceeds 64 GiB").into());
         }
@@ -718,16 +682,14 @@ impl FileUtilitiesBackend {
                 copied_hash.update(&buffer[..count]);
                 remaining -= count as u64;
             }
-            let unchanged = |current: &fs::Metadata| {
-                current.dev() == metadata.dev()
-                    && current.ino() == metadata.ino()
-                    && current.len() == metadata.len()
-                    && current.mtime() == metadata.mtime()
-                    && current.mtime_nsec() == metadata.mtime_nsec()
-                    && current.ctime() == metadata.ctime()
-                    && current.ctime_nsec() == metadata.ctime_nsec()
+            let unchanged = |current: &FileState| {
+                current.volume == initial.volume
+                    && current.index == initial.index
+                    && current.len == initial.len
+                    && current.modified == initial.modified
+                    && current.changed == initial.changed
             };
-            if !unchanged(&source.metadata()?) {
+            if !unchanged(&file_state(&source)?) {
                 return Err(io::Error::other("source changed during rename"));
             }
             destination.set_permissions(metadata.permissions())?;
@@ -741,7 +703,7 @@ impl FileUtilitiesBackend {
             // Reopen and hash the completed copy before exposing its final name.
             let copied = Self::stream_blake3_hash(&staging, cancellation)?
                 .ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "rename cancelled"))?;
-            if copied != copied_hash.finalize() || !unchanged(&open_regular(from)?.metadata()?) {
+            if copied != copied_hash.finalize() || !unchanged(&path_state(from)?) {
                 return Err(io::Error::other("cross-device copy validation failed"));
             }
             if cancellation.is_cancelled() {
@@ -784,6 +746,7 @@ impl FileUtilitiesBackend {
         cancellation: &CancellationToken,
     ) -> Result<Option<blake3::Hash>, io::Error> {
         let file = open_regular(path)?;
+        let state = file_state(&file)?;
         let metadata = file.metadata()?;
         let length = metadata.len();
         if length > MAX_FILE_BYTES {
@@ -807,8 +770,8 @@ impl FileUtilitiesBackend {
         }
 
         if bytes_read != length
-            || !same_file_state(&metadata, &reader.get_ref().get_ref().metadata()?)
-            || !same_file_state(&metadata, &open_regular(path)?.metadata()?)
+            || state != file_state(reader.get_ref().get_ref())?
+            || state != path_state(path)?
         {
             return Err(io::Error::other(format!(
                 "file changed while hashing: {}",
@@ -826,6 +789,8 @@ impl FileUtilitiesBackend {
     ) -> Result<Option<bool>, io::Error> {
         let file_a = open_regular(path_a)?;
         let file_b = open_regular(path_b)?;
+        let state_a = file_state(&file_a)?;
+        let state_b = file_state(&file_b)?;
         let metadata_a = file_a.metadata()?;
         let metadata_b = file_b.metadata()?;
         let length = metadata_a.len();
@@ -848,10 +813,10 @@ impl FileUtilitiesBackend {
                 return Ok(None);
             }
             if remaining == 0 {
-                if !same_file_state(&metadata_a, &reader_a.get_ref().get_ref().metadata()?)
-                    || !same_file_state(&metadata_b, &reader_b.get_ref().get_ref().metadata()?)
-                    || !same_file_state(&metadata_a, &open_regular(path_a)?.metadata()?)
-                    || !same_file_state(&metadata_b, &open_regular(path_b)?.metadata()?)
+                if state_a != file_state(reader_a.get_ref().get_ref())?
+                    || state_b != file_state(reader_b.get_ref().get_ref())?
+                    || state_a != path_state(path_a)?
+                    || state_b != path_state(path_b)?
                 {
                     return Err(io::Error::other("file changed during duplicate comparison"));
                 }
@@ -874,7 +839,6 @@ impl FileUtilitiesBackend {
         cancellation: &CancellationToken,
         progress_tracker: Option<&(dyn Fn(JobProgress) + Send + Sync)>,
     ) -> Result<Option<DuplicateReport>, JobError> {
-        use std::os::unix::fs::MetadataExt;
         let mut candidate_files: Vec<PathBuf> = Vec::new();
         let mut snapshots = HashMap::new();
         let mut seen = HashSet::new();
@@ -886,7 +850,7 @@ impl FileUtilitiesBackend {
                 return Ok(None);
             }
             let input = absolute_entry(input).map_err(utility_error)?;
-            secure_parent(&input).map_err(utility_error)?;
+            verify_parent(&input).map_err(utility_error)?;
             for entry in walkdir::WalkDir::new(&input)
                 .follow_links(false)
                 .max_depth(MAX_SCAN_DEPTH + 1)
@@ -922,14 +886,15 @@ impl FileUtilitiesBackend {
                 if !metadata.is_file() {
                     continue;
                 }
-                if !seen.insert((metadata.dev(), metadata.ino())) {
+                let state = path_state(entry.path()).map_err(utility_error)?;
+                if !seen.insert((state.volume, state.index)) {
                     continue;
                 }
-                if metadata.len() > MAX_FILE_BYTES {
+                if state.len > MAX_FILE_BYTES {
                     return Err(utility_error("file exceeds 64 GiB"));
                 }
                 scan_bytes = scan_bytes
-                    .checked_add(metadata.len())
+                    .checked_add(state.len)
                     .ok_or_else(|| utility_error("scan byte overflow"))?;
                 if scan_bytes > MAX_SCAN_BYTES {
                     return Err(utility_error("duplicate scan exceeds 1 TiB"));
@@ -940,7 +905,7 @@ impl FileUtilitiesBackend {
                 if scan_path_bytes > MAX_SCAN_PATH_BYTES {
                     return Err(utility_error("duplicate scan paths exceed 16 MiB"));
                 }
-                snapshots.insert(entry.path().to_path_buf(), metadata);
+                snapshots.insert(entry.path().to_path_buf(), state);
                 candidate_files.push(entry.into_path());
             }
         }
@@ -960,14 +925,14 @@ impl FileUtilitiesBackend {
             if cancellation.is_cancelled() {
                 return Ok(None);
             }
-            let meta = fs::symlink_metadata(path).map_err(utility_error)?;
-            if !same_file_state(&meta, &snapshots[path]) {
+            let state = path_state(path).map_err(utility_error)?;
+            if state != snapshots[path] {
                 return Err(utility_error(format!(
                     "scan source changed: {}",
                     path.display()
                 )));
             }
-            size_map.entry(meta.len()).or_default().push(path.clone());
+            size_map.entry(state.len).or_default().push(path.clone());
         }
 
         // Filter out unique file sizes
@@ -1057,7 +1022,7 @@ impl FileUtilitiesBackend {
                         // keeper when present; only independent files count.
                         let independent = verified_partition
                             .iter()
-                            .filter(|path| snapshots[*path].nlink() == 1)
+                            .filter(|path| snapshots[*path].links == 1)
                             .count();
                         let redundant_count = independent
                             .saturating_sub(usize::from(independent == verified_partition.len()))
@@ -1076,10 +1041,7 @@ impl FileUtilitiesBackend {
             if cancellation.is_cancelled() {
                 return Ok(None);
             }
-            let current = open_regular(path)
-                .and_then(|file| file.metadata())
-                .map_err(utility_error)?;
-            if !same_file_state(snapshot, &current) {
+            if *snapshot != path_state(path).map_err(utility_error)? {
                 return Err(utility_error(format!(
                     "scan source changed: {}",
                     path.display()
@@ -1167,7 +1129,7 @@ impl FileUtilitiesBackend {
             return Err(JobError::Cancelled);
         }
         let absolute = absolute_entry(path).map_err(utility_error)?;
-        secure_parent(&absolute).map_err(utility_error)?;
+        verify_parent(&absolute).map_err(utility_error)?;
         let metadata = fs::symlink_metadata(&absolute).map_err(utility_error)?;
         if !metadata.is_file() && !metadata.is_dir() {
             return Err(utility_error(format!(
@@ -1176,6 +1138,11 @@ impl FileUtilitiesBackend {
             )));
         }
         let detected = detect_file(&absolute).map_err(utility_error)?;
+        let initial_state = if metadata.is_file() {
+            Some(path_state(&absolute).map_err(utility_error)?)
+        } else {
+            None
+        };
 
         let hash = if metadata.is_file() {
             match Self::stream_blake3_hash(&absolute, cancellation) {
@@ -1190,13 +1157,8 @@ impl FileUtilitiesBackend {
         } else {
             String::new()
         };
-        if metadata.is_file()
-            && !same_file_state(
-                &metadata,
-                &open_regular(&absolute)
-                    .and_then(|file| file.metadata())
-                    .map_err(utility_error)?,
-            )
+        if initial_state.is_some()
+            && initial_state != Some(path_state(&absolute).map_err(utility_error)?)
         {
             return Err(utility_error(format!(
                 "inspection source changed: {}",
@@ -1356,118 +1318,6 @@ type RenamePublishHook = Option<Box<dyn FnMut(usize)>>;
 #[cfg(test)]
 thread_local! {
     static RENAME_AFTER_PUBLISH: std::cell::RefCell<RenamePublishHook> = const { std::cell::RefCell::new(None) };
-}
-
-fn secure_parent(path: &Path) -> io::Result<fs::File> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
-    let path = absolute_entry(path)?;
-    let mut directory = fs::File::open("/")?;
-    for component in path
-        .parent()
-        .ok_or_else(|| io::Error::other("missing parent"))?
-        .components()
-    {
-        if let std::path::Component::Normal(name) = component {
-            let name = std::ffi::CString::new(name.as_bytes())?;
-            let fd = unsafe {
-                libc::openat(
-                    directory.as_raw_fd(),
-                    name.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            directory = unsafe { fs::File::from_raw_fd(fd) };
-        }
-    }
-    Ok(directory)
-}
-
-fn entry_name(path: &Path) -> io::Result<std::ffi::CString> {
-    use std::os::unix::ffi::OsStrExt;
-    Ok(std::ffi::CString::new(
-        path.file_name()
-            .ok_or_else(|| io::Error::other("missing filename"))?
-            .as_bytes(),
-    )?)
-}
-
-fn open_entry(path: &Path, create: bool) -> io::Result<fs::File> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let parent = secure_parent(path)?;
-    let name = entry_name(path)?;
-    let flags = libc::O_CLOEXEC
-        | libc::O_NOFOLLOW
-        | libc::O_NONBLOCK
-        | if create {
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL
-        } else {
-            libc::O_RDONLY
-        };
-    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags, 0o600) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let file = unsafe { fs::File::from_raw_fd(fd) };
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("expected regular file"));
-    }
-    Ok(file)
-}
-
-fn open_regular(path: &Path) -> io::Result<fs::File> {
-    open_entry(path, false)
-}
-fn create_regular(path: &Path) -> io::Result<fs::File> {
-    open_entry(path, true)
-}
-
-fn ensure_directory(path: &Path) -> io::Result<()> {
-    secure_parent(&path.join(".entropy-directory-check")).map(|_| ())
-}
-
-fn remove_entry(path: &Path) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    let parent = secure_parent(path)?;
-    let name = entry_name(path)?;
-    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    let source_parent = secure_parent(from)?;
-    let destination_parent = secure_parent(to)?;
-    let source = entry_name(from)?;
-    let destination = entry_name(to)?;
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            source_parent.as_raw_fd(),
-            source.as_ptr(),
-            destination_parent.as_raw_fd(),
-            destination.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    fs::hard_link(from, to)?;
-    fs::remove_file(from)
 }
 
 // ---------------------------------------------------------------------------
@@ -1810,6 +1660,7 @@ mod tests {
         assert_eq!(fs::read(&file_a).unwrap(), b"data-a");
         assert_eq!(fs::read(&file_b).unwrap(), b"data-b");
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_rename_partial_publish_dangling_link_rollback() {
         let dir = tempdir().unwrap();

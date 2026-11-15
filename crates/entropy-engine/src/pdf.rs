@@ -411,23 +411,15 @@ pub(crate) fn open_pdf_isolated(
     cmd.env("LANG", "C.UTF-8");
     cmd.env("RAYON_NUM_THREADS", "1");
 
-    if let Err(e) = crate::process::limit_pdf_worker(&mut cmd) {
-        return Err(fail(JobError::EngineFailed {
-            message: format!("failed to apply PDF worker resource limits: {e}"),
-        }));
-    }
-
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(|e| {
+    let (mut child, guard) = crate::process::spawn_pdf_worker(&mut cmd).map_err(|e| {
         fail(JobError::EngineFailed {
-            message: format!("failed to spawn PDF worker process: {e}"),
+            message: format!("failed to start contained PDF worker process: {e}"),
         })
     })?;
-
-    let guard = crate::process::ProcessGroupGuard(Some(child.id() as i32));
     let mut stderr = child.stderr.take().expect("piped worker stderr");
     let stderr_reader = std::thread::spawn(move || {
         let mut captured = Vec::new();

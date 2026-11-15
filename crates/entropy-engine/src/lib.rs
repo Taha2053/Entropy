@@ -30,9 +30,12 @@ pub mod pdf_organizer;
 pub mod process;
 pub mod registry;
 pub mod scheduler;
+pub mod secure_fs;
 pub mod slide_backend;
 pub mod spreadsheet_backend;
 pub mod subtitle_backend;
+#[cfg(windows)]
+pub mod win_job;
 pub mod workflow;
 
 use std::path::PathBuf;

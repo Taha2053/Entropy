@@ -3,10 +3,8 @@
 //! processing history, and byte-preserving local file actions.
 
 use std::cell::{Cell, RefCell};
-use std::ffi::{CString, OsStr};
+use std::ffi::OsStr;
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -210,6 +208,7 @@ impl Default for StatusModel {
 
 // ── Application builder ────────────────────────────────────
 
+#[cfg(unix)]
 unsafe extern "C" {
     // libglib-2.0 (already linked through glib-sys); glib-rs 0.22 moved the
     // safe wrapper into the separate `glib-unix` crate.
@@ -222,6 +221,7 @@ unsafe extern "C" {
     ) -> libc::c_uint;
 }
 
+#[cfg(unix)]
 unsafe extern "C" fn quit_on_signal(_: *mut libc::c_void) -> libc::c_int {
     if let Some(app) = gio::Application::default() {
         app.quit();
@@ -232,6 +232,7 @@ unsafe extern "C" fn quit_on_signal(_: *mut libc::c_void) -> libc::c_int {
 /// Routes SIGTERM/SIGINT/SIGHUP through `Application::quit`, the same path as
 /// tray Quit, so `connect_shutdown` cancels and drains processing jobs and
 /// their staging instead of the process dying with the default action.
+#[cfg(unix)]
 fn install_quit_signal_handlers() {
     for signum in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         // SAFETY: the handler only touches the default main context's
@@ -310,7 +311,7 @@ pub fn parse_launch_command<S: AsRef<OsStr>>(args: &[S]) -> Result<LaunchCommand
         } else if let Some(cat_str) = arg.to_str().and_then(|arg| arg.strip_prefix("--wheel=")) {
             is_overlay = true;
             category = Some(parse_wheel_category(cat_str)?);
-        } else if !arg.as_bytes().starts_with(b"-") {
+        } else if !arg.as_encoded_bytes().starts_with(b"-") {
             paths.push(PathBuf::from(arg));
         } else {
             return Err(format!("unknown option '{}'", arg.to_string_lossy()));
@@ -356,7 +357,10 @@ pub fn build_app() -> adw::Application {
 
     app.connect_startup(|_app| {
         // Termination signals quit through the same path as tray Quit so
-        // `connect_shutdown` cancels and drains processing jobs.
+        // `connect_shutdown` cancels and drains processing jobs. Windows has
+        // no signal equivalent for a GUI process: it exits through tray Quit
+        // or the session ending, both of which reach `connect_shutdown`.
+        #[cfg(unix)]
         install_quit_signal_handlers();
         crate::wheel::register_icon_resources();
         load_css();
@@ -377,6 +381,8 @@ pub fn build_app() -> adw::Application {
                 }
             }
         });
+        #[cfg(windows)]
+        crate::file_actions::release_share_staging();
     });
 
     app
@@ -457,16 +463,32 @@ fn on_command_line(
         LaunchCommand::InstallServiceMenus => {
             match crate::platform::install_desktop_service_menus() {
                 Ok(path) => {
-                    println!("Installed Dolphin ServiceMenu at: {}", path.display());
+                    let target = if cfg!(windows) {
+                        "Explorer context menu"
+                    } else {
+                        "Dolphin ServiceMenu"
+                    };
+                    println!("Installed {target} at: {}", path.display());
                     glib::ExitCode::SUCCESS
                 }
                 Err(err) => {
-                    eprintln!("Failed to install Dolphin ServiceMenu: {err}");
+                    let target = if cfg!(windows) {
+                        "Explorer context menu"
+                    } else {
+                        "Dolphin ServiceMenu"
+                    };
+                    eprintln!("Failed to install {target}: {err}");
                     glib::ExitCode::FAILURE
                 }
             }
         }
         LaunchCommand::Overlay { category, paths } => {
+            // Explorer launches the verb once per selected item; merge those
+            // launches into one overlay. Dolphin passes the whole selection
+            // in a single launch, so Linux shows the overlay directly.
+            #[cfg(windows)]
+            coalesce_explorer_overlay(app, category, paths);
+            #[cfg(not(windows))]
             crate::overlay::build_overlay_window(app, category, &paths);
             glib::ExitCode::SUCCESS
         }
@@ -478,6 +500,111 @@ fn on_command_line(
             }
             glib::ExitCode::SUCCESS
         }
+    }
+}
+
+// ── Explorer multi-select coalescing ───────────────────────
+
+/// Quiet period after the last per-item Explorer launch before the merged
+/// overlay is shown.
+#[cfg(windows)]
+const EXPLORER_COALESCE_WINDOW: Duration = Duration::from_millis(250);
+
+/// Overlay request accumulated from one or more Explorer per-item launches.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingOverlay {
+    category: WheelCategory,
+    paths: Vec<PathBuf>,
+}
+
+/// Pure merge buffer: same-category requests are unioned (deduplicated, order
+/// preserved, bounded by `MAX_DROPPED_PATHS`); a different category flushes
+/// the buffered request so it is never mixed with the new one.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+struct OverlayCoalescer {
+    pending: Option<PendingOverlay>,
+}
+
+#[cfg(any(windows, test))]
+impl OverlayCoalescer {
+    /// Buffer `paths`; returns the previously buffered request when its
+    /// category differs from `category`.
+    fn push(&mut self, category: WheelCategory, paths: Vec<PathBuf>) -> Option<PendingOverlay> {
+        use crate::desktop_trigger::paths::MAX_DROPPED_PATHS;
+
+        let flushed = match &self.pending {
+            Some(pending) if pending.category != category => self.pending.take(),
+            _ => None,
+        };
+        let pending = self.pending.get_or_insert_with(|| PendingOverlay {
+            category,
+            paths: Vec::new(),
+        });
+        for path in paths {
+            if pending.paths.len() >= MAX_DROPPED_PATHS {
+                break;
+            }
+            if !pending.paths.contains(&path) {
+                pending.paths.push(path);
+            }
+        }
+        flushed
+    }
+
+    fn take(&mut self) -> Option<PendingOverlay> {
+        self.pending.take()
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct ExplorerBatch {
+    coalescer: OverlayCoalescer,
+    timer: Option<glib::SourceId>,
+    hold: Option<gio::ApplicationHoldGuard>,
+}
+
+#[cfg(windows)]
+thread_local! {
+    static EXPLORER_BATCH: RefCell<ExplorerBatch> = RefCell::new(ExplorerBatch::default());
+}
+
+/// Buffer an Explorer overlay launch and (re)start the quiet-period timer.
+/// The application is held until the merged overlay has been shown, so a
+/// first launch with no daemon does not exit before the timer fires.
+#[cfg(windows)]
+fn coalesce_explorer_overlay(app: &adw::Application, category: WheelCategory, paths: Vec<PathBuf>) {
+    let flushed = EXPLORER_BATCH.with(|batch| {
+        let mut batch = batch.borrow_mut();
+        let flushed = batch.coalescer.push(category, paths);
+        if let Some(timer) = batch.timer.take() {
+            timer.remove();
+        }
+        if batch.hold.is_none() {
+            batch.hold = Some(app.hold());
+        }
+        let app = app.clone();
+        batch.timer = Some(glib::timeout_add_local(
+            EXPLORER_COALESCE_WINDOW,
+            move || {
+                let (pending, hold) = EXPLORER_BATCH.with(|batch| {
+                    let mut batch = batch.borrow_mut();
+                    batch.timer = None;
+                    (batch.coalescer.take(), batch.hold.take())
+                });
+                if let Some(pending) = pending {
+                    crate::overlay::build_overlay_window(&app, pending.category, &pending.paths);
+                }
+                drop(hold);
+                glib::ControlFlow::Break
+            },
+        ));
+        flushed
+    });
+    if let Some(pending) = flushed {
+        crate::overlay::build_overlay_window(app, pending.category, &pending.paths);
     }
 }
 
@@ -518,10 +645,11 @@ fn ensure_daemon_running(app: &adw::Application) {
         let settings = Rc::new(RefCell::new(initial_settings));
 
         apply_theme(&settings.borrow());
-        // Packaged launches (AppRun sets APPDIR) keep each user's Dolphin
-        // ServiceMenu and Nautilus script pointing at the installed launcher,
-        // so right-click works for every account without a per-user installer.
-        if std::env::var_os("APPDIR").is_some()
+        // Packaged launches (AppRun sets APPDIR on Linux; an engine manifest
+        // beside the executable on Windows) keep each user's file-manager
+        // integration pointing at the installed launcher, so right-click works
+        // for every account without a per-user installer.
+        if packaged_launch()
             && let Err(error) = crate::platform::install_desktop_service_menus()
         {
             eprintln!("File manager integration unavailable: {error}");
@@ -1763,17 +1891,29 @@ pub(crate) fn execute_file_action(
                 return false;
             }
             Ok(receiver) => {
-                status.set_info("Preparing Bluetooth share; folders are sent as ZIP");
+                status.set_info(if cfg!(windows) {
+                    "Preparing share; folders are sent as ZIP"
+                } else {
+                    "Preparing Bluetooth share; folders are sent as ZIP"
+                });
                 let status = status.clone();
                 let hold = gio::Application::default().map(|application| application.hold());
                 glib::timeout_add_local(Duration::from_millis(100), move || {
                     let _keep_application_alive = &hold;
                     match receiver.try_recv() {
-                        Ok(Ok(())) => status.set_info("Bluetooth recipient picker finished"),
+                        Ok(Ok(())) => status.set_info(if cfg!(windows) {
+                            "Share sheet opened"
+                        } else {
+                            "Bluetooth recipient picker finished"
+                        }),
                         Ok(Err(error)) => status.set_fatal(error),
                         Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
                         Err(mpsc::TryRecvError::Disconnected) => {
-                            status.set_fatal("Bluetooth share worker stopped")
+                            status.set_fatal(if cfg!(windows) {
+                                "Share worker stopped"
+                            } else {
+                                "Bluetooth share worker stopped"
+                            })
                         }
                     }
                     glib::ControlFlow::Break
@@ -2045,10 +2185,17 @@ fn copy_entry_new(
                 "copy size exceeds the safety bound",
             ));
         }
-        let mut input = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(source)?;
+        #[cfg(unix)]
+        let mut input = {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(source)?
+        };
+        // Opened with FILE_FLAG_OPEN_REPARSE_POINT; links and junctions are rejected.
+        #[cfg(windows)]
+        let mut input = entropy_engine::secure_fs::open_regular(source)?;
         let (staging, mut output) = create_staging_file(destination)?;
         let result = (|| {
             let copied = io::copy(
@@ -2112,12 +2259,19 @@ fn staging_path(destination: &Path) -> io::Result<PathBuf> {
 fn create_staging_file(destination: &Path) -> io::Result<(PathBuf, std::fs::File)> {
     for _ in 0..100 {
         let staging = staging_path(destination)?;
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&staging)
-        {
+        #[cfg(unix)]
+        let created = {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&staging)
+        };
+        // create_new through a link-free ancestor chain.
+        #[cfg(windows)]
+        let created = entropy_engine::secure_fs::create_regular(&staging);
+        match created {
             Ok(file) => return Ok((staging, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -2132,8 +2286,15 @@ fn create_staging_file(destination: &Path) -> io::Result<(PathBuf, std::fs::File
 fn create_staging_directory(destination: &Path) -> io::Result<PathBuf> {
     for _ in 0..100 {
         let staging = staging_path(destination)?;
+        #[cfg_attr(windows, allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
-        builder.mode(0o700);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        #[cfg(windows)]
+        entropy_engine::secure_fs::verify_parent(&staging)?;
         match builder.create(&staging) {
             Ok(()) => return Ok(staging),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -2161,7 +2322,10 @@ fn move_with_unique_name(source: &Path, destination: &Path) -> io::Result<PathBu
     ))
 }
 
+#[cfg(unix)]
 fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
     let source = CString::new(source.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "source contains NUL"))?;
     let destination = CString::new(destination.as_os_str().as_bytes())
@@ -2180,6 +2344,24 @@ fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// `MoveFileExW` without replace-existing, after rejecting linked ancestors.
+#[cfg(windows)]
+fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
+    entropy_engine::secure_fs::rename_noreplace(source, destination)
+}
+
+/// True when running from an installed package, whose launcher path is stable
+/// enough to register with the file manager.
+#[cfg(unix)]
+fn packaged_launch() -> bool {
+    std::env::var_os("APPDIR").is_some()
+}
+
+#[cfg(windows)]
+fn packaged_launch() -> bool {
+    std::env::var_os("ENTROPY_INSTALL_ROOT").is_none() && engine_install_root().is_ok()
 }
 
 // ── Move (folder picker → bounded worker) ──────────────────
@@ -2261,6 +2443,7 @@ pub(crate) fn engine_install_root() -> Result<PathBuf, String> {
             candidates.push(prefix.to_path_buf());
         }
     }
+    #[cfg(unix)]
     candidates.push(PathBuf::from("/usr/lib/entropy"));
 
     candidates
@@ -2373,6 +2556,69 @@ pub fn load_css() {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    fn pb(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn overlay_coalescer_merges_same_category_and_deduplicates() {
+        let mut coalescer = OverlayCoalescer::default();
+        assert!(
+            coalescer
+                .push(WheelCategory::Conversion, pb(&["a", "b"]))
+                .is_none()
+        );
+        assert!(
+            coalescer
+                .push(WheelCategory::Conversion, pb(&["b", "c", "a"]))
+                .is_none()
+        );
+        assert_eq!(
+            coalescer.take(),
+            Some(PendingOverlay {
+                category: WheelCategory::Conversion,
+                paths: pb(&["a", "b", "c"]),
+            })
+        );
+        assert_eq!(coalescer.take(), None);
+    }
+
+    #[test]
+    fn overlay_coalescer_category_mismatch_flushes_previous() {
+        let mut coalescer = OverlayCoalescer::default();
+        coalescer.push(WheelCategory::Conversion, pb(&["a"]));
+        let flushed = coalescer.push(WheelCategory::ProcessingTools, pb(&["b"]));
+        assert_eq!(
+            flushed,
+            Some(PendingOverlay {
+                category: WheelCategory::Conversion,
+                paths: pb(&["a"]),
+            })
+        );
+        assert_eq!(
+            coalescer.take(),
+            Some(PendingOverlay {
+                category: WheelCategory::ProcessingTools,
+                paths: pb(&["b"]),
+            })
+        );
+    }
+
+    #[test]
+    fn overlay_coalescer_bounds_paths() {
+        use crate::desktop_trigger::paths::MAX_DROPPED_PATHS;
+
+        let mut coalescer = OverlayCoalescer::default();
+        let first: Vec<PathBuf> = (0..MAX_DROPPED_PATHS - 1)
+            .map(|i| PathBuf::from(format!("f{i}")))
+            .collect();
+        coalescer.push(WheelCategory::FileActions, first);
+        coalescer.push(WheelCategory::FileActions, pb(&["x", "y", "z"]));
+        let pending = coalescer.take().expect("pending overlay");
+        assert_eq!(pending.paths.len(), MAX_DROPPED_PATHS);
+        assert_eq!(pending.paths.last(), Some(&PathBuf::from("x")));
+    }
 
     #[test]
     fn test_settings_output_spec_names_outputs_by_action() {

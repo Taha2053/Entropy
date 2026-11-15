@@ -532,12 +532,27 @@ impl OutputTransaction {
             Err(EngineError::Io(err))
         }
 
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            // MoveFileExW without REPLACE_EXISTING: atomic, never overwrites,
+            // and works on FAT/exFAT where hard links are unavailable.
+            match crate::secure_fs::rename_noreplace(src, dst) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Err(EngineError::OutputCollision {
+                        path: dst.to_path_buf(),
+                    })
+                }
+                Err(error) => Err(EngineError::Io(error)),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             Self::publish_hard_link_no_clobber(src, dst)
         }
     }
 
+    #[cfg(unix)]
     fn publish_hard_link_no_clobber(src: &Path, dst: &Path) -> Result<(), EngineError> {
         match fs::hard_link(src, dst) {
             // Retain the staging alias until Drop. Publication has succeeded,
