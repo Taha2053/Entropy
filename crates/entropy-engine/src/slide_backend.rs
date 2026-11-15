@@ -8,6 +8,7 @@ use entropy_core::jobs::{
     OutputLocation, OutputSpec, validate_request,
 };
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

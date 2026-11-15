@@ -1660,6 +1660,7 @@ mod tests {
         assert_eq!(fs::read(&file_a).unwrap(), b"data-a");
         assert_eq!(fs::read(&file_b).unwrap(), b"data-b");
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_rename_partial_publish_dangling_link_rollback() {
         let dir = tempdir().unwrap();

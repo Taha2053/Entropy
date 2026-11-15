@@ -196,41 +196,59 @@ impl ProcessRunner {
 
         // 4. Clear environment and inject only safe minimal variables
         cmd.env_clear();
-        cmd.env("LC_ALL", "C.UTF-8");
-        cmd.env("LANG", "C.UTF-8");
         cmd.env("TZ", "UTC");
-
-        // Only directories of verified companion files participate in lookup.
-        let mut library_dirs = self
-            .bundle
-            .library_paths()
-            .filter_map(|path| path.parent())
-            .collect::<Vec<_>>();
-        library_dirs.sort_unstable();
-        library_dirs.dedup();
-        if !library_dirs.is_empty() {
-            cmd.env(
-                "LD_LIBRARY_PATH",
-                std::env::join_paths(library_dirs).map_err(|error| {
-                    EngineError::ManifestInvalid {
-                        path: self.bundle.install_root().to_path_buf(),
-                        reason: format!("invalid library search directory: {error}"),
-                    }
-                })?,
-            );
+        cmd.env("OMP_NUM_THREADS", "2");
+        cmd.env("OPENBLAS_NUM_THREADS", "2");
+        cmd.env("RAYON_NUM_THREADS", "2");
+        #[cfg(unix)]
+        {
+            cmd.env("LC_ALL", "C.UTF-8");
+            cmd.env("LANG", "C.UTF-8");
+            // Only directories of verified companion files participate in lookup.
+            let mut library_dirs = self
+                .bundle
+                .library_paths()
+                .filter_map(|path| path.parent())
+                .collect::<Vec<_>>();
+            library_dirs.sort_unstable();
+            library_dirs.dedup();
+            if !library_dirs.is_empty() {
+                cmd.env(
+                    "LD_LIBRARY_PATH",
+                    std::env::join_paths(library_dirs).map_err(|error| {
+                        EngineError::ManifestInvalid {
+                            path: self.bundle.install_root().to_path_buf(),
+                            reason: format!("invalid library search directory: {error}"),
+                        }
+                    })?,
+                );
+            }
+            cmd.env("TMPDIR", temp_dir.path());
+            cmd.env("HOME", temp_dir.path());
+            cmd.env("XDG_CACHE_HOME", temp_dir.path().join("cache"));
+            cmd.env("XDG_CONFIG_HOME", temp_dir.path().join("config"));
+            cmd.env("XDG_DATA_HOME", temp_dir.path().join("data"));
+        }
+        #[cfg(windows)]
+        {
+            // Windows DLLs resolve from the engine's own directory first, then
+            // System32. PATH is not set, so no foreign directory participates.
+            // SystemRoot is required by Winsock, COM and the CRT.
+            for name in ["SystemRoot", "windir", "SystemDrive"] {
+                if let Some(value) = std::env::var_os(name) {
+                    cmd.env(name, value);
+                }
+            }
+            cmd.env("TEMP", temp_dir.path());
+            cmd.env("TMP", temp_dir.path());
+            cmd.env("USERPROFILE", temp_dir.path());
+            cmd.env("APPDATA", temp_dir.path().join("AppData/Roaming"));
+            cmd.env("LOCALAPPDATA", temp_dir.path().join("AppData/Local"));
         }
         cmd.env(
             "LIBHEIF_PLUGIN_PATH",
             self.bundle.install_root().join("lib/heif/plugins"),
         );
-        cmd.env("TMPDIR", temp_dir.path());
-        cmd.env("HOME", temp_dir.path());
-        cmd.env("XDG_CACHE_HOME", temp_dir.path().join("cache"));
-        cmd.env("XDG_CONFIG_HOME", temp_dir.path().join("config"));
-        cmd.env("XDG_DATA_HOME", temp_dir.path().join("data"));
-        cmd.env("OMP_NUM_THREADS", "2");
-        cmd.env("OPENBLAS_NUM_THREADS", "2");
-        cmd.env("RAYON_NUM_THREADS", "2");
         if spec.engine == EngineKind::Ghostscript {
             let share = self.bundle.install_root().join("share/ghostscript");
             cmd.env(
@@ -250,14 +268,23 @@ impl ProcessRunner {
                 .bundle
                 .install_root()
                 .join("engines/libreoffice/program");
-            let fonts = self.bundle.install_root().join("share/entropy/fonts");
-            let mut bootstrap = OsString::from("vnd.sun.star.pathname:");
-            bootstrap.push(program.join("fundamentalrc"));
-            cmd.env("URE_BOOTSTRAP", bootstrap);
-            cmd.env("SAL_USE_VCLPLUGIN", "svp");
+            #[cfg(unix)]
+            {
+                let fonts = self.bundle.install_root().join("share/entropy/fonts");
+                let mut bootstrap = OsString::from("vnd.sun.star.pathname:");
+                bootstrap.push(program.join("fundamentalrc"));
+                cmd.env("URE_BOOTSTRAP", bootstrap);
+                cmd.env("SAL_USE_VCLPLUGIN", "svp");
+                cmd.env("FONTCONFIG_FILE", fonts.join("fonts.conf"));
+                cmd.env("FONTCONFIG_PATH", fonts);
+            }
+            #[cfg(windows)]
+            {
+                let mut bootstrap = OsString::from("vnd.sun.star.pathname:");
+                bootstrap.push(program.join("fundamental.ini"));
+                cmd.env("URE_BOOTSTRAP", bootstrap);
+            }
             cmd.env("SAL_DISABLE_OPENCL", "1");
-            cmd.env("FONTCONFIG_FILE", fonts.join("fonts.conf"));
-            cmd.env("FONTCONFIG_PATH", fonts);
         }
         cmd.current_dir(spec.cwd.as_deref().unwrap_or_else(|| temp_dir.path()));
 
@@ -574,7 +601,7 @@ fn restrict_processing_network() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(all(unix, not(all(target_os = "linux", target_arch = "x86_64"))))]
 fn restrict_processing_network() -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,

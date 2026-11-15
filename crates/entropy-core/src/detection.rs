@@ -905,6 +905,7 @@ fn io_to_detection(path: &Path, e: io::Error) -> DetectionError {
 mod tests {
     use super::*;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use tempfile::TempDir;
 
@@ -1203,6 +1204,7 @@ mod tests {
 
     // --- Not a regular file (symlink to missing, FIFO, etc.) -----------------
 
+    #[cfg(unix)]
     #[test]
     fn dangling_symlink_is_not_found() {
         let dir = TempDir::new().unwrap();
@@ -1292,6 +1294,7 @@ mod tests {
 
     // --- Symlink to valid file follows content -------------------------------
 
+    #[cfg(unix)]
     #[test]
     fn symlink_follows_target_content() {
         let dir = TempDir::new().unwrap();

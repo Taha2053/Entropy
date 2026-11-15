@@ -205,6 +205,8 @@ impl EngineBundle {
                 .join(install_root)
         };
 
+        #[cfg(windows)]
+        Self::check_trusted_root(&install_root)?;
         Self::check_ancestors(&install_root)?;
         Self::check_directory(&install_root)?;
         let manifest_path = Self::checked_path(
@@ -423,7 +425,7 @@ impl EngineBundle {
         install_root: &Path,
         rel_path: &Path,
         expected_sha256: &str,
-        require_executable: bool,
+        #[cfg_attr(windows, allow(unused_variables))] require_executable: bool,
         is_resource: bool,
         inventory: &BundleInventory<'_>,
     ) -> Result<PathBuf, EngineError> {
@@ -485,16 +487,23 @@ impl EngineBundle {
         }
 
         if !is_resource {
-            let Object::Elf(elf) =
-                Object::parse(&bytes).map_err(|error| EngineError::ManifestInvalid {
-                    path: full_path.clone(),
-                    reason: format!("invalid native ELF: {error}"),
-                })?
-            else {
-                return Err(EngineError::ManifestInvalid {
-                    path: full_path,
-                    reason: "processing engines and libraries must be ELF".into(),
-                });
+            let object = Object::parse(&bytes).map_err(|error| EngineError::ManifestInvalid {
+                path: full_path.clone(),
+                reason: format!("invalid native binary: {error}"),
+            })?;
+            let elf = match object {
+                Object::Elf(elf) if cfg!(unix) => elf,
+                Object::PE(pe) if cfg!(windows) => {
+                    Self::verify_pe(&pe, &full_path, rel_path, inventory)?;
+                    return Ok(full_path);
+                }
+                _ => {
+                    return Err(EngineError::ManifestInvalid {
+                        path: full_path,
+                        reason: "processing engines and libraries must be native to this platform"
+                            .into(),
+                    });
+                }
             };
             if !elf.is_64
                 || !elf.little_endian
@@ -614,6 +623,7 @@ impl EngineBundle {
         )
     }
 
+    #[cfg_attr(not(unix), allow(unused_variables))]
     fn check_permissions(path: &Path, metadata: &fs::Metadata) -> Result<(), EngineError> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
@@ -656,6 +666,77 @@ impl EngineBundle {
                         mode,
                     });
                 }
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                // Junctions and mount points are reparse points, not symlinks.
+                if metadata.file_attributes() & 0x400 != 0 {
+                    return Err(EngineError::NotRegularFile(ancestor.to_path_buf()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Windows has no per-file owner/mode bits to check cheaply. Engines are
+    /// trusted only inside Program Files, which standard users cannot modify.
+    #[cfg(windows)]
+    fn check_trusted_root(install_root: &Path) -> Result<(), EngineError> {
+        let trusted = ["ProgramW6432", "ProgramFiles"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .any(|base| {
+                let base = base.to_string_lossy().to_lowercase();
+                let root = install_root.to_string_lossy().to_lowercase();
+                root.strip_prefix(base.trim_end_matches('\\'))
+                    .is_some_and(|rest| rest.starts_with('\\'))
+            });
+        if trusted {
+            Ok(())
+        } else {
+            Err(EngineError::ManifestInvalid {
+                path: install_root.to_path_buf(),
+                reason: "Entropy must be installed under Program Files".into(),
+            })
+        }
+    }
+
+    /// A PE engine or DLL is x86-64 and imports only Windows system DLLs or
+    /// verified DLLs from its own directory (the first place Windows loads
+    /// dependencies from for an application).
+    fn verify_pe(
+        pe: &goblin::pe::PE<'_>,
+        full_path: &Path,
+        rel_path: &Path,
+        inventory: &BundleInventory<'_>,
+    ) -> Result<(), EngineError> {
+        let invalid = |reason: String| EngineError::ManifestInvalid {
+            path: full_path.to_path_buf(),
+            reason,
+        };
+        if !pe.is_64 || pe.header.coff_header.machine != goblin::pe::header::COFF_MACHINE_X86_64 {
+            return Err(invalid("native component must be an x86-64 PE".into()));
+        }
+        let own_dir = rel_path.parent().unwrap_or_else(|| Path::new(""));
+        for import in &pe.libraries {
+            if import.is_empty() || import.contains(['/', '\\']) {
+                return Err(invalid(format!("invalid DLL import: {import}")));
+            }
+            if is_windows_system_dll(import) {
+                continue;
+            }
+            let target = inventory
+                .files
+                .iter()
+                .find(|(name, _)| name.to_string_lossy().eq_ignore_ascii_case(import))
+                .map(|(_, (target, _))| *target)
+                .ok_or_else(|| invalid(format!("unverified DLL dependency: {import}")))?;
+            if target.parent().unwrap_or_else(|| Path::new("")) != own_dir {
+                return Err(invalid(format!(
+                    "DLL dependency is not beside its importer: {import}"
+                )));
             }
         }
         Ok(())
@@ -764,6 +845,103 @@ fn is_system_runtime(name: &str) -> bool {
         || name.starts_with("libmvec.")
         || name.starts_with("libBrokenLocale.")
         || name.starts_with("libthread_db.")
+}
+
+/// DLLs that ship with every supported Windows 10/11 install and are loaded
+/// from System32 (KnownDLLs or the system directory), never the bundle.
+/// The Visual C++ and GCC runtimes are deliberately absent: those are bundled.
+fn is_windows_system_dll(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    if name.starts_with("api-ms-win-") || name.starts_with("ext-ms-") {
+        return true;
+    }
+    matches!(
+        name.as_str(),
+        "kernel32.dll"
+            | "kernelbase.dll"
+            | "ntdll.dll"
+            | "user32.dll"
+            | "gdi32.dll"
+            | "gdiplus.dll"
+            | "advapi32.dll"
+            | "shell32.dll"
+            | "shlwapi.dll"
+            | "ole32.dll"
+            | "oleaut32.dll"
+            | "oleacc.dll"
+            | "comdlg32.dll"
+            | "comctl32.dll"
+            | "ws2_32.dll"
+            | "wsock32.dll"
+            | "mswsock.dll"
+            | "msvcrt.dll"
+            | "ucrtbase.dll"
+            | "version.dll"
+            | "winmm.dll"
+            | "crypt32.dll"
+            | "bcrypt.dll"
+            | "bcryptprimitives.dll"
+            | "ncrypt.dll"
+            | "secur32.dll"
+            | "sspicli.dll"
+            | "setupapi.dll"
+            | "cfgmgr32.dll"
+            | "imm32.dll"
+            | "winspool.drv"
+            | "dwrite.dll"
+            | "d2d1.dll"
+            | "d3d9.dll"
+            | "d3d11.dll"
+            | "d3d12.dll"
+            | "dxgi.dll"
+            | "dxva2.dll"
+            | "dwmapi.dll"
+            | "uxtheme.dll"
+            | "iphlpapi.dll"
+            | "userenv.dll"
+            | "rpcrt4.dll"
+            | "mpr.dll"
+            | "netapi32.dll"
+            | "psapi.dll"
+            | "dbghelp.dll"
+            | "normaliz.dll"
+            | "wldap32.dll"
+            | "propsys.dll"
+            | "usp10.dll"
+            | "powrprof.dll"
+            | "opengl32.dll"
+            | "msimg32.dll"
+            | "hid.dll"
+            | "wtsapi32.dll"
+            | "winhttp.dll"
+            | "wininet.dll"
+            | "urlmon.dll"
+            | "credui.dll"
+            | "shcore.dll"
+            | "avrt.dll"
+            | "mfplat.dll"
+            | "mf.dll"
+            | "mfreadwrite.dll"
+            | "evr.dll"
+            | "ksuser.dll"
+            | "dnsapi.dll"
+            | "winhttpcom.dll"
+            | "wintrust.dll"
+            | "msi.dll"
+            | "dbgeng.dll"
+            | "dcomp.dll"
+            | "d3dcompiler_47.dll"
+            | "windowscodecs.dll"
+            | "mscms.dll"
+            | "comsvcs.dll"
+            | "srvcli.dll"
+            | "netutils.dll"
+            | "mlang.dll"
+            | "esent.dll"
+            | "shfolder.dll"
+            | "msacm32.dll"
+            | "glu32.dll"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1013,6 +1191,7 @@ pub(crate) mod test_fixture {
             );
         }
 
+        #[cfg_attr(not(unix), allow(unused_variables))]
         pub(crate) fn write_file(&self, relative: &Path, bytes: &[u8], mode: u32) {
             let mut directory = self.root().to_path_buf();
             for component in relative.parent().unwrap().components() {

@@ -3,7 +3,9 @@ use super::{ArchiveError, ArchiveLimits, enforce_inspection_limits, validate_ent
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use tar::Header;
 use tokio_util::sync::CancellationToken;
 
@@ -97,19 +99,37 @@ pub(super) fn open_source(path: &Path) -> Result<File, ArchiveError> {
     Ok(directory)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 pub(super) fn open_source(path: &Path) -> Result<File, ArchiveError> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const REPARSE_POINT: u32 = 0x400;
+    // Directories need BACKUP_SEMANTICS to open; OPEN_REPARSE_POINT opens a
+    // link itself instead of its target so it can be rejected.
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let absolute = crate::secure_fs::absolute_entry(path)?;
     let mut current = PathBuf::new();
-    for component in path.components() {
+    for component in absolute.components() {
         current.push(component);
-        if std::fs::symlink_metadata(&current)?
-            .file_type()
-            .is_symlink()
-        {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            continue;
+        }
+        if std::fs::symlink_metadata(&current)?.file_attributes() & REPARSE_POINT != 0 {
             return Err(ArchiveError::SymlinkProhibited(current));
         }
     }
-    Ok(File::open(path)?)
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+        .open(&absolute)?;
+    let metadata = file.metadata()?;
+    if metadata.file_attributes() & REPARSE_POINT != 0 {
+        return Err(ArchiveError::SymlinkProhibited(absolute));
+    }
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Err(ArchiveError::SpecialDeviceProhibited(absolute));
+    }
+    Ok(file)
 }
 
 /// Create a staged archive output without following or replacing anything.
@@ -735,7 +755,19 @@ pub(super) fn publish_directory(source: &Path, destination: &Path) -> Result<(),
         }
         Err(error.into())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        // MoveFileExW without REPLACE_EXISTING is atomic on one volume and
+        // fails when the destination exists, directories included.
+        match crate::secure_fs::rename_noreplace(source, destination) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                Err(ArchiveError::Overwrite(destination.to_path_buf()))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (source, destination);
         Err(ArchiveError::Security(
