@@ -1,0 +1,757 @@
+{
+  "schema_version": 1,
+  "platform": "windows-x86_64",
+  "notes": "Hashes pin upstream archives. VC++ runtime DLLs are taken from the QPDF archive (14.51), newer than LibreOffice's MSI copy (14.44), so every engine directory carries identical runtime files. FFmpeg is the BtbN win64-gpl-shared build: ffmpeg.exe and ffprobe.exe share one engines/ffmpeg/ directory (engine `dir`) holding the av*/sw* DLLs once. LibreOffice is pruned to what Entropy's headless invocations load (crates/entropy-engine/src/office.rs: presentation PPT/PPTX/ODP -> PDF via impress_pdf_Export; PDF -> PPTX via impress_pdf_import and PDF -> DOCX via writer_pdf_import, each re-validated through impress/writer PDF export); Writer, Calc and Impress/Draw/Math modules and all their import/export filters are kept (see `exclude`, one reason per entry; `keep` overrides). Do not exclude etonyek, mwaw, wps, wpd, wpg, CoinMP, lpsolve55 or ifbclient: mergedlo.dll statically imports them, so the runtime verifier would reject the bundle.",
+  "vc_runtime": {
+    "license": "LicenseRef-Microsoft-VC-Redistributable",
+    "donors": [
+      {
+        "artifact": "qpdf",
+        "dir": "qpdf-12.4.0-msvc64/bin"
+      },
+      {
+        "artifact": "libreoffice",
+        "dir": "System64"
+      }
+    ]
+  },
+  "artifacts": {
+    "ffmpeg": {
+      "filename": "ffmpeg-n8.1.3-35-gf1acb0a266-win64-gpl-shared-8.1.zip",
+      "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-14-12-37/ffmpeg-n8.1.3-35-gf1acb0a266-win64-gpl-shared-8.1.zip",
+      "version": "8.1.3-35-gf1acb0a266",
+      "variant": "win64-gpl-shared",
+      "sha256": "94dd295461cada31a9e7f79ec0f9ec317d9afcbfe9e60b337679bce2c5a60016",
+      "license": "GPL-3.0-or-later",
+      "source": "https://github.com/BtbN/FFmpeg-Builds/releases/tag/autobuild-2026-11-14-12-37",
+      "format": "zip",
+      "required": [
+        "ffmpeg-n8.1.3-35-gf1acb0a266-win64-gpl-shared-8.1/bin/ffmpeg.exe",
+        "ffmpeg-n8.1.3-35-gf1acb0a266-win64-gpl-shared-8.1/bin/ffprobe.exe",
+        "ffmpeg-n8.1.3-35-gf1acb0a266-win64-gpl-shared-8.1/LICENSE.txt"
+      ],
+      "engines": {
+        "ffmpeg": {
+          "exe": "ffmpeg-n8.1.3-35-gf1acb0a266-win64-gpl-shared-8.1/bin/ffmpeg.exe",
+          "dir": "ffmpeg"
+        },
+        "ffprobe": {
+          "exe": "ffmpeg-n8.1.3-35-gf1acb0a266-win64-gpl-shared-8.1/bin/ffprobe.exe",
+          "dir": "ffmpeg"
+        }
+      },
+      "licenses": {
+        "ffmpeg": [
+          "ffmpeg-n8.1.3-35-gf1acb0a266-win64-gpl-shared-8.1/LICENSE.txt"
+        ]
+      }
+    },
+    "ghostscript": {
+      "filename": "gs10050w64.exe",
+      "url": "https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/download/gs10050/gs10050w64.exe",
+      "version": "10.05.0",
+      "sha256": "11fcfb85b14ada095946bcfc39a3a3ef96a72fee8bdfa673ed7500e9e83c3648",
+      "sha512": "4756b4bf2647695f65d6088528f04202907112e577110543497bc2e6494d121db1dde511edb08cd701b00acd34008cf60b5ae01d17686ba99056c4ff888fb446",
+      "license": "AGPL-3.0-or-later",
+      "source": "https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/tag/gs10050",
+      "format": "nsis",
+      "required": [
+        "bin/gswin64c.exe",
+        "bin/gsdll64.dll",
+        "Resource/Init/gs_init.ps",
+        "doc/COPYING"
+      ],
+      "engines": {
+        "ghostscript": {
+          "exe": "bin/gswin64c.exe",
+          "extra": [
+            "bin/gsdll64.dll"
+          ]
+        }
+      },
+      "resources": [
+        {
+          "from": "Resource",
+          "to": "share/ghostscript/Resource"
+        },
+        {
+          "from": "iccprofiles",
+          "to": "share/ghostscript/iccprofiles"
+        }
+      ],
+      "licenses": {
+        "ghostscript": [
+          "doc/COPYING"
+        ]
+      }
+    },
+    "qpdf": {
+      "filename": "qpdf-12.4.0-msvc64.zip",
+      "url": "https://github.com/qpdf/qpdf/releases/download/v12.4.0/qpdf-12.4.0-msvc64.zip",
+      "version": "12.4.0",
+      "sha256": "5bcb25353f7e6df92b5625dbcfe52a5c34a2a5fba2d1a8b98b8a6a0972c3ff72",
+      "license": "Apache-2.0",
+      "source": "https://github.com/qpdf/qpdf/releases/tag/v12.4.0",
+      "format": "zip",
+      "required": [
+        "qpdf-12.4.0-msvc64/bin/qpdf.exe",
+        "qpdf-12.4.0-msvc64/bin/qpdf30.dll"
+      ],
+      "engines": {
+        "qpdf": {
+          "exe": "qpdf-12.4.0-msvc64/bin/qpdf.exe"
+        }
+      },
+      "licenses": {
+        "qpdf": [
+          "qpdf-12.4.0-msvc64/share/doc/qpdf/manual-html/license.html"
+        ]
+      }
+    },
+    "libreoffice": {
+      "filename": "LibreOffice_26.8.3_Win_x86-64.msi",
+      "url": "https://download.documentfoundation.org/libreoffice/stable/26.8.3/win/x86_64/LibreOffice_26.8.3_Win_x86-64.msi",
+      "version": "26.8.3",
+      "sha256": "0e6918c273eabbdbbd800ee0dacbbf130a14c13c2e4cec861b06dd59e015bf94",
+      "license": "MPL-2.0",
+      "source": "https://download.documentfoundation.org/libreoffice/stable/26.8.3/win/x86_64/",
+      "format": "msi",
+      "required": [
+        "LibreOffice/program/soffice.exe",
+        "LibreOffice/program/soffice.bin",
+        "LibreOffice/program/fundamental.ini",
+        "LibreOffice/program/sal3.dll"
+      ],
+      "engines": {
+        "libreoffice": {
+          "root": "LibreOffice",
+          "exe": "program/soffice.exe",
+          "fonts": "Fonts"
+        }
+      },
+      "licenses": {
+        "libreoffice": [
+          "LibreOffice/LICENSE.html",
+          "LibreOffice/license.txt",
+          "LibreOffice/NOTICE"
+        ]
+      },
+      "keep": [
+        "program/resource/common",
+        "share/registry/res/fcfg_langpack_en-US.xcd",
+        "share/registry/Langpack-en-US.xcd",
+        "share/autocorr/acor_en-US.dat",
+        "share/config/images_colibre.zip",
+        "share/config/images_colibre_svg.zip"
+      ],
+      "exclude": [
+        {"pattern": "program/python*", "reason": "Python-UNO runtime (python-core tree, python.exe, python313.dll, pythonloader): scripting is never invoked by headless conversion; its .pyd files import python313.dll from another directory"},
+        {"pattern": "program/pyuno.pyd", "reason": "Python-UNO bridge"},
+        {"pattern": "program/*.py", "reason": "Python-UNO helper scripts (uno, unohelper, scriptforge, officehelper, mailmerge, ...)"},
+        {"pattern": "program/*.pyi", "reason": "Python type stub for ScriptForge"},
+        {"pattern": "program/services/pyuno.rdb", "reason": "service registration for the removed Python-UNO bridge"},
+        {"pattern": "program/services/scriptproviderforpython.rdb", "reason": "service registration for the removed Python script provider"},
+        {"pattern": "program/services/scriptproviderforbeanshell.rdb", "reason": "service registration for the removed BeanShell script provider (needs a JVM)"},
+        {"pattern": "program/services/scriptproviderforjavascript.rdb", "reason": "service registration for the removed JavaScript script provider (needs a JVM)"},
+        {"pattern": "program/services/postgresql-sdbc.rdb", "reason": "service registration for the removed PostgreSQL SDBC driver"},
+        {"pattern": "program/classes", "reason": "Java jars (no JRE is bundled; UNO Java bridge, script providers, report builder, HSQLDB, wizards)"},
+        {"pattern": "program/JREProperties.class", "reason": "Java probe class, no JRE bundled"},
+        {"pattern": "program/cli_*", "reason": ".NET assemblies and configs (not x86-64 PE, import mscoree)"},
+        {"pattern": "program/policy.1.0.cli_*.dll", "reason": ".NET policy assemblies (not x86-64 PE, import mscoree)"},
+        {"pattern": "program/spsupp_*", "reason": "SharePoint/Office-integration helper (32-bit spsupp_x86 and its x64/helper companions), unused headless"},
+        {"pattern": "program/twain32shim.exe", "reason": "32-bit TWAIN scanner shim"},
+        {"pattern": "program/officebean.dll", "reason": "Java bridge importing jawt.dll"},
+        {"pattern": "program/hsqldb.dll", "reason": "HSQLDB native glue for Base (Java database), unused by Writer/Calc/Impress filters"},
+        {"pattern": "program/jdbclo.dll", "reason": "JDBC SDBC driver for Base (requires a JVM)"},
+        {"pattern": "program/postgresql-sdbc-impllo.dll", "reason": "PostgreSQL SDBC connector for Base"},
+        {"pattern": "program/libpq.dll", "reason": "PostgreSQL client library, imported only by the removed PostgreSQL connector"},
+        {"pattern": "program/Engine12.dll", "reason": "Firebird embedded database engine for Base"},
+        {"pattern": "program/intl", "reason": "Firebird internationalisation plug-in for Base"},
+        {"pattern": "share/firebird", "reason": "Firebird message/config data for Base"},
+        {"pattern": "program/abplo.dll", "reason": "address-book data source for Base"},
+        {"pattern": "program/dbplo.dll", "reason": "Base form/report wizard pilot (dbp)"},
+        {"pattern": "presets/database", "reason": "sample Base databases (biblio, evolocal)"},
+        {"pattern": "program/PresentationMinimizerlo.dll", "reason": "Impress 'Presentation Minimizer' extension UI"},
+        {"pattern": "program/LanguageToollo.dll", "reason": "LanguageTool grammar-checker client (interactive proofing)"},
+        {"pattern": "program/migrationoo*", "reason": "profile migration from OpenOffice.org 2/3; every Entropy job starts from a fresh private profile"},
+        {"pattern": "program/deploymentgui.dll", "reason": "Extension Manager dialogs; headless use has no GUI"},
+        {"pattern": "program/unopkg*", "reason": "extension command-line manager (unopkg.exe/.com/.bin, unopkgapp.dll); no extensions are bundled"},
+        {"pattern": "program/updchklo.dll", "reason": "online update check"},
+        {"pattern": "program/updatecheckuilo.dll", "reason": "online update check UI"},
+        {"pattern": "program/update_service.exe", "reason": "online updater service"},
+        {"pattern": "program/updater.*", "reason": "online updater (updater.exe/.ini)"},
+        {"pattern": "program/mar.exe", "reason": "update-archive tool"},
+        {"pattern": "program/minidump_upload.exe", "reason": "crash reporter upload (Entropy passes --nocrashreport)"},
+        {"pattern": "program/gengal.exe", "reason": "Gallery builder"},
+        {"pattern": "program/odbcconfig.exe", "reason": "ODBC configuration helper for Base"},
+        {"pattern": "program/opencltest.exe", "reason": "OpenCL probe tool (only run by interactive settings)"},
+        {"pattern": "program/opencl", "reason": "OpenCL self-test spreadsheet"},
+        {"pattern": "program/regview.exe", "reason": "UNO registry viewer developer tool"},
+        {"pattern": "program/senddoc.exe", "reason": "MAPI send-by-mail helper"},
+        {"pattern": "program/uno.exe", "reason": "UNO command-line runner (developer tool)"},
+        {"pattern": "program/unoinfo.exe", "reason": "UNO environment info tool (developer tool)"},
+        {"pattern": "program/quickstart.exe", "reason": "Windows quickstarter tray launcher"},
+        {"pattern": "program/soffice_safe.exe", "reason": "safe-mode launcher"},
+        {"pattern": "program/soffice.com", "reason": "console wrapper around soffice.exe; Entropy runs soffice.exe directly"},
+        {"pattern": "program/sbase.exe", "reason": "Base module launcher stub"},
+        {"pattern": "program/scalc.exe", "reason": "Calc module launcher stub"},
+        {"pattern": "program/sdraw.exe", "reason": "Draw module launcher stub"},
+        {"pattern": "program/simpress.exe", "reason": "Impress module launcher stub"},
+        {"pattern": "program/smath.exe", "reason": "Math module launcher stub (the Math engine smlo.dll is kept for DOCX/PPTX equations)"},
+        {"pattern": "program/sweb.exe", "reason": "Writer/Web module launcher stub"},
+        {"pattern": "program/swriter.exe", "reason": "Writer module launcher stub"},
+        {"pattern": "program/gpgme-w32spawn.exe", "reason": "OpenPGP signing helper process"},
+        {"pattern": "program/shlxthdl", "reason": "Explorer shell extensions (thumbnails, property handler, search filter)"},
+        {"pattern": "program/so_activex.dll", "reason": "ActiveX control for browsers"},
+        {"pattern": "program/jumplistlo.dll", "reason": "Windows taskbar jump list"},
+        {"pattern": "program/WinUserInfoBelo.dll", "reason": "reads user name from the Windows directory service (interactive author info)"},
+        {"pattern": "help", "reason": "help pages and index"},
+        {"pattern": "readmes", "reason": "release notes in many languages"},
+        {"pattern": "CREDITS.fodt", "reason": "About-box credits document"},
+        {"pattern": "update-settings.ini", "reason": "online updater settings"},
+        {"pattern": "program/resource/*", "reason": "UI translations (gettext .mo per locale); en-US strings are compiled into the binaries, only program/resource/common is kept"},
+        {"pattern": "share/registry/res/*", "reason": "per-locale filter/type display-name overlays; only en-US is kept"},
+        {"pattern": "share/registry/Langpack-*.xcd", "reason": "per-UI-language registry overlays; only en-US is kept"},
+        {"pattern": "share/registry/postgresql.xcd", "reason": "configuration of the removed PostgreSQL connector"},
+        {"pattern": "share/registry/reportbuilder.xcd", "reason": "configuration of the Report Builder (Base, Java)"},
+        {"pattern": "share/registry/onlineupdate.xcd", "reason": "configuration of the online update check"},
+        {"pattern": "share/registry/librelogo.xcd", "reason": "configuration of LibreLogo (Python)"},
+        {"pattern": "share/registry/*.sample", "reason": "LDAP/Windows-user configuration samples"},
+        {"pattern": "share/extensions", "reason": "bundled extensions: ~60 dictionary/thesaurus/hyphenation/Lightproof packs, NLP Solver and Wiki Publisher (Java). They are re-registered into every fresh private profile (minutes under Wine); no proofing runs in conversion"},
+        {"pattern": "share/autocorr/*", "reason": "autocorrection tables for other languages; en-US kept (autocorrect does not run on import)"},
+        {"pattern": "share/autotext", "reason": "Writer AutoText building blocks (interactive)"},
+        {"pattern": "share/gallery", "reason": "Gallery clip art"},
+        {"pattern": "presets/gallery", "reason": "Gallery theme index"},
+        {"pattern": "share/wizards", "reason": "Python document wizards and their per-language resources"},
+        {"pattern": "share/Scripts", "reason": "sample macros (BeanShell, Java, JavaScript, Python, LibreLogo)"},
+        {"pattern": "share/template/common/draw", "reason": "Draw template gallery"},
+        {"pattern": "share/template/common/l10n", "reason": "localized CJK Writer templates"},
+        {"pattern": "share/template/common/officorr", "reason": "letter templates"},
+        {"pattern": "share/template/common/offimisc", "reason": "business-card template"},
+        {"pattern": "share/template/common/personal", "reason": "CV/resume templates"},
+        {"pattern": "share/template/common/presnt", "reason": "Impress presentation templates"},
+        {"pattern": "share/template/common/wizard", "reason": "agenda/fax/letter/report wizard templates"},
+        {"pattern": "share/template/shellnew", "reason": "Explorer 'New' blank documents"},
+        {"pattern": "share/template/wizard", "reason": "wizard bitmaps"},
+        {"pattern": "share/config/wizard", "reason": "form-wizard configuration"},
+        {"pattern": "share/config/images_*.zip", "reason": "alternative icon themes (breeze, elementary, karasa_jaga, sifr, sukapura, dark variants) and the help image pack; only the default Colibre theme is kept"},
+        {"pattern": "share/config/soffice.cfg/dbaccess", "reason": "Base dialogs"},
+        {"pattern": "share/config/soffice.cfg/modules/db*", "reason": "Base module UI (dbapp, dbbrowser, dbquery, dbrelation, dbreport, dbtable, dbtdata)"},
+        {"pattern": "share/config/soffice.cfg/modules/sabpilot", "reason": "Base address-book pilot UI"},
+        {"pattern": "share/config/soffice.cfg/modules/sbibliography", "reason": "Bibliography database UI"},
+        {"pattern": "share/config/soffice.cfg/modules/spropctrlr", "reason": "Base property-controller UI"},
+        {"pattern": "share/config/soffice.cfg/modules/BasicIDE", "reason": "Basic IDE UI"},
+        {"pattern": "share/config/soffice.cfg/modules/scanner", "reason": "scanner (TWAIN/SANE) UI"}
+      ]
+    }
+  },
+  "msys2": {
+    "lock": "msys2.lock.json",
+    "prefix": "ucrt64",
+    "engines": {
+      "jpegtran": {
+        "exe": {
+          "path": "bin/jpegtran.exe",
+          "sha256": "6a18ea2a0125ecb2befd04975b62f7345d7c38e5274ddcbf6792bf05dc38a56f",
+          "package": "mingw-w64-ucrt-x86_64-libjpeg-turbo"
+        },
+        "files": {
+          "bin/libjpeg-8.dll": {
+            "sha256": "22286acc18b907d03eec1177c99f54a802a6f8437888d1abb79e65a7ecd14605",
+            "package": "mingw-w64-ucrt-x86_64-libjpeg-turbo"
+          }
+        }
+      },
+      "heif-dec": {
+        "exe": {
+          "path": "bin/heif-dec.exe",
+          "sha256": "a86f130690d11a4865229a807145d40547dffd8d43b8f3ce802073e413815418",
+          "package": "mingw-w64-ucrt-x86_64-libheif"
+        },
+        "files": {
+          "bin/libaom.dll": {
+            "sha256": "9b2bf9122f924b9ad7f9c2be31133758331fd7a7fd33261a63a6d620b31f1883",
+            "package": "mingw-w64-ucrt-x86_64-aom"
+          },
+          "bin/libbrotlicommon.dll": {
+            "sha256": "7b0047dc16dd92a7932124dfd5a6e698d342f533a15d37d61f710def66091436",
+            "package": "mingw-w64-ucrt-x86_64-brotli"
+          },
+          "bin/libbrotlidec.dll": {
+            "sha256": "c4c987a01597ddf969d93023f933f999a20f285588b0decb4deeb780c9e9cdf8",
+            "package": "mingw-w64-ucrt-x86_64-brotli"
+          },
+          "bin/libbrotlienc.dll": {
+            "sha256": "03f9a82d293caf5b4065a9641dd5309e27aefc5c8111eeec25f906e47ec6c934",
+            "package": "mingw-w64-ucrt-x86_64-brotli"
+          },
+          "bin/libcryptopp.dll": {
+            "sha256": "ca63c3b48b96f7fda821472723e261664869655845cd451972ec5a1246330642",
+            "package": "mingw-w64-ucrt-x86_64-crypto++"
+          },
+          "bin/libdav1d-7.dll": {
+            "sha256": "bbe67862f77c22f6f509684207b5363542e5b52c1a1faa354e12a11d072ad766",
+            "package": "mingw-w64-ucrt-x86_64-dav1d"
+          },
+          "bin/libde265-0.dll": {
+            "sha256": "2f68bea90a116aec63c6d5c5db6ef483166fdc2a09156986f23c90964c33a5d8",
+            "package": "mingw-w64-ucrt-x86_64-libde265"
+          },
+          "bin/libdeflate.dll": {
+            "sha256": "61a60665da9fd15a0e8668c47424f325e1d74479c3f896fa7ae48ffcee4ca300",
+            "package": "mingw-w64-ucrt-x86_64-libdeflate"
+          },
+          "bin/libgcc_s_seh-1.dll": {
+            "sha256": "44f6318f96eb2aaf6e90400bb1178ab6d55b01ae2cf24846d6b30d96e87e89dd",
+            "package": "mingw-w64-ucrt-x86_64-libgcc"
+          },
+          "bin/libheif.dll": {
+            "sha256": "54d3254cbf28b3a91db40d9026073300acb32d2eaad54ae49314b960e940a923",
+            "package": "mingw-w64-ucrt-x86_64-libheif"
+          },
+          "bin/libjbig-0.dll": {
+            "sha256": "36b6155be36d24a19154a48177a09978ff6c26f48665d8c7bb5057aaace6b91c",
+            "package": "mingw-w64-ucrt-x86_64-jbigkit"
+          },
+          "bin/libjpeg-8.dll": {
+            "sha256": "22286acc18b907d03eec1177c99f54a802a6f8437888d1abb79e65a7ecd14605",
+            "package": "mingw-w64-ucrt-x86_64-libjpeg-turbo"
+          },
+          "bin/libkvazaar-7.dll": {
+            "sha256": "642f969e7118ae8e8068c30182fbda3cd6100c5f291f404d9f37d6fd00982c30",
+            "package": "mingw-w64-ucrt-x86_64-kvazaar"
+          },
+          "bin/libLerc.dll": {
+            "sha256": "1ffee78579c25b073267bcac8d0a6045d9bd446e010c7953b569b2629ca8a58a",
+            "package": "mingw-w64-ucrt-x86_64-lerc"
+          },
+          "bin/liblzma-5.dll": {
+            "sha256": "d97a260b8bb4f6affc34ec47249429240068b94bb6f7dc30c4d64daaafb3ac69",
+            "package": "mingw-w64-ucrt-x86_64-xz"
+          },
+          "bin/libopenh264-8.dll": {
+            "sha256": "f0b0390827ca093d8dba38910f196b1bf1bc5b16abba0931de86dd040f233da3",
+            "package": "mingw-w64-ucrt-x86_64-openh264"
+          },
+          "bin/libopenjp2-7.dll": {
+            "sha256": "94f9507828d391cf96d700d34918114f1c1e03f91dd1243a19275e0435690925",
+            "package": "mingw-w64-ucrt-x86_64-openjpeg2"
+          },
+          "bin/libopenjph-0.33.dll": {
+            "sha256": "9c4252062536979640a512b1109c419d14b466735a926cc77077f84bbc3dfd74",
+            "package": "mingw-w64-ucrt-x86_64-openjph"
+          },
+          "bin/libpng16-16.dll": {
+            "sha256": "28db7a8c6fcc579ce621729d27f1952324cd3a2b4e24da121611bb586346e732",
+            "package": "mingw-w64-ucrt-x86_64-libpng"
+          },
+          "bin/librav1e.dll": {
+            "sha256": "bc549e2178589f371469d1bd23544859ff118e48218eae2bfca7126654988779",
+            "package": "mingw-w64-ucrt-x86_64-rav1e"
+          },
+          "bin/libsharpyuv-0.dll": {
+            "sha256": "d29380c7056383f3e7a80bf9e150f0b8c425c1cf2568d1336e88979ddc2307af",
+            "package": "mingw-w64-ucrt-x86_64-libwebp"
+          },
+          "bin/libstdc++-6.dll": {
+            "sha256": "098e4964e3c8179847f7a1c313d2e8020ca12df3f1d18878a417a8f54d41505a",
+            "package": "mingw-w64-ucrt-x86_64-libstdc++"
+          },
+          "bin/libSvtAv1Enc-4.dll": {
+            "sha256": "4f40f05a3d7ee53fdaefd2179cfeae0a75ca90e8f66d72e515b0893802426fe1",
+            "package": "mingw-w64-ucrt-x86_64-svt-av1"
+          },
+          "bin/libtiff-6.dll": {
+            "sha256": "d047260c3d456f84a2f9cd801d3b57bee0357cade32724caf16006c64c5fe8ff",
+            "package": "mingw-w64-ucrt-x86_64-libtiff"
+          },
+          "bin/libwebp-7.dll": {
+            "sha256": "8dfe40c4e0abc90ddf18f080898987e01253d099b2b2d6daf7db521e55c00446",
+            "package": "mingw-w64-ucrt-x86_64-libwebp"
+          },
+          "bin/libwebpmux-3.dll": {
+            "sha256": "9bd85116a22923d648d6b0ad09f21d08df7bd3d8860b24a5b4a6d4ac788b7340",
+            "package": "mingw-w64-ucrt-x86_64-libwebp"
+          },
+          "bin/libwinpthread-1.dll": {
+            "sha256": "94a9a4e2fe27b4bc827a4b209e9deb4cc3dc34bc025df06b849144f9d4c588f8",
+            "package": "mingw-w64-ucrt-x86_64-libwinpthread"
+          },
+          "bin/libx264-165.dll": {
+            "sha256": "a58995b5af6d0fcf5d17f354bfa54bb05d99056ed167eec9c8e86a3a63478ec1",
+            "package": "mingw-w64-ucrt-x86_64-libx264"
+          },
+          "bin/libx265-217.dll": {
+            "sha256": "48a6c942cab3196d740d7af3cfc8359dc7bd833c87c1ca24b8d231b70daa9e18",
+            "package": "mingw-w64-ucrt-x86_64-x265"
+          },
+          "bin/libz-1.dll": {
+            "sha256": "934103c50623302548a1cf66fbc22f0029e4eb4556343252a505e2fc005e835f",
+            "package": "mingw-w64-ucrt-x86_64-zlib"
+          },
+          "bin/libzstd.dll": {
+            "sha256": "48368ab0ca622d0ec12f41ce85d91f22866bf5da92c77a69a06483564c93816c",
+            "package": "mingw-w64-ucrt-x86_64-zstd"
+          },
+          "bin/zlib1.dll": {
+            "sha256": "aa658771fb152b095eda1614d8bde798efb92324b6f4a0c99c743cd96b67ac90",
+            "package": "mingw-w64-ucrt-x86_64-zlib"
+          }
+        }
+      },
+      "heif-enc": {
+        "exe": {
+          "path": "bin/heif-enc.exe",
+          "sha256": "4dc7883edb7f8a13881761e560f7649dc4e5d9ee14c1d3f509846dec0efe4d62",
+          "package": "mingw-w64-ucrt-x86_64-libheif"
+        },
+        "files": {
+          "bin/libaom.dll": {
+            "sha256": "9b2bf9122f924b9ad7f9c2be31133758331fd7a7fd33261a63a6d620b31f1883",
+            "package": "mingw-w64-ucrt-x86_64-aom"
+          },
+          "bin/libbrotlicommon.dll": {
+            "sha256": "7b0047dc16dd92a7932124dfd5a6e698d342f533a15d37d61f710def66091436",
+            "package": "mingw-w64-ucrt-x86_64-brotli"
+          },
+          "bin/libbrotlidec.dll": {
+            "sha256": "c4c987a01597ddf969d93023f933f999a20f285588b0decb4deeb780c9e9cdf8",
+            "package": "mingw-w64-ucrt-x86_64-brotli"
+          },
+          "bin/libbrotlienc.dll": {
+            "sha256": "03f9a82d293caf5b4065a9641dd5309e27aefc5c8111eeec25f906e47ec6c934",
+            "package": "mingw-w64-ucrt-x86_64-brotli"
+          },
+          "bin/libcryptopp.dll": {
+            "sha256": "ca63c3b48b96f7fda821472723e261664869655845cd451972ec5a1246330642",
+            "package": "mingw-w64-ucrt-x86_64-crypto++"
+          },
+          "bin/libdav1d-7.dll": {
+            "sha256": "bbe67862f77c22f6f509684207b5363542e5b52c1a1faa354e12a11d072ad766",
+            "package": "mingw-w64-ucrt-x86_64-dav1d"
+          },
+          "bin/libde265-0.dll": {
+            "sha256": "2f68bea90a116aec63c6d5c5db6ef483166fdc2a09156986f23c90964c33a5d8",
+            "package": "mingw-w64-ucrt-x86_64-libde265"
+          },
+          "bin/libdeflate.dll": {
+            "sha256": "61a60665da9fd15a0e8668c47424f325e1d74479c3f896fa7ae48ffcee4ca300",
+            "package": "mingw-w64-ucrt-x86_64-libdeflate"
+          },
+          "bin/libgcc_s_seh-1.dll": {
+            "sha256": "44f6318f96eb2aaf6e90400bb1178ab6d55b01ae2cf24846d6b30d96e87e89dd",
+            "package": "mingw-w64-ucrt-x86_64-libgcc"
+          },
+          "bin/libheif.dll": {
+            "sha256": "54d3254cbf28b3a91db40d9026073300acb32d2eaad54ae49314b960e940a923",
+            "package": "mingw-w64-ucrt-x86_64-libheif"
+          },
+          "bin/libjbig-0.dll": {
+            "sha256": "36b6155be36d24a19154a48177a09978ff6c26f48665d8c7bb5057aaace6b91c",
+            "package": "mingw-w64-ucrt-x86_64-jbigkit"
+          },
+          "bin/libjpeg-8.dll": {
+            "sha256": "22286acc18b907d03eec1177c99f54a802a6f8437888d1abb79e65a7ecd14605",
+            "package": "mingw-w64-ucrt-x86_64-libjpeg-turbo"
+          },
+          "bin/libkvazaar-7.dll": {
+            "sha256": "642f969e7118ae8e8068c30182fbda3cd6100c5f291f404d9f37d6fd00982c30",
+            "package": "mingw-w64-ucrt-x86_64-kvazaar"
+          },
+          "bin/libLerc.dll": {
+            "sha256": "1ffee78579c25b073267bcac8d0a6045d9bd446e010c7953b569b2629ca8a58a",
+            "package": "mingw-w64-ucrt-x86_64-lerc"
+          },
+          "bin/liblzma-5.dll": {
+            "sha256": "d97a260b8bb4f6affc34ec47249429240068b94bb6f7dc30c4d64daaafb3ac69",
+            "package": "mingw-w64-ucrt-x86_64-xz"
+          },
+          "bin/libopenh264-8.dll": {
+            "sha256": "f0b0390827ca093d8dba38910f196b1bf1bc5b16abba0931de86dd040f233da3",
+            "package": "mingw-w64-ucrt-x86_64-openh264"
+          },
+          "bin/libopenjp2-7.dll": {
+            "sha256": "94f9507828d391cf96d700d34918114f1c1e03f91dd1243a19275e0435690925",
+            "package": "mingw-w64-ucrt-x86_64-openjpeg2"
+          },
+          "bin/libopenjph-0.33.dll": {
+            "sha256": "9c4252062536979640a512b1109c419d14b466735a926cc77077f84bbc3dfd74",
+            "package": "mingw-w64-ucrt-x86_64-openjph"
+          },
+          "bin/libpng16-16.dll": {
+            "sha256": "28db7a8c6fcc579ce621729d27f1952324cd3a2b4e24da121611bb586346e732",
+            "package": "mingw-w64-ucrt-x86_64-libpng"
+          },
+          "bin/librav1e.dll": {
+            "sha256": "bc549e2178589f371469d1bd23544859ff118e48218eae2bfca7126654988779",
+            "package": "mingw-w64-ucrt-x86_64-rav1e"
+          },
+          "bin/libsharpyuv-0.dll": {
+            "sha256": "d29380c7056383f3e7a80bf9e150f0b8c425c1cf2568d1336e88979ddc2307af",
+            "package": "mingw-w64-ucrt-x86_64-libwebp"
+          },
+          "bin/libstdc++-6.dll": {
+            "sha256": "098e4964e3c8179847f7a1c313d2e8020ca12df3f1d18878a417a8f54d41505a",
+            "package": "mingw-w64-ucrt-x86_64-libstdc++"
+          },
+          "bin/libSvtAv1Enc-4.dll": {
+            "sha256": "4f40f05a3d7ee53fdaefd2179cfeae0a75ca90e8f66d72e515b0893802426fe1",
+            "package": "mingw-w64-ucrt-x86_64-svt-av1"
+          },
+          "bin/libtiff-6.dll": {
+            "sha256": "d047260c3d456f84a2f9cd801d3b57bee0357cade32724caf16006c64c5fe8ff",
+            "package": "mingw-w64-ucrt-x86_64-libtiff"
+          },
+          "bin/libwebp-7.dll": {
+            "sha256": "8dfe40c4e0abc90ddf18f080898987e01253d099b2b2d6daf7db521e55c00446",
+            "package": "mingw-w64-ucrt-x86_64-libwebp"
+          },
+          "bin/libwebpmux-3.dll": {
+            "sha256": "9bd85116a22923d648d6b0ad09f21d08df7bd3d8860b24a5b4a6d4ac788b7340",
+            "package": "mingw-w64-ucrt-x86_64-libwebp"
+          },
+          "bin/libwinpthread-1.dll": {
+            "sha256": "94a9a4e2fe27b4bc827a4b209e9deb4cc3dc34bc025df06b849144f9d4c588f8",
+            "package": "mingw-w64-ucrt-x86_64-libwinpthread"
+          },
+          "bin/libx264-165.dll": {
+            "sha256": "a58995b5af6d0fcf5d17f354bfa54bb05d99056ed167eec9c8e86a3a63478ec1",
+            "package": "mingw-w64-ucrt-x86_64-libx264"
+          },
+          "bin/libx265-217.dll": {
+            "sha256": "48a6c942cab3196d740d7af3cfc8359dc7bd833c87c1ca24b8d231b70daa9e18",
+            "package": "mingw-w64-ucrt-x86_64-x265"
+          },
+          "bin/libz-1.dll": {
+            "sha256": "934103c50623302548a1cf66fbc22f0029e4eb4556343252a505e2fc005e835f",
+            "package": "mingw-w64-ucrt-x86_64-zlib"
+          },
+          "bin/libzstd.dll": {
+            "sha256": "48368ab0ca622d0ec12f41ce85d91f22866bf5da92c77a69a06483564c93816c",
+            "package": "mingw-w64-ucrt-x86_64-zstd"
+          },
+          "bin/zlib1.dll": {
+            "sha256": "aa658771fb152b095eda1614d8bde798efb92324b6f4a0c99c743cd96b67ac90",
+            "package": "mingw-w64-ucrt-x86_64-zlib"
+          }
+        }
+      },
+      "bsdtar": {
+        "exe": {
+          "path": "bin/bsdtar.exe",
+          "sha256": "7db3ee8cc55238477dabf09d6c404de477a52ccbb4f0e260b61191cc88a4698b",
+          "package": "mingw-w64-ucrt-x86_64-libarchive"
+        },
+        "files": {
+          "bin/libarchive-13.dll": {
+            "sha256": "3f7754632098af48f8c30f628e3f344939b78160be953e9e45dca62b26eb0168",
+            "package": "mingw-w64-ucrt-x86_64-libarchive"
+          },
+          "bin/libb2-1.dll": {
+            "sha256": "01bbf64090367d511f41d9fc8f34c557f61d4a227b7c9e47ce04052cbfdc3e7d",
+            "package": "mingw-w64-ucrt-x86_64-libb2"
+          },
+          "bin/libbz2-1.dll": {
+            "sha256": "1790bf6473c9d48db14c1f0ee8124142327556d281299ea2a72ee361118ee01a",
+            "package": "mingw-w64-ucrt-x86_64-bzip2"
+          },
+          "bin/libiconv-2.dll": {
+            "sha256": "9824e9f78e76ad513e5ba0d697c60de2fb24a21c20922bc2f918c86998a08cab",
+            "package": "mingw-w64-ucrt-x86_64-libiconv"
+          },
+          "bin/liblz4.dll": {
+            "sha256": "1d738df263da562c6fbc415f3ae9e2453abf0fcc191ce6785bafde33d7284699",
+            "package": "mingw-w64-ucrt-x86_64-lz4"
+          },
+          "bin/liblzma-5.dll": {
+            "sha256": "d97a260b8bb4f6affc34ec47249429240068b94bb6f7dc30c4d64daaafb3ac69",
+            "package": "mingw-w64-ucrt-x86_64-xz"
+          },
+          "bin/libpcre2-8-0.dll": {
+            "sha256": "82bfffeb1f5cab5d1919b3bf4f744602ecbbdab7332d5e80eda469a9138dba80",
+            "package": "mingw-w64-ucrt-x86_64-pcre2"
+          },
+          "bin/libpcre2-posix-3.dll": {
+            "sha256": "cd7e40356818c2624474ab520b62321b1b538a30543b9b007c86d2e91b85f732",
+            "package": "mingw-w64-ucrt-x86_64-pcre2"
+          },
+          "bin/libzstd.dll": {
+            "sha256": "48368ab0ca622d0ec12f41ce85d91f22866bf5da92c77a69a06483564c93816c",
+            "package": "mingw-w64-ucrt-x86_64-zstd"
+          },
+          "bin/zlib1.dll": {
+            "sha256": "aa658771fb152b095eda1614d8bde798efb92324b6f4a0c99c743cd96b67ac90",
+            "package": "mingw-w64-ucrt-x86_64-zlib"
+          }
+        }
+      }
+    },
+    "packages": {
+      "mingw-w64-ucrt-x86_64-aom": {
+        "version": "3.15.3-1",
+        "sha256": "0fcdc93058a9b937e4f4faa0d6b03aa901c2ef568f5bb68ed88bd9c05a7a33f7",
+        "license": "BSD-2-Clause"
+      },
+      "mingw-w64-ucrt-x86_64-brotli": {
+        "version": "1.2.1-1",
+        "sha256": "e3257d4303fc0aca4c64f702d4c8cd766a321351c5e61927631c30bfdf2e7536",
+        "license": "MIT"
+      },
+      "mingw-w64-ucrt-x86_64-bzip2": {
+        "version": "1.0.8-4",
+        "sha256": "f03a2174034ddd2d96cecd34f617c5f8e2ef86c812b8d2bb3b8875257f2c8bfa",
+        "license": "custom"
+      },
+      "mingw-w64-ucrt-x86_64-crypto++": {
+        "version": "8.9.0-2",
+        "sha256": "34a524d2956926791a88f8fed87a0513dd2097c06325a111b241e9dc6da28193",
+        "license": "BSL-1.0"
+      },
+      "mingw-w64-ucrt-x86_64-dav1d": {
+        "version": "1.5.4-1",
+        "sha256": "ccf26c6f29fd36f5692d57fd5e0fe3becec492e0b875fd5e04f47a9582eb8b37",
+        "license": "BSD-2-Clause"
+      },
+      "mingw-w64-ucrt-x86_64-jbigkit": {
+        "version": "2.1-6",
+        "sha256": "9e237d1041350e7436294cfa13d4bd3d1606d1f2a32ade2eb2958b4d4e79b7ad",
+        "license": "GPL-2.0"
+      },
+      "mingw-w64-ucrt-x86_64-kvazaar": {
+        "version": "2.3.2-1",
+        "sha256": "1f42ae66c7dd730a7ce8b93bd2fce4896e7b7bd46bb0d2b318c6dd55d5ae12ec",
+        "license": "BSD-3-Clause"
+      },
+      "mingw-w64-ucrt-x86_64-lerc": {
+        "version": "4.1.1-1",
+        "sha256": "c0afbf4832488d67030c6f313349cd814946c9a7bc3ae9fd54524825c9ca055d",
+        "license": "Apache-2.0"
+      },
+      "mingw-w64-ucrt-x86_64-libarchive": {
+        "version": "3.8.11-1",
+        "sha256": "e883f65d1fd9f06a8d03f35b2668826d7fa1407a2baf1eca050f34eb0f6f0927",
+        "license": "BSD-2-Clause"
+      },
+      "mingw-w64-ucrt-x86_64-libb2": {
+        "version": "0.98.1-3",
+        "sha256": "dfb554635119d3c46adb00c9d0c589bb38d1cb0781b10ecf31de07ce388bd0c0",
+        "license": "custom:CC0"
+      },
+      "mingw-w64-ucrt-x86_64-libde265": {
+        "version": "1.1.3-1",
+        "sha256": "2d722373ff26d4f281cbfa49e4518ee00aa5d9ccbba0e6cbde7cade50124e9fa",
+        "license": "LGPL-3.0-or-later MIT"
+      },
+      "mingw-w64-ucrt-x86_64-libdeflate": {
+        "version": "1.26-1",
+        "sha256": "17720c77bd01641a3554801cafd71d96fb7fff7427f4cc20ac9f36efb8cb3da0",
+        "license": "MIT"
+      },
+      "mingw-w64-ucrt-x86_64-libgcc": {
+        "version": "16.2.0-7",
+        "sha256": "bc0ae31c582e0847964b4c8c4b55bb2404a9b7ddce7ebf0b176b6693b76e0c62",
+        "license": "GPL-3.0-or-later WITH GCC-exception-3.1 AND GFDL-1.3-or-later"
+      },
+      "mingw-w64-ucrt-x86_64-libheif": {
+        "version": "1.23.7-2",
+        "sha256": "49bf979e5b52e54221bec061070265895727a04043a4f9a2c1a1526933146288",
+        "license": "LGPL-3.0 AND MIT"
+      },
+      "mingw-w64-ucrt-x86_64-libiconv": {
+        "version": "1.19.1-1",
+        "sha256": "8a45dc317a285a036bddd79e01505d67b79e44ff49fc3f6e7177a5ea98d098cf",
+        "license": "LGPL-2.1-or-later documentation:GPL-3.0-or-later"
+      },
+      "mingw-w64-ucrt-x86_64-libjpeg-turbo": {
+        "version": "3.2.1-1",
+        "sha256": "8eed77c1e0d6de7f8822687f7b1dfa32cda09394806ef67b23399e63de1a92a6",
+        "license": "custom:BSD-like"
+      },
+      "mingw-w64-ucrt-x86_64-libpng": {
+        "version": "1.6.59-2",
+        "sha256": "6cc296f5029220e1a226c4bc50294212b20ab8fcabeb00b5a002667f4a882edc",
+        "license": "custom"
+      },
+      "mingw-w64-ucrt-x86_64-libstdc++": {
+        "version": "16.2.0-7",
+        "sha256": "4dd4b216b0e92ffa160127dd50620372609e98cb219ff1c5dcb9b3fbfe153253",
+        "license": "GPL-3.0-or-later WITH GCC-exception-3.1 AND GFDL-1.3-or-later"
+      },
+      "mingw-w64-ucrt-x86_64-libtiff": {
+        "version": "4.7.2-2",
+        "sha256": "258e08a91e6b1703d41730ffe6080c2a40968fe90896b45716c1b41042775076",
+        "license": "MIT"
+      },
+      "mingw-w64-ucrt-x86_64-libwebp": {
+        "version": "1.6.0-1",
+        "sha256": "34ff8396c403d484c8777ad49ad0fc06dfb94fadf6f14bcf84d50c45bc6fd17e",
+        "license": "BSD-3-Clause"
+      },
+      "mingw-w64-ucrt-x86_64-libwinpthread": {
+        "version": "14.0.0.r598.ge3d18511f-1",
+        "sha256": "c35d6be83d141c8cfbb61f1637dd4b53aac8f5562d766aa26d0741c40bad4e4d",
+        "license": "MIT AND BSD-3-Clause"
+      },
+      "mingw-w64-ucrt-x86_64-libx264": {
+        "version": "0.165.r3222.b35605a-3",
+        "sha256": "10d3817153fc05832643ebc5da9aec940b4ae2d9dadb6643ac3c282985880434",
+        "license": "custom"
+      },
+      "mingw-w64-ucrt-x86_64-lz4": {
+        "version": "1.11.1-1",
+        "sha256": "d91508666a2a5d776f013c13ce1fe84956a4c0b87fca802a7be1d74af53f82c6",
+        "license": "BSD-2-Clause AND GPL-2.0-or-later"
+      },
+      "mingw-w64-ucrt-x86_64-openh264": {
+        "version": "2.7.0-1",
+        "sha256": "e73f2c6dc5afdb69d98da8ca89d494f606e5f5b01768071132dab8f02950cfae",
+        "license": "BSD-2-Clause"
+      },
+      "mingw-w64-ucrt-x86_64-openjpeg2": {
+        "version": "2.5.4-2",
+        "sha256": "2a4c148052b6f8e47abe5e98b29fd8942e2e3c17722ff00f172b1630897a10b9",
+        "license": "BSD-2-Clause"
+      },
+      "mingw-w64-ucrt-x86_64-openjph": {
+        "version": "0.33.0-1",
+        "sha256": "e060960d5d8b15276b42589726bcb1c9db36d566956d9645dfbe67380ad0386a",
+        "license": "BSD-2-Clause"
+      },
+      "mingw-w64-ucrt-x86_64-pcre2": {
+        "version": "10.49-2",
+        "sha256": "44ca7a873b71f1e6ce2b7b671d60bc067249009bd6c732733caa822153ebc4f9",
+        "license": "BSD-3-Clause"
+      },
+      "mingw-w64-ucrt-x86_64-rav1e": {
+        "version": "0.8.1-1",
+        "sha256": "00a03a734f96f66405ad79bae2ffb1c5cf2b050ef90a4ffa508ddbfdb64c0fb1",
+        "license": "BSD-2-Clause"
+      },
+      "mingw-w64-ucrt-x86_64-svt-av1": {
+        "version": "4.3.0-1",
+        "sha256": "eb5d2a1ed600d606cbfaafa056674940cb2bd38c8b9bdd1003b2e64aff5d889a",
+        "license": "BSD-3-Clause-Clear"
+      },
+      "mingw-w64-ucrt-x86_64-x265": {
+        "version": "4.3-1",
+        "sha256": "40dd235ba4294266ecad0eec661fae7db25dfe9df2ee9a7c3e07b0d079ae2034",
+        "license": "GPL"
+      },
+      "mingw-w64-ucrt-x86_64-xz": {
+        "version": "5.8.4-1",
+        "sha256": "a9d771f816d8c0c5bde152ffb27a687ede91079b8e77e5b8297efa3b5a835934",
+        "license": "0BSD AND LGPL-2.1-or-later AND GPL-2.0-or-later"
+      },
+      "mingw-w64-ucrt-x86_64-zlib": {
+        "version": "1.4-2",
+        "sha256": "172541cf5e2391a402f092104988699b0163129d22be1d6b4b201bfb84af6fcf",
+        "license": "Zlib"
+      },
+      "mingw-w64-ucrt-x86_64-zstd": {
+        "version": "1.5.7-2",
+        "sha256": "dbdb8427280046a2b41697780aa4c52983b708082b0da4755951dc3bea96ca89",
+        "license": "BSD-3-Clause OR GPL-2.0-or-later"
+      }
+    }
+  }
+}

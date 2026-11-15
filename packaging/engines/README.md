@@ -78,3 +78,82 @@ python3 scripts/stage-engines.py \
 `--libreoffice-resource-source` is repeatable and names reviewed external roots that the
 LibreOffice tree links into. `--component-metadata` supplies version, SPDX license, and source
 for components/SONAMEs not covered by `manifest.template.json`. Run `--help` for the full list.
+
+---
+
+## 4. Windows x64 Bundle (`scripts/fetch-windows-engines.py`, `scripts/stage-windows-engines.py`)
+
+The Windows bundle is pinned in `packaging/windows/engines.lock.json` (URL, version, SHA-256,
+SPDX license per artifact; MSYS2 packages reference `packaging/windows/msys2.lock.json` and pin every
+DLL). Nothing is discovered from `PATH` or the registry; the runtime verifier
+(`crates/entropy-engine/src/bundle.rs`) accepts only x86-64 PE files whose DLL imports are Windows
+system DLLs or verified DLLs in the *same directory* as the importer, and requires the install root
+to be under Program Files.
+
+| Engine kind | Source | Notes |
+| --- | --- | --- |
+| `ffmpeg`, `ffprobe` | BtbN `win64-gpl-shared` 8.1.x zip | GPL-3.0-or-later; both exes live in one `engines/ffmpeg/` directory beside a single copy of `avcodec/avdevice/avfilter/avformat/avutil/swresample/swscale` DLLs (190 MiB, versus 2 x 158 MiB for the static build) |
+| `ghostscript` | Artifex `gs10050w64.exe` (NSIS, unpacked with `7z`) | `gswin64c.exe` + `gsdll64.dll`; Windows builds keep `Resource/` and `iccprofiles/` on disk (no ROM), staged under `share/ghostscript` |
+| `qpdf` | upstream `qpdf-12.4.0-msvc64.zip` | ships its VC++ runtime |
+| `libreoffice` | TDF `LibreOffice_26.8.3_Win_x86-64.msi` | manifest path `engines/libreoffice/program/soffice.exe`; tree rebuilt from the MSI File/Component/Directory tables, then pruned by the lock's `exclude`/`keep` lists (see below); 504 MiB staged (1.5 GiB unpruned) |
+| `jpegtran`, `heif-dec`, `heif-enc`, `bsdtar` | MSYS2 UCRT64 sysroot | DLL closure pinned in the lock; libheif has its codecs built in, so `lib/heif/plugins` is not staged |
+
+`pdfium` is not staged on Windows. The VC++ runtime DLLs come from the QPDF archive (newer than the
+MSI copy) so every directory carries byte-identical runtime files.
+
+Layout: each engine has its own directory (`engines/<kind>/`) with every non-system DLL it imports
+copied beside it; DLLs are duplicated per engine on purpose. The exception is `ffmpeg` + `ffprobe`:
+both lock entries name `"dir": "ffmpeg"`, so the stager puts both executables in `engines/ffmpeg/`
+with one copy of the shared DLLs, and both manifest engines list those DLLs as `libraries`.
+LibreOffice keeps its pruned tree under `engines/libreoffice/`: PE files are manifest `libraries`,
+everything else `resources`.
+
+### LibreOffice pruning
+
+Entropy only starts `soffice.exe --headless` for presentation to PDF (`impress_pdf_Export`) and for
+PDF to PPTX/DOCX (`impress_pdf_import`/`writer_pdf_import`, then a PDF export of the result to check
+the page count; `crates/entropy-engine/src/office.rs`). Each job uses a fresh private profile, so
+first-start work is paid every time. The lock's `libreoffice.exclude` is a list of
+`{pattern, reason}` entries (fnmatch against paths under the install root; a pattern matches a path
+or any parent directory), `keep` lists patterns that override an exclusion, and the stager fails if
+a pattern matches nothing. Every exclusion states its reason in the lock; the groups are:
+
+- **Locales:** every `program/resource/<locale>` gettext directory (en-US strings are compiled in;
+  `resource/common` is kept), `share/registry/res/*` and `Langpack-*.xcd` except en-US,
+  `share/autocorr` except `acor_en-US.dat`, `help`, `readmes`.
+- **Extensions:** all of `share/extensions` (about 60 dictionary/thesaurus/hyphenation packs,
+  Lightproof, NLP Solver, Wiki Publisher). Bundled extensions are registered into every fresh profile,
+  which was the dominant start-up cost; with them gone a conversion takes a few seconds under Wine.
+- **Content:** Gallery, AutoText, document/presentation/wizard templates (`share/template/common/internal`
+  and `styles` are kept), `share/wizards`, sample macros, Base sample databases and `share/firebird`.
+- **UI:** icon themes other than Colibre (`share/config/images_*.zip`), Base/Basic-IDE/scanner dialogs.
+- **Scripting and Java:** Python-UNO (python-core, python313.dll, pyuno, `*.py`), all jars in
+  `program/classes`, script-provider `.rdb` registrations, .NET assemblies.
+- **Base/database and tools:** PostgreSQL and JDBC/HSQLDB connectors, Firebird engine
+  (`Engine12.dll`, `intl`), `abplo`, `dbplo`, update checker/updater, crash-report uploader,
+  shell extensions, module launcher stubs (`swriter.exe`, `scalc.exe`, ...), OpenCL/UNO developer
+  tools, profile migration, Extension Manager UI, Presentation Minimizer, LanguageTool client.
+
+Kept on purpose: Writer, Calc, Impress, Draw and Math (`smlo.dll` renders DOCX/PPTX equations), the
+PDF importer (`xpdfimport.exe`, `share/xpdfimport/poppler_data`, `pdfiumlo.dll`) and the
+`etonyek`, `mwaw`, `wps`, `wpd`, `wpg`, `CoinMP`, `lpsolve55`, `ifbclient` DLLs, which `mergedlo.dll`
+imports statically (excluding them makes the runtime verifier reject the bundle).
+
+```bash
+python3 scripts/fetch-msys2.py --sysroot /tmp/entropy-win/sysroot --from-lock packaging/windows/msys2.lock.json
+python3 scripts/fetch-windows-engines.py --cache /tmp/entropy-win/cache --sysroot /tmp/entropy-win/sysroot
+python3 scripts/stage-windows-engines.py --dest-dir /tmp/entropy-win/engines-stage \
+    --cache /tmp/entropy-win/cache --sysroot /tmp/entropy-win/sysroot
+python3 scripts/stage-windows-engines.py --verify /tmp/entropy-win/engines-stage
+```
+
+`fetch` needs `7z` and `python3-olefile`; it verifies each archive hash before extraction and each
+sysroot file against the lock. `fetch --refresh-msys2` recomputes the MSYS2 DLL closure into the lock.
+`stage` refuses to overwrite `--dest-dir`, rejects symlinks and publishes nothing if `--verify` finds
+a problem (`--allow-unsatisfied` publishes anyway). `--verify` checks every hash against the manifest,
+that every file in the private trees is inventoried, that every PE is x86-64 and that each
+non-system import resolves beside its importer.
+
+Updating a pin: change the URL/version/`sha256` in the lock, rerun `fetch`, then `stage`. `heif-dec`
+on Windows is libheif's own CLI (same name and `--quiet --strict <in> <out.png>` usage as the Linux
+stage; it also accepts the encoder arguments used by `heif.rs`).

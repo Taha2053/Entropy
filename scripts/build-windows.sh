@@ -27,10 +27,14 @@ export PKG_CONFIG_ALLOW_CROSS=1
 export PKG_CONFIG_SYSROOT_DIR="$WIN_SYSROOT"
 export PKG_CONFIG_LIBDIR="$WIN_SYSROOT/ucrt64/lib/pkgconfig:$WIN_SYSROOT/ucrt64/share/pkgconfig"
 unset PKG_CONFIG_PATH
-# Host build scripts (glib-compile-resources) still run natively.
-export "CARGO_TARGET_${upper}_RUSTFLAGS=-L native=$WIN_SYSROOT/ucrt64/lib"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/entropy-win/target}"
-
+# Host build scripts (glib-compile-resources) still run natively.
+# gtk4.pc asks for -lvulkan, but MSYS2 ships the import library as
+# libvulkan-1.dll.a; expose it under the requested name.
+shim="$CARGO_TARGET_DIR/linkshim"
+mkdir -p "$shim"
+cp -f "$WIN_SYSROOT/ucrt64/lib/libvulkan-1.dll.a" "$shim/libvulkan.dll.a"
+export "CARGO_TARGET_${upper}_RUSTFLAGS=-L native=$WIN_SYSROOT/ucrt64/lib -L native=$shim"
 if [ $# -eq 0 ]; then
   set -- build --release --locked -p entropy-app
 fi
