@@ -1,19 +1,22 @@
 import type { Metadata } from "next";
 import { SITE } from "@/config";
 import { RadialDemo } from "@/components/demo/RadialDemo";
+import { ThemeToggle } from "@/components/ThemeToggle";
 import { WaitlistForm } from "@/components/WaitlistForm";
 
 export const metadata: Metadata = { alternates: { canonical: "/" } };
 
+/** Convert targets and tools from crates/entropy-core/src/capabilities.rs. */
 const FORMATS = [
-  ["Images", "PNG, JPEG, WebP, HEIC, AVIF, TIFF, BMP. SVG is input only. PDF export."],
-  ["Video", "MP4, WebM, MKV, AVI, MOV. Also WMV, GIF, MP3 output."],
-  ["Audio", "MP3, WAV, FLAC, OGG, Opus, AAC, AIFF. WMA output."],
-  ["PDF", "Merge, split, extract, rotate, organise and optimise. Export to PPTX or DOCX."],
-  ["Office", "DOCX, RTF, TXT, Markdown, HTML, EPUB. PPTX input, XLSX, ODS, CSV, TSV."],
-  ["Subtitles", "SRT and WebVTT."],
-  ["Archives", "ZIP, TAR, TAR.GZ, GZIP. RAR input only."],
-  ["Utilities", "Duplicate finding by BLAKE3 hash, batch rename, JSON inspection."],
+  ["Images", "To WebP, JPG, PNG, HEIC, TIFF, AVIF, BMP, PDF. Compress, resize, crop, rotate, strip metadata."],
+  ["Video", "To MP4, MOV, MKV, WebM, AVI, WMV, GIF, MP3. Compress, trim, extract audio, mute, extract frames."],
+  ["Audio", "To MP3, M4A, WAV, FLAC, OGG, Opus, AIFF, WMA. Compress, trim, change bitrate, strip metadata."],
+  ["PDF", "To DOCX, Pages, PPTX, XLSX, JPG, PNG, EPUB, TXT, Markdown. Organize, compress, rotate pages, split, merge."],
+  ["Documents", "To DOCX, Pages, Markdown, TXT, EPUB, HTML, PDF."],
+  ["Slides", "To PDF, JPG, PNG."],
+  ["Spreadsheets", "To XLSX, ODS, CSV, TSV, PDF."],
+  ["Subtitles", "To SRT, VTT, TXT."],
+  ["Archives", "To ZIP, TAR, GZIP. Extract and inspect. Folders can be archived."],
 ];
 
 const FAQ = [
@@ -22,19 +25,19 @@ const FAQ = [
   ["Which systems are supported?", "Ubuntu 24.04 LTS on x86_64, with GTK 4.14+ and libadwaita 1.5+ from the host. Other distributions are untested."],
   ["Does it work on Wayland?", "Global triggers need X11. On Wayland the tray, file-manager menu entries, and in-app actions remain."],
   ["Is it free?", "Entropy is licensed under AGPL-3.0-or-later. Bundled engines keep their own licenses, listed in the repository."],
-  ["Is it related to any other project?", "Entropy is an independent project. Its design is inspired by radial menus in general."],
 ];
 
 export default function Home() {
   return (
     <>
-      <header className="mx-auto flex max-w-[1120px] items-center justify-between px-5 py-5">
+      <header className="mx-auto flex max-w-[1120px] items-center justify-between gap-4 px-5 py-5">
         <a href="/" className="font-mono text-sm tracking-wide">entropy</a>
-        <nav aria-label="Primary" className="flex gap-5 text-sm text-[var(--muted)]">
-          <a href="#formats" className="hover:text-[var(--text)]">Formats</a>
-          <a href="#privacy" className="hover:text-[var(--text)]">Privacy</a>
-          <a href="#faq" className="hover:text-[var(--text)]">FAQ</a>
+        <nav aria-label="Primary" className="flex items-center gap-4 text-sm text-[var(--muted)] sm:gap-5">
+          <a href="#formats" className="hidden hover:text-[var(--text)] sm:inline">Formats</a>
+          <a href="#privacy" className="hidden hover:text-[var(--text)] sm:inline">Privacy</a>
+          <a href="#faq" className="hidden hover:text-[var(--text)] sm:inline">FAQ</a>
           <a href={SITE.repoUrl} className="hover:text-[var(--text)]">Source</a>
+          <ThemeToggle />
         </nav>
       </header>
 
@@ -69,7 +72,7 @@ export default function Home() {
               </div>
             ))}
           </dl>
-          <p className="mt-4 text-sm text-[var(--muted)]">Lossy and lossless conversions are labelled in the wheel and the result dialog.</p>
+          <p className="mt-4 text-sm text-[var(--muted)]">The wheel only offers what the selected file supports. Results are written beside the original.</p>
         </section>
 
         <section id="privacy" aria-labelledby="privacy-heading" className="border-t border-[var(--line)] py-16">

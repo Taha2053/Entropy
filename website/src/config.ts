@@ -16,7 +16,6 @@ export const SITE = {
     { name: "Ubuntu 24.04 LTS, x86_64", status: "supported" },
     { name: "Other Linux distributions", status: "untested" },
     { name: "Windows", status: "not available" },
-    { name: "macOS", status: "not available" },
   ],
   /** Waitlist is off until an endpoint is configured by the operator. */
   waitlistEnabled: process.env.NEXT_PUBLIC_WAITLIST_ENABLED === "true",

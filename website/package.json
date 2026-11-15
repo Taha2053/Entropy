@@ -5,12 +5,14 @@
   "description": "Marketing and try-it site for Entropy",
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
+    "build": "next build && node scripts/csp.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test src/components/demo/wheel-math.test.ts api/waitlist.test.ts"
   },
   "license": "AGPL-3.0-or-later",
-  "engines": { "node": ">=22.6" },
+  "engines": {
+    "node": ">=22.6"
+  },
   "dependencies": {
     "next": "16.4.6",
     "react": "^19.3.1",

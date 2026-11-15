@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, type FormEvent } from "react";
+import { SITE } from "@/config";
 
 type Status = "idle" | "sending" | "done" | "error" | "unavailable";
 
@@ -42,7 +43,7 @@ export function WaitlistForm({ enabled }: { enabled: boolean }) {
   if (status === "unavailable" && !message) {
     return (
       <p className="text-sm text-[var(--muted)]" role="status">
-        Release notes are not connected yet. Watch the <a className="underline underline-offset-4" href="https://github.com/Taha2053/Entropy">repository</a> for updates.
+        Release notes are not connected yet. Watch the <a className="underline underline-offset-4" href={SITE.repoUrl}>repository</a> for updates.
       </p>
     );
   }

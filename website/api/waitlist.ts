@@ -29,9 +29,37 @@ export function checkWaitlistInput(body: WaitlistInput): WaitlistVerdict {
   return { ok: true, email };
 }
 
+export const RATE_LIMIT = 5;
+export const RATE_WINDOW_MS = 10 * 60 * 1000;
+const MAX_TRACKED = 10_000;
+
+/**
+ * Fixed-window limiter. State lives in one Edge instance, so this is best-effort:
+ * it stops a single client hammering one instance, not a distributed flood.
+ * Returns seconds to wait, or 0 when the request may proceed.
+ */
+export function rateLimit(hits: Map<string, { start: number; count: number }>, key: string, now: number): number {
+  const entry = hits.get(key);
+  if (!entry || now - entry.start >= RATE_WINDOW_MS) {
+    if (hits.size >= MAX_TRACKED) hits.clear();
+    hits.set(key, { start: now, count: 1 });
+    return 0;
+  }
+  if (entry.count >= RATE_LIMIT) return Math.ceil((entry.start + RATE_WINDOW_MS - now) / 1000);
+  entry.count += 1;
+  return 0;
+}
+
+const hits = new Map<string, { start: number; count: number }>();
+
 export default async function handler(request: Request): Promise<Response> {
   if (request.method !== "POST") {
     return Response.json({ error: "Method not allowed." }, { status: 405, headers: { Allow: "POST" } });
+  }
+  const ip = request.headers.get("x-real-ip") ?? request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "unknown";
+  const wait = rateLimit(hits, ip, Date.now());
+  if (wait > 0) {
+    return Response.json({ error: "Too many attempts. Try again later." }, { status: 429, headers: { "Retry-After": String(wait) } });
   }
   if (!request.headers.get("content-type")?.includes("application/json")) {
     return Response.json({ error: "Send JSON." }, { status: 415 });
