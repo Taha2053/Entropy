@@ -1414,6 +1414,53 @@ pub(crate) fn execute_wheel_action(
         return true;
     }
 
+    if action == WheelAction::Tool(OperationId::EditMetadata)
+        && let Some(window) = window
+        && crate::metadata_editor::supports(detected)
+    {
+        let overlay_parent = crate::overlay::is_overlay_window(window);
+        if overlay_parent {
+            window.set_focusable(true);
+        }
+        let inputs = paths.to_vec();
+        let (status, processing, poll_active, notifications, settings) = (
+            status.clone(),
+            processing.cloned(),
+            poll_active.clone(),
+            notifications.clone(),
+            settings.clone(),
+        );
+        let close_parent = window.clone();
+        crate::metadata_editor::present_metadata_editor(
+            window,
+            detected,
+            move |fields| {
+                let options = OperationOptions::EditMetadata(fields);
+                let request = JobRequest {
+                    id: JobId::new(),
+                    operation: OperationId::EditMetadata,
+                    inputs,
+                    output: settings_output_spec(&settings.borrow(), &options, false),
+                    options,
+                };
+                submit_direct_request(
+                    request,
+                    &status,
+                    processing.as_ref(),
+                    &poll_active,
+                    &notifications,
+                );
+            },
+            move || {
+                if overlay_parent {
+                    close_parent.set_focusable(false);
+                    close_parent.close();
+                }
+            },
+        );
+        return true;
+    }
+
     match action {
         WheelAction::Convert(format) => {
             let is_media = !detected.is_empty()
@@ -2283,6 +2330,7 @@ pub fn operation_label(op: OperationId) -> &'static str {
         OperationId::Crop => "Crop",
         OperationId::Rotate => "Rotate",
         OperationId::RemoveMetadata => "Remove Metadata",
+        OperationId::EditMetadata => "Edit Metadata",
         OperationId::Trim => "Trim",
         OperationId::ExtractAudio => "Extract Audio",
         OperationId::ExtractFrames => "Extract Frames",

@@ -29,6 +29,7 @@ Versions are pinned in `Cargo.lock`, packaging manifests, and engine checksum fi
 | BLAKE3 | 1.6.1 | Apache-2.0 OR CC0-1.0 | duplicate detection |
 | zbus | 6.2.1 | MIT | pure-Rust AT-SPI D-Bus client for Dolphin selection resolution; no libatspi C dependency |
 | x11rb | 0.14.0 | MIT OR Apache-2.0 | pure-Rust X11 state queries, window properties, and XDND destination protocol; no global input grab |
+| little_exif | 0.6.23 | MIT OR Apache-2.0 | in-process EXIF read/write for Edit Metadata on JPEG, PNG and TIFF (WebP excluded: its rewrite produced undecodable files in tests) |
 
 PDF engine roles follow source, not package inventory: `lopdf` performs structural edits and validation; QPDF is an optional lossless-optimization path; Ghostscript performs lossy compression and page rasterization; LibreOffice performs PDF→PPTX/DOCX. PDFium is packaged but has no runtime caller.
 

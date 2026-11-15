@@ -845,6 +845,7 @@ fn operation_icon_name(operation: OperationId) -> &'static str {
         OperationId::Crop => "entropy-crop-symbolic",
         OperationId::Rotate => "entropy-rotate-symbolic",
         OperationId::RemoveMetadata => "entropy-metadata-symbolic",
+        OperationId::EditMetadata => "entropy-rename-symbolic",
         OperationId::RemoveAudio => "entropy-mute-symbolic",
         OperationId::Trim | OperationId::Split | OperationId::ExtractPages => {
             "entropy-trim-symbolic"

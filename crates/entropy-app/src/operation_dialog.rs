@@ -416,6 +416,9 @@ fn build_options(
             },
         }),
         OperationId::RemoveMetadata => OperationOptions::RemoveMetadata,
+        OperationId::EditMetadata => {
+            return Err("Edit Metadata opens its own editor".into());
+        }
         OperationId::Trim => OperationOptions::Trim(TrimOptions {
             start_ms: u64::from(a()) * 1000,
             end_ms: u64::from(positive(&c.value_b, "End time")?) * 1000,

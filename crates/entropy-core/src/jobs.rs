@@ -519,6 +519,38 @@ pub struct RenameOptions {
     pub start_number: u32,
 }
 
+/// Descriptive metadata to write. `None` keeps the file's current value;
+/// `Some("")` removes it; any other value replaces it. Each format maps the
+/// fields it supports (EXIF, PDF Info, container tags) and ignores the rest.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetadataFields {
+    pub title: Option<String>,
+    /// Artist / Author / Creator.
+    pub author: Option<String>,
+    /// Description / Comment / Subject.
+    pub description: Option<String>,
+    pub copyright: Option<String>,
+    pub album: Option<String>,
+    /// Free-form date, e.g. `2026-11-15`.
+    pub date: Option<String>,
+}
+
+impl MetadataFields {
+    pub const MAX_CHARS: usize = 2000;
+
+    /// All fields in display order.
+    pub fn values(&self) -> [&Option<String>; 6] {
+        [
+            &self.title,
+            &self.author,
+            &self.description,
+            &self.copyright,
+            &self.album,
+            &self.date,
+        ]
+    }
+}
+
 /// Tagged union of all per-operation option types.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OperationOptions {
@@ -531,6 +563,7 @@ pub enum OperationOptions {
     Crop(CropOptions),
     Rotate(RotateOptions),
     RemoveMetadata,
+    EditMetadata(MetadataFields),
     Trim(TrimOptions),
     ExtractAudio,
     ExtractFrames(ExtractFramesOptions),
@@ -559,6 +592,7 @@ impl OperationOptions {
             Self::Crop(_) => OperationId::Crop,
             Self::Rotate(_) => OperationId::Rotate,
             Self::RemoveMetadata => OperationId::RemoveMetadata,
+            Self::EditMetadata(_) => OperationId::EditMetadata,
             Self::Trim(_) => OperationId::Trim,
             Self::ExtractAudio => OperationId::ExtractAudio,
             Self::ExtractFrames(_) => OperationId::ExtractFrames,
@@ -589,6 +623,7 @@ impl OperationOptions {
             Self::Crop(_) => "cropped",
             Self::Rotate(_) => "rotated",
             Self::RemoveMetadata => "metadata_removed",
+            Self::EditMetadata(_) => "metadata_edited",
             Self::Trim(_) => "trimmed",
             Self::ExtractAudio => "audio_extracted",
             Self::RemoveAudio => "audio_removed",
@@ -808,6 +843,11 @@ pub enum ValidationError {
 
     #[error("dimension {got} exceeds maximum allowed {max}")]
     DimensionExceedsMax { got: u32, max: u32 },
+
+    #[error(
+        "metadata needs at least one changed field; values must be plain text up to 2000 characters"
+    )]
+    InvalidMetadataValue,
 }
 
 /// Validate a job request before it is submitted for execution.
@@ -988,6 +1028,18 @@ fn validate_options(opts: &OperationOptions, errs: &mut Vec<ValidationError>) {
                     got: o.bitrate_kbps,
                     max: MAX_AUDIO_BITRATE_KBPS,
                 });
+            }
+        }
+        OperationOptions::EditMetadata(fields) => {
+            for value in fields.values().into_iter().flatten() {
+                if value.chars().count() > MetadataFields::MAX_CHARS
+                    || value.chars().any(|c| c.is_control() && c != '\n')
+                {
+                    errs.push(ValidationError::InvalidMetadataValue);
+                }
+            }
+            if fields.values().iter().all(|v| v.is_none()) {
+                errs.push(ValidationError::InvalidMetadataValue);
             }
         }
         // No further validation needed for these.

@@ -54,7 +54,7 @@ pub use std::sync::mpsc::TryRecvError;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Command {
     /// Submit a job request for validation and scheduling.
-    Submit(JobRequest),
+    Submit(Box<JobRequest>),
     /// Cancel a specific active job by ID.
     Cancel(JobId),
     /// Cancel all currently active and pending jobs.
@@ -279,7 +279,7 @@ impl ProcessingService {
                                         break;
                                     }
 
-                                    let handle = scheduler.submit(request, Arc::clone(&backend));
+                                    let handle = scheduler.submit(*request, Arc::clone(&backend));
                                     let evt_tx = event_tx_worker.clone();
                                     let event_shutdown = shutdown_worker.clone();
                                     let mut progress_rx = handle.progress_rx;
@@ -416,7 +416,7 @@ impl ProcessingService {
     /// Submit a job request for execution.
     pub fn submit(&self, request: JobRequest) -> Result<JobId, ProcessingError> {
         let id = request.id;
-        self.send_command(Command::Submit(request))?;
+        self.send_command(Command::Submit(Box::new(request)))?;
         Ok(id)
     }
 

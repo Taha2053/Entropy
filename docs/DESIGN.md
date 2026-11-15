@@ -52,6 +52,7 @@ Left-align instructional copy. Center only the drop target and wheel because the
 - Drags show nothing until a fully validated local file selection with available actions exists. Sources that do not offer `text/uri-list` (browser text, tabs) release the target immediately.
 - Settings → Actions lets users hide individual wedges per file type; a mixed selection hides an action if any selected type hides it.
 - Crop, Resize and Rotate on a single raster image open a small editor (`image_editor.rs`) showing the oriented picture with only that edit: a draggable crop box with handles, thirds guides and aspect presets; width/height with an aspect lock and 25/50/75 % shortcuts; quarter-turn buttons with a live preview. Every visual control has numeric fields. Multi-file selections, PDFs and formats without an in-process preview (HEIC/AVIF) keep the numeric dialog or direct action.
+- Edit Metadata (Tools wheel, after Strip Metadata) opens a short form with only the fields the file can store: images (JPEG/PNG/TIFF EXIF: description, author, copyright, date), PDF (title, author, subject), audio (title, artist, album, date, comment, copyright) and video. Single files are prefilled where readable in-process (images, PDF); unchanged fields are kept, emptied fields are removed. Media tags are written with a stream copy, so audio/video and cover art are untouched.
 
 ## Output naming
 

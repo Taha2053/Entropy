@@ -442,6 +442,7 @@ fn validate_output_semantics(
         || matches!(
             options,
             OperationOptions::RemoveMetadata
+                | OperationOptions::EditMetadata(_)
                 | OperationOptions::Resize(_)
                 | OperationOptions::Trim(_)
         );
@@ -457,7 +458,11 @@ fn validate_output_semantics(
                     "retained-container operation changed stream ordering or types",
                 ));
             }
-            if (lossless || matches!(options, OperationOptions::RemoveMetadata))
+            if (lossless
+                || matches!(
+                    options,
+                    OperationOptions::RemoveMetadata | OperationOptions::EditMetadata(_)
+                ))
                 && (before.codec_name != after.codec_name
                     || before.width != after.width
                     || before.height != after.height
@@ -652,6 +657,9 @@ pub fn build_ffmpeg_args(ctx: &FfmpegArgContext) -> Result<Vec<OsString>, JobErr
         }
         OperationOptions::RemoveMetadata => {
             append_remove_metadata_args(&mut args, ctx.input_path);
+        }
+        OperationOptions::EditMetadata(fields) => {
+            append_edit_metadata_args(&mut args, fields);
         }
         OperationOptions::Inspect => {
             return Err(JobError::InvalidRequest {
@@ -1671,6 +1679,32 @@ fn append_remove_metadata_args(args: &mut Vec<OsString>, _path: &Path) {
     );
 }
 
+/// Stream-copy everything and rewrite only the requested container tags.
+/// `Some("")` clears a tag (ffmpeg drops empty `-metadata` values).
+fn append_edit_metadata_args(
+    args: &mut Vec<OsString>,
+    fields: &entropy_core::jobs::MetadataFields,
+) {
+    args.extend(
+        ["-map", "0", "-map_metadata", "0", "-c", "copy"]
+            .iter()
+            .map(OsString::from),
+    );
+    for (key, value) in [
+        ("title", &fields.title),
+        ("artist", &fields.author),
+        ("comment", &fields.description),
+        ("copyright", &fields.copyright),
+        ("album", &fields.album),
+        ("date", &fields.date),
+    ] {
+        if let Some(value) = value {
+            args.push(OsString::from("-metadata"));
+            args.push(OsString::from(format!("{key}={value}")));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Path Resolution
 // ---------------------------------------------------------------------------
@@ -1921,7 +1955,7 @@ impl MediaBackend {
                 };
                 (fmt.map(format_extension), expectation)
             }
-            OperationOptions::RemoveMetadata => {
+            OperationOptions::RemoveMetadata | OperationOptions::EditMetadata(_) => {
                 let fmt = input_path
                     .extension()
                     .and_then(|e| e.to_str())
@@ -1958,7 +1992,7 @@ impl Backend for MediaBackend {
             OperationOptions::RemoveAudio => true,
             OperationOptions::ChangeBitrate(_) => true,
             OperationOptions::Inspect => request.inputs.iter().any(|p| has_media_extension(p)),
-            OperationOptions::RemoveMetadata => {
+            OperationOptions::RemoveMetadata | OperationOptions::EditMetadata(_) => {
                 request.inputs.iter().any(|p| has_media_extension(p))
             }
             _ => false,

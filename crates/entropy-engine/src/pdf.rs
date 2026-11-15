@@ -929,6 +929,85 @@ pub fn rotate_doc(doc: &mut Document, angle: RotateAngle) -> Result<Vec<i64>, Jo
     Ok(rotations)
 }
 
+/// Encode a PDF text string: PDFDocEncoding-compatible ASCII as a literal,
+/// anything else as UTF-16BE with a byte-order mark.
+fn pdf_text(value: &str) -> lopdf::Object {
+    let bytes = if value.is_ascii() {
+        value.as_bytes().to_vec()
+    } else {
+        let mut bytes = vec![0xFE, 0xFF];
+        bytes.extend(value.encode_utf16().flat_map(u16::to_be_bytes));
+        bytes
+    };
+    lopdf::Object::String(bytes, lopdf::StringFormat::Literal)
+}
+
+fn pdf_text_value(object: &lopdf::Object) -> Option<String> {
+    let lopdf::Object::String(bytes, _) = object else {
+        return None;
+    };
+    Some(if let [0xFE, 0xFF, rest @ ..] = bytes.as_slice() {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        bytes.iter().map(|&b| char::from(b)).collect()
+    })
+}
+
+type FieldAccess = fn(&entropy_core::jobs::MetadataFields) -> &Option<String>;
+
+const PDF_INFO_KEYS: [(&[u8], FieldAccess); 3] = [
+    (b"Title", |f| &f.title),
+    (b"Author", |f| &f.author),
+    (b"Subject", |f| &f.description),
+];
+
+/// Current Title/Author/Subject, for prefilling the editor.
+pub fn read_pdf_metadata(path: &Path) -> entropy_core::jobs::MetadataFields {
+    let mut fields = entropy_core::jobs::MetadataFields::default();
+    let Ok(doc) = validate_and_load_pdf(path) else {
+        return fields;
+    };
+    let info = doc.trailer.get(b"Info").ok().and_then(|o| match o {
+        lopdf::Object::Reference(id) => doc.get_dictionary(*id).ok(),
+        lopdf::Object::Dictionary(d) => Some(d),
+        _ => None,
+    });
+    if let Some(info) = info {
+        let get = |key: &[u8]| info.get(key).ok().and_then(pdf_text_value);
+        fields.title = get(b"Title");
+        fields.author = get(b"Author");
+        fields.description = get(b"Subject");
+    }
+    fields
+}
+
+/// Set or clear Title/Author/Subject in the document information dictionary.
+pub fn edit_metadata_doc(doc: &mut Document, fields: &entropy_core::jobs::MetadataFields) {
+    let id = match doc.trailer.get(b"Info") {
+        Ok(lopdf::Object::Reference(id)) => *id,
+        _ => {
+            let id = doc.add_object(lopdf::Dictionary::new());
+            doc.trailer.set("Info", lopdf::Object::Reference(id));
+            id
+        }
+    };
+    if let Ok(info) = doc.get_dictionary_mut(id) {
+        for (key, field) in PDF_INFO_KEYS {
+            match field(fields) {
+                Some(v) if v.is_empty() => {
+                    info.remove(key);
+                }
+                Some(v) => info.set(key, pdf_text(v)),
+                None => {}
+            }
+        }
+    }
+}
+
 /// Strip document information dictionary and XMP metadata stream.
 pub fn remove_metadata_doc(doc: &mut Document) -> Result<(), JobError> {
     doc.trailer.remove(b"Info");
@@ -1095,6 +1174,11 @@ impl Backend for PdfBackend {
                     && request.inputs.iter().all(|p| is_pdf_path(p))
                     && matches!(request.options, OperationOptions::RemoveMetadata)
             }
+            OperationId::EditMetadata => {
+                !request.inputs.is_empty()
+                    && request.inputs.iter().all(|p| is_pdf_path(p))
+                    && matches!(request.options, OperationOptions::EditMetadata(_))
+            }
             OperationId::Inspect => {
                 !request.inputs.is_empty() && request.inputs.iter().all(|p| is_pdf_path(p))
             }
@@ -1209,6 +1293,10 @@ impl Backend for PdfBackend {
             }
             OperationOptions::RemoveMetadata => {
                 self.execute_remove_metadata(&request, &context, &mut outputs, &mut errors)
+                    .await;
+            }
+            OperationOptions::EditMetadata(fields) => {
+                self.execute_edit_metadata(&request, fields, &context, &mut outputs, &mut errors)
                     .await;
             }
             OperationOptions::Inspect => {
@@ -1730,6 +1818,45 @@ impl PdfBackend {
             match tx.commit(&validator) {
                 Ok(published) => outputs.push(published),
                 Err(e) => errors.push(e.into()),
+            }
+        }
+    }
+
+    async fn execute_edit_metadata(
+        &self,
+        request: &JobRequest,
+        fields: &entropy_core::jobs::MetadataFields,
+        context: &JobContext,
+        outputs: &mut Vec<PathBuf>,
+        errors: &mut Vec<JobError>,
+    ) {
+        for input in &request.inputs {
+            if context.is_cancelled() {
+                errors.push(JobError::Cancelled);
+                return;
+            }
+            let mut doc = match validate_and_load_pdf(input) {
+                Ok(doc) => doc,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+            let expected_pages = doc.get_pages().len();
+            edit_metadata_doc(&mut doc, fields);
+            let result = resolve_output_path(input, &request.output, Some("pdf"), None)
+                .and_then(|dest| create_output_transaction(&dest, input, request.output.collision))
+                .and_then(|mut tx| {
+                    doc.save(tx.staging_path())
+                        .map_err(|e| JobError::EngineFailed {
+                            message: format!("failed to save PDF: {e}"),
+                        })?;
+                    tx.commit(&PdfOutputValidator::new().with_pages(expected_pages))
+                        .map_err(JobError::from)
+                });
+            match result {
+                Ok(published) => outputs.push(published),
+                Err(e) => errors.push(e),
             }
         }
     }
@@ -3684,5 +3811,38 @@ mod tests {
             }
         }
         assert_eq!(fs::read(input).unwrap(), original);
+    }
+
+    #[test]
+    fn edit_metadata_sets_unicode_and_clears_fields() {
+        let mut doc = lopdf::Document::load_mem(&create_test_pdf(&["A", "B"])).unwrap();
+        edit_metadata_doc(
+            &mut doc,
+            &entropy_core::jobs::MetadataFields {
+                title: Some("Rapport été".into()),
+                author: Some("Taha".into()),
+                ..Default::default()
+            },
+        );
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("out.pdf");
+        doc.save(&path).unwrap();
+        let read = read_pdf_metadata(&path);
+        assert_eq!(read.title.as_deref(), Some("Rapport été"));
+        assert_eq!(read.author.as_deref(), Some("Taha"));
+
+        let mut doc = lopdf::Document::load(&path).unwrap();
+        edit_metadata_doc(
+            &mut doc,
+            &entropy_core::jobs::MetadataFields {
+                title: Some(String::new()),
+                ..Default::default()
+            },
+        );
+        doc.save(&path).unwrap();
+        let read = read_pdf_metadata(&path);
+        assert_eq!(read.title, None, "empty value removes the field");
+        assert_eq!(read.author.as_deref(), Some("Taha"), "untouched field kept");
+        assert_eq!(lopdf::Document::load(&path).unwrap().get_pages().len(), 2);
     }
 }

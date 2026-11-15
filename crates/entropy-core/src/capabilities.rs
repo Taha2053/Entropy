@@ -26,6 +26,7 @@ pub enum OperationId {
     Crop,
     Rotate,
     RemoveMetadata,
+    EditMetadata,
     Trim,
     ExtractAudio,
     ExtractFrames,
@@ -51,6 +52,7 @@ impl OperationId {
         OperationId::Crop,
         OperationId::Rotate,
         OperationId::RemoveMetadata,
+        OperationId::EditMetadata,
         OperationId::Trim,
         OperationId::ExtractAudio,
         OperationId::ExtractFrames,
@@ -1358,6 +1360,31 @@ pub fn processing_tools_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
         }],
         FileKind::Unknown => Vec::new(),
     };
+    // Descriptive metadata is editable where the container can carry it.
+    let editable = match files[0].kind {
+        FileKind::Image => matches!(
+            files[0].mime.as_str(),
+            "image/jpeg" | "image/png" | "image/tiff"
+        ),
+        FileKind::Video | FileKind::Audio | FileKind::Pdf => true,
+        _ => false,
+    };
+    if editable {
+        let at = items
+            .iter()
+            .position(|i| i.action == WheelAction::Tool(OperationId::RemoveMetadata))
+            .map_or(items.len(), |p| p + 1);
+        items.insert(
+            at,
+            WheelItem {
+                action: WheelAction::Tool(OperationId::EditMetadata),
+                label: "Edit Metadata",
+                icon: "document-properties-symbolic",
+                loss: LossClass::Lossless,
+                description: "Edit title, author, description and other tags",
+            },
+        );
+    }
     let capabilities = capabilities_for_file(&files[0]);
     for item in &mut items {
         if let WheelAction::Tool(operation) = item.action
