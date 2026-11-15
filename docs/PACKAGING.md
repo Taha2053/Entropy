@@ -122,10 +122,33 @@ Every engine runs through `ProcessRunner`:
 
 ---
 
-## 5. Verification status
+## 5. Ubuntu package (`.deb`)
+
+`scripts/package-deb.py --appdir <AppDir> --version X -o dist/` wraps the
+validated AppDir into `entropy_X_amd64.deb` (~395 MB download, ~1.3 GB
+installed). It installs the whole AppDir under `/opt/entropy` and adds only
+`/usr/bin/entropy`, the menu entry, the icon and `/etc/xdg/autostart` (tray
+daemon at login; Settings → autostart off writes a per-user `Hidden=true`
+override). The daemon writes each user's Dolphin ServiceMenu and Nautilus
+script on first start. The only dependency is `libc6 (>= 2.39)`: Ubuntu
+24.04 and newer. On 22.04 apt refuses the install cleanly.
+
+`scripts/test-deb-clean.sh <deb> 24.04 25.10 26.04` installs the package in
+fresh containers, starts the daemon as a normal user under Xvfb, converts a
+JPEG through the real wheel, checks the source hash and removes the package.
+Recorded: all three pass; apt sets up no packages besides `entropy`; every
+bundled engine (FFmpeg, FFprobe, Ghostscript, QPDF, jpegtran, bsdtar,
+heif-enc, LibreOffice) starts with an empty environment on fresh 24.04.
+
+The default Ubuntu session is Wayland, where the global hold/drag triggers
+are disabled by design; right-click actions, the tray and the app work there.
+The full wheel needs an X11 session ("Ubuntu on Xorg" / "Plasma (X11)").
+
+## 6. Verification status
 
 - Proven: staging + `EngineBundle::open` on a real bundle; 34 jobs across all
   families (see `docs/FORMATS.md`); GTK daemon/overlay/organizer smoke under
-  Xvfb.
+  Xvfb; clean-container `.deb` install and conversion on 24.04/25.10/26.04.
 - Not proven: RAR extraction on a real RAR file, PDF→DOCX, Bluetooth transfer
-  (needs hardware), live KDE Plasma session.
+  (needs hardware), live KDE Plasma session, real hardware GPU rendering in a
+  fresh install, licence review of the bundled LibreOffice dependency closure.

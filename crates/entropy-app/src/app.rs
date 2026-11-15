@@ -518,6 +518,14 @@ fn ensure_daemon_running(app: &adw::Application) {
         let settings = Rc::new(RefCell::new(initial_settings));
 
         apply_theme(&settings.borrow());
+        // Packaged launches (AppRun sets APPDIR) keep each user's Dolphin
+        // ServiceMenu and Nautilus script pointing at the installed launcher,
+        // so right-click works for every account without a per-user installer.
+        if std::env::var_os("APPDIR").is_some()
+            && let Err(error) = crate::platform::install_desktop_service_menus()
+        {
+            eprintln!("File manager integration unavailable: {error}");
+        }
         if let Err(error) = crate::tray::install(app) {
             eprintln!("StatusNotifier unavailable: {error}");
         }

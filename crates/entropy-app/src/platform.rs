@@ -336,19 +336,24 @@ pub fn install_desktop_service_menus_to(
         .join("entropy.desktop");
     let kio_template = include_str!("../../../packaging/kio-servicemenus/entropy.desktop");
     let kio_content = generate_desktop_service_menu_content(kio_template, &desktop_exec)?;
-    publish_executable_file(&kio_file, &kio_content, 0o644)?;
+    // Daemon startup calls this every login; only touch files (and rebuild
+    // KDE's service cache) when the launcher path actually changed.
+    let unchanged = std::fs::read_to_string(&kio_file).is_ok_and(|c| c == kio_content);
+    if !unchanged {
+        publish_executable_file(&kio_file, &kio_content, 0o644)?;
 
-    // Also support KF5 legacy directory
-    let kf5_file = home_path
-        .join(".local/share/kservices5/ServiceMenus")
-        .join("entropy.desktop");
-    let _ = publish_executable_file(&kf5_file, &kio_content, 0o644);
+        // Also support KF5 legacy directory
+        let kf5_file = home_path
+            .join(".local/share/kservices5/ServiceMenus")
+            .join("entropy.desktop");
+        let _ = publish_executable_file(&kf5_file, &kio_content, 0o644);
 
-    // Attempt to notify KDE sycoca cache if available
-    for sycoca in &["kbuildsycoca5", "kbuildsycoca6"] {
-        let _ = std::process::Command::new(sycoca)
-            .arg("--noincremental")
-            .status();
+        // Attempt to notify KDE sycoca cache if available
+        for sycoca in &["kbuildsycoca5", "kbuildsycoca6"] {
+            let _ = std::process::Command::new(sycoca)
+                .arg("--noincremental")
+                .status();
+        }
     }
 
     // 2. GNOME Nautilus Script
@@ -357,6 +362,9 @@ pub fn install_desktop_service_menus_to(
         .join("Entropy Radial Wheel");
     let nautilus_template = include_str!("../../../packaging/nautilus-scripts/Entropy");
     let nautilus_content = generate_nautilus_script_content(nautilus_template, &nautilus_exec)?;
+    if std::fs::read_to_string(&nautilus_file).is_ok_and(|c| c == nautilus_content) {
+        return Ok(kio_file);
+    }
     let _ = publish_executable_file(&nautilus_file, &nautilus_content, 0o755);
 
     Ok(kio_file)
@@ -372,24 +380,33 @@ pub fn install_desktop_service_menus() -> Result<PathBuf, String> {
 
 const AUTOSTART_FILE_NAME: &str = "io.entropy.Entropy.desktop";
 
-pub fn autostart_is_enabled_at(home: &Path) -> bool {
-    home.join(".config/autostart")
-        .join(AUTOSTART_FILE_NAME)
-        .is_file()
+/// Autostart entry installed by the system package, if any.
+const SYSTEM_AUTOSTART: &str = "/etc/xdg/autostart/io.entropy.Entropy.desktop";
+
+pub fn autostart_is_enabled_at(home: &Path, system_autostart: &Path) -> bool {
+    match std::fs::read_to_string(home.join(".config/autostart").join(AUTOSTART_FILE_NAME)) {
+        Ok(user) => !user.lines().any(|l| l.trim() == "Hidden=true"),
+        Err(_) => system_autostart.is_file(),
+    }
 }
 
 pub fn autostart_is_enabled() -> bool {
-    std::env::var_os("HOME").is_some_and(|home| autostart_is_enabled_at(Path::new(&home)))
+    std::env::var_os("HOME")
+        .is_some_and(|home| autostart_is_enabled_at(Path::new(&home), Path::new(SYSTEM_AUTOSTART)))
 }
 
 pub fn set_autostart_enabled_at(
     home: &Path,
+    system_autostart: &Path,
     executable: &Path,
     enabled: bool,
 ) -> Result<(), String> {
     let directory = home.join(".config/autostart");
     let destination = directory.join(AUTOSTART_FILE_NAME);
-    if !enabled {
+    // A package-installed entry starts Entropy for every user; a per-user
+    // file with the same name and `Hidden=true` is the XDG way to opt out.
+    let system_wide = system_autostart.is_file();
+    if !enabled && !system_wide {
         return match std::fs::remove_file(&destination) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -409,7 +426,8 @@ pub fn set_autostart_enabled_at(
          Icon=io.entropy.Entropy\n\
          Terminal=false\n\
          NoDisplay=true\n\
-         X-GNOME-Autostart-enabled=true\n"
+         X-GNOME-Autostart-enabled={enabled}\n{hidden}",
+        hidden = if enabled { "" } else { "Hidden=true\n" }
     );
     let mut temporary = tempfile::Builder::new()
         .prefix(".io.entropy.Entropy.")
@@ -443,7 +461,12 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
     let home = std::env::var("HOME")
         .map_err(|error| format!("HOME environment variable missing: {error}"))?;
     let executable = resolve_launcher_executable()?;
-    set_autostart_enabled_at(Path::new(&home), &executable, enabled)
+    set_autostart_enabled_at(
+        Path::new(&home),
+        Path::new(SYSTEM_AUTOSTART),
+        &executable,
+        enabled,
+    )
 }
 
 pub fn is_wayland_session() -> bool {
@@ -640,8 +663,9 @@ mod tests {
     fn autostart_enable_and_disable_are_truthful_and_idempotent() {
         let directory = tempdir().expect("tempdir");
         let executable = Path::new("/opt/Entropy App/entropy");
-        set_autostart_enabled_at(directory.path(), executable, true).expect("enable");
-        assert!(autostart_is_enabled_at(directory.path()));
+        let no_system = directory.path().join("no-system-entry");
+        set_autostart_enabled_at(directory.path(), &no_system, executable, true).expect("enable");
+        assert!(autostart_is_enabled_at(directory.path(), &no_system));
 
         let path = directory
             .path()
@@ -663,8 +687,39 @@ mod tests {
             );
         }
 
-        set_autostart_enabled_at(directory.path(), executable, false).expect("disable");
-        assert!(!autostart_is_enabled_at(directory.path()));
-        set_autostart_enabled_at(directory.path(), executable, false).expect("disable again");
+        set_autostart_enabled_at(directory.path(), &no_system, executable, false).expect("disable");
+        assert!(!autostart_is_enabled_at(directory.path(), &no_system));
+        assert!(
+            !path.exists(),
+            "without a system entry, disabling removes the file"
+        );
+        set_autostart_enabled_at(directory.path(), &no_system, executable, false)
+            .expect("disable again");
+    }
+
+    #[test]
+    fn package_autostart_can_be_turned_off_and_back_on_per_user() {
+        let directory = tempdir().expect("tempdir");
+        let system = directory.path().join("etc-autostart.desktop");
+        std::fs::write(&system, "[Desktop Entry]\n").unwrap();
+        let executable = Path::new("/opt/entropy/AppRun");
+        assert!(
+            autostart_is_enabled_at(directory.path(), &system),
+            "package default on"
+        );
+
+        set_autostart_enabled_at(directory.path(), &system, executable, false).expect("off");
+        assert!(!autostart_is_enabled_at(directory.path(), &system));
+        let user = directory
+            .path()
+            .join(".config/autostart/io.entropy.Entropy.desktop");
+        assert!(
+            std::fs::read_to_string(&user)
+                .unwrap()
+                .contains("Hidden=true")
+        );
+
+        set_autostart_enabled_at(directory.path(), &system, executable, true).expect("on");
+        assert!(autostart_is_enabled_at(directory.path(), &system));
     }
 }
