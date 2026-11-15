@@ -30,7 +30,11 @@ function categoryFromModifiers(e: { shiftKey: boolean; ctrlKey: boolean; altKey:
 function resultName(file: string, category: Category, item: string): string | null {
   if (category === "actions") return null;
   const base = file.replace(/\.[^.]+$/, "");
-  if (category === "convert") return `${base}.${item.toLowerCase()}`;
+  if (category === "convert") {
+    const ext = item.toLowerCase();
+    const name = `${base}.${ext}`;
+    return name === file ? `${base}-converted.${ext}` : name;
+  }
   return `${base}-${item.toLowerCase().replace(/ /g, "-")}.png`;
 }
 
@@ -54,6 +58,13 @@ export function RadialDemo() {
     const anim = wheelRef.current.animate(keyframes, { duration: 520, easing: "linear" });
     return () => anim.cancel();
     // Re-run only when a new wheel opens, not on every hover change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session?.file]);
+
+  // Keyboard and pointer both open the wheel; move focus so arrows/Enter/Esc reach it.
+  useEffect(() => {
+    if (session) wheelRef.current?.focus({ preventScroll: true });
+    // Only when a wheel opens; focus must not jump on every hover update.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session?.file]);
 
