@@ -821,6 +821,7 @@ dependencies = [
  "uuid",
  "walkdir",
  "webp",
+ "windows-sys 0.61.2",
  "zip 9.3.0",
 ]
 
