@@ -165,10 +165,8 @@ pub enum FileManagementAction {
     Move,
     CopyPath,
     Terminal,
-    Inspect,
     Rename,
     Duplicate,
-    FindDuplicates,
 }
 
 /// An individual item / wedge on any of the three radial wheels.
@@ -1418,13 +1416,6 @@ pub fn file_actions_wheel_items(_files: &[DetectedFile]) -> Vec<WheelItem> {
             description: "Open containing folder in Terminal",
         },
         WheelItem {
-            action: WheelAction::FileAction(FileManagementAction::Inspect),
-            label: "Inspect",
-            icon: "dialog-information-symbolic",
-            loss: LossClass::Lossless,
-            description: "Inspect file metadata and hashes",
-        },
-        WheelItem {
             action: WheelAction::FileAction(FileManagementAction::Rename),
             label: "Rename",
             icon: "document-edit-symbolic",
@@ -1437,13 +1428,6 @@ pub fn file_actions_wheel_items(_files: &[DetectedFile]) -> Vec<WheelItem> {
             icon: "document-new-symbolic",
             loss: LossClass::Lossless,
             description: "Create a duplicate beside the original",
-        },
-        WheelItem {
-            action: WheelAction::FileAction(FileManagementAction::FindDuplicates),
-            label: "Find Duplicates",
-            icon: "edit-find-symbolic",
-            loss: LossClass::Lossless,
-            description: "Find identical files using BLAKE3",
         },
     ]
 }
@@ -1923,8 +1907,8 @@ mod tests {
         assert!(items.iter().any(|i| i.label == "Move"));
         assert!(items.iter().any(|i| i.label == "Duplicate"));
         assert!(items.iter().any(|i| i.label == "Copy Path"));
-        assert!(items.iter().any(|i| i.label == "Inspect"));
-        assert!(items.iter().any(|i| i.label == "Find Duplicates"));
+        assert!(!items.iter().any(|i| i.label == "Inspect"));
+        assert!(!items.iter().any(|i| i.label == "Find Duplicates"));
         assert!(items.iter().any(|i| i.label == "Rename"));
     }
 

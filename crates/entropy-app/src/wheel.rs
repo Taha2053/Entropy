@@ -868,8 +868,6 @@ fn file_action_icon_name(action: FileManagementAction) -> &'static str {
         FileManagementAction::Move => "entropy-move-symbolic",
         FileManagementAction::Duplicate => "entropy-duplicate-symbolic",
         FileManagementAction::CopyPath => "entropy-path-symbolic",
-        FileManagementAction::Inspect => "entropy-inspect-symbolic",
-        FileManagementAction::FindDuplicates => "entropy-search-symbolic",
         FileManagementAction::Rename => "entropy-rename-symbolic",
     }
 }

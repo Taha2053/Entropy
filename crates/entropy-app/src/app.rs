@@ -17,10 +17,10 @@ use adw::prelude::*;
 use entropy_core::capabilities::{FileManagementAction, OperationId, WheelAction, WheelCategory};
 use entropy_core::config::{ConfigStore, Settings, ThemeMode};
 use entropy_core::jobs::{
-    ArchiveFormat, CollisionPolicy, CompressOptions, CompressionMode, ConvertFormat,
-    ConvertOptions, CreateArchiveOptions, ExtractArchiveOptions, JobError, JobId, JobProgress,
-    JobRequest, JobResult, JobStatus, MediaCompressOptions, MediaConvertOptions, MediaPreset,
-    OperationOptions, OutputLocation, OutputNaming, OutputSpec, RotateAngle, RotateOptions,
+    ArchiveFormat, CompressOptions, CompressionMode, ConvertFormat, ConvertOptions,
+    CreateArchiveOptions, ExtractArchiveOptions, JobError, JobId, JobProgress, JobRequest,
+    JobResult, JobStatus, MediaCompressOptions, MediaConvertOptions, MediaPreset, OperationOptions,
+    OutputLocation, OutputNaming, OutputSpec, RotateAngle, RotateOptions,
 };
 use gtk::gio;
 use gtk::glib;
@@ -1641,38 +1641,6 @@ pub(crate) fn execute_wheel_action(
                 settings,
             },
         ),
-        WheelAction::FileAction(FileManagementAction::Inspect) => {
-            let request = JobRequest {
-                id: JobId::new(),
-                operation: OperationId::Inspect,
-                inputs: paths.to_vec(),
-                output: OutputSpec {
-                    location: OutputLocation::SameDirectory,
-                    collision: CollisionPolicy::Fail,
-                    naming: OutputNaming::default(),
-                },
-                options: OperationOptions::Inspect,
-            };
-            let ok = submit_direct_request(request, status, processing, poll_active, notifications);
-            status.set_info(format!("Inspecting {} item(s)", paths.len()));
-            ok
-        }
-        WheelAction::FileAction(FileManagementAction::FindDuplicates) => {
-            let request = JobRequest {
-                id: JobId::new(),
-                operation: OperationId::FindDuplicates,
-                inputs: paths.to_vec(),
-                output: OutputSpec {
-                    location: OutputLocation::SameDirectory,
-                    collision: CollisionPolicy::Fail,
-                    naming: OutputNaming::default(),
-                },
-                options: OperationOptions::FindDuplicates,
-            };
-            let ok = submit_direct_request(request, status, processing, poll_active, notifications);
-            status.set_info(format!("Finding duplicates among {} item(s)", paths.len()));
-            ok
-        }
         WheelAction::FileAction(FileManagementAction::Rename) => dispatch_operation(
             OperationId::Rename,
             detected,
