@@ -36,7 +36,11 @@ fn scaled_geometry(
     center: (f64, f64),
     scale: f64,
 ) -> PhysicalGeometry {
-    let scale = if scale.is_finite() { scale.max(1.0) } else { 1.0 };
+    let scale = if scale.is_finite() {
+        scale.max(1.0)
+    } else {
+        1.0
+    };
     (
         anchor.0.saturating_sub((center.0 * scale).round() as i32),
         anchor.1.saturating_sub((center.1 * scale).round() as i32),
@@ -54,7 +58,11 @@ fn scaled_root_to_local(
     scale: f64,
     widget_offset: (f64, f64),
 ) -> (f64, f64) {
-    let scale = if scale.is_finite() { scale.max(1.0) } else { 1.0 };
+    let scale = if scale.is_finite() {
+        scale.max(1.0)
+    } else {
+        1.0
+    };
     (
         (f64::from(point.0) - f64::from(origin.0)) / scale - widget_offset.0,
         (f64::from(point.1) - f64::from(origin.1)) / scale - widget_offset.1,
@@ -69,8 +77,12 @@ fn clamp_into_area(
     (x, y, w, h): PhysicalGeometry,
     (left, top, right, bottom): (i32, i32, i32, i32),
 ) -> (i32, i32) {
-    let max_x = right.saturating_sub(w.min(i32::MAX as u32) as i32).max(left);
-    let max_y = bottom.saturating_sub(h.min(i32::MAX as u32) as i32).max(top);
+    let max_x = right
+        .saturating_sub(w.min(i32::MAX as u32) as i32)
+        .max(left);
+    let max_y = bottom
+        .saturating_sub(h.min(i32::MAX as u32) as i32)
+        .max(top);
     (x.clamp(left, max_x), y.clamp(top, max_y))
 }
 
@@ -471,12 +483,7 @@ mod windows_impl {
         origin: (i32, i32),
         widget_offset: (f64, f64),
     ) -> (f64, f64) {
-        scaled_root_to_local(
-            point,
-            origin,
-            surface_scale(window.as_ref()),
-            widget_offset,
-        )
+        scaled_root_to_local(point, origin, surface_scale(window.as_ref()), widget_offset)
     }
 
     /// Give the window the extended styles of a tool-like overlay: no taskbar
@@ -525,8 +532,15 @@ mod windows_impl {
 
     /// Work area `(left, top, right, bottom)` of the monitor nearest `point`.
     fn work_area_near(point: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
-        let monitor =
-            unsafe { MonitorFromPoint(POINT { x: point.0, y: point.1 }, MONITOR_DEFAULTTONEAREST) };
+        let monitor = unsafe {
+            MonitorFromPoint(
+                POINT {
+                    x: point.0,
+                    y: point.1,
+                },
+                MONITOR_DEFAULTTONEAREST,
+            )
+        };
         work_area_of(monitor)
     }
 
@@ -613,12 +627,7 @@ mod windows_impl {
 
         /// Place the window now and again right after GDK has finished mapping
         /// it. `title` is unused: the HWND comes from the GDK surface.
-        pub fn place(
-            &self,
-            _title: &'static str,
-            geometry: PhysicalGeometry,
-            anchor: (i32, i32),
-        ) {
+        pub fn place(&self, _title: &'static str, geometry: PhysicalGeometry, anchor: (i32, i32)) {
             let apply = {
                 let this = self.clone();
                 move || -> bool {

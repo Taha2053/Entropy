@@ -25,6 +25,7 @@ pub struct ModifierSnapshot {
 }
 
 impl ModifierSnapshot {
+    #[cfg(any(unix, test))]
     pub const NONE: Self = Self {
         shift: false,
         ctrl: false,
@@ -47,14 +48,14 @@ impl ModifierSnapshot {
     }
 
     /// Returns true if exactly one modifier is pressed.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub const fn is_single(&self) -> bool {
         self.count() == 1
     }
 
     /// Maps the modifier to its default WheelCategory if exactly one is active.
     /// Shift -> Conversion, Ctrl -> ProcessingTools, Alt -> FileActions.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub const fn single_category(&self) -> Option<WheelCategory> {
         self.resolve_category(&ModifierBindings::DEFAULT)
     }

@@ -448,14 +448,10 @@ impl OverlaySession {
             .native
             .origin()
             .unwrap_or_else(|| self.placed_origin.get());
-        window::root_to_local(
-            &self.window,
-            (root_x, root_y),
-            origin,
-            self.widget_offset(),
-        )
+        window::root_to_local(&self.window, (root_x, root_y), origin, self.widget_offset())
     }
 
+    #[cfg(unix)]
     pub fn drag_action_ready(&self) -> bool {
         if !self.drag_active.get() || !self.paths_ready.get() {
             return false;

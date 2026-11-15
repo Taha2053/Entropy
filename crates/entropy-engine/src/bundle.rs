@@ -129,16 +129,41 @@ pub struct EngineBundle {
 }
 
 struct BundleInventory<'a> {
-    manifest: &'a EngineManifest,
     manifest_path: &'a Path,
+    /// Basename lookup used for ELF SONAME/NEEDED resolution.
     files: HashMap<&'a std::ffi::OsStr, (&'a Path, &'a str)>,
+    /// Normalized relative path lookup of every engine and library.
+    by_relative: HashMap<String, (&'a Path, &'a str)>,
+    /// Normalized relative paths of manifest resources.
+    resource_keys: HashSet<String>,
     library_dirs: HashSet<&'a Path>,
     checked_search_dirs: std::cell::RefCell<HashSet<PathBuf>>,
+}
+
+/// Canonical manifest lookup key for a relative path: '/' separators, and
+/// case-folded on Windows where the filesystem is case-insensitive.
+fn manifest_key(path: &Path) -> String {
+    manifest_key_with(path, cfg!(windows))
+}
+
+fn manifest_key_with(path: &Path, windows: bool) -> String {
+    let key = path.to_string_lossy();
+    if windows {
+        key.replace('\\', "/").to_lowercase()
+    } else {
+        key.into_owned()
+    }
 }
 
 impl<'a> BundleInventory<'a> {
     fn new(manifest: &'a EngineManifest, manifest_path: &'a Path) -> Result<Self, EngineError> {
         let mut files: HashMap<&std::ffi::OsStr, (&Path, &str)> = HashMap::new();
+        let mut by_relative: HashMap<String, (&Path, &str)> = HashMap::new();
+        let resource_keys: HashSet<String> = manifest
+            .resources
+            .keys()
+            .map(|key| manifest_key(Path::new(key)))
+            .collect();
         let mut library_dirs = HashSet::new();
         for (path, hash, library) in manifest
             .libraries
@@ -158,16 +183,26 @@ impl<'a> BundleInventory<'a> {
                     path: manifest_path.to_path_buf(),
                     reason: format!("invalid binary path: {}", path.display()),
                 })?;
-            if manifest
-                .resources
-                .contains_key(&path.to_string_lossy().into_owned())
-            {
+            let key = manifest_key(path);
+            if resource_keys.contains(&key) {
                 return Err(EngineError::ManifestInvalid {
                     path: manifest_path.to_path_buf(),
                     reason: format!("binary/resource inventory overlap: {}", path.display()),
                 });
             }
+            if let Some((_, previous_hash)) = by_relative.insert(key, (path, hash))
+                && !hash.eq_ignore_ascii_case(previous_hash)
+            {
+                return Err(EngineError::ManifestInvalid {
+                    path: manifest_path.to_path_buf(),
+                    reason: format!("conflicting manifest entries for {}", path.display()),
+                });
+            }
+            // ELF resolves dependencies by bare SONAME, so one name with two
+            // hashes is ambiguous. PE resolves per directory via `by_relative`,
+            // where identical DLL names beside different engines are normal.
             if let Some((_, previous_hash)) = files.insert(name, (path, hash))
+                && cfg!(unix)
                 && !hash.eq_ignore_ascii_case(previous_hash)
             {
                 return Err(EngineError::ManifestInvalid {
@@ -180,9 +215,10 @@ impl<'a> BundleInventory<'a> {
             }
         }
         Ok(Self {
-            manifest,
             manifest_path,
             files,
+            by_relative,
+            resource_keys,
             library_dirs,
             checked_search_dirs: std::cell::RefCell::new(HashSet::new()),
         })
@@ -345,12 +381,7 @@ impl EngineBundle {
         ] {
             let directory = install_root.join(relative);
             if directory.exists() || directory.is_symlink() {
-                Self::verify_directory_inventory(
-                    &install_root,
-                    &directory,
-                    &manifest,
-                    &manifest_path,
-                )?;
+                Self::verify_directory_inventory(&install_root, &directory, &inventory)?;
             }
         }
         if verified_paths.contains_key(&EngineKind::Ghostscript)
@@ -567,12 +598,7 @@ impl EngineBundle {
                         .borrow_mut()
                         .insert(directory.clone())
                     {
-                        Self::verify_directory_inventory(
-                            install_root,
-                            &absolute,
-                            inventory.manifest,
-                            manifest_path,
-                        )?;
+                        Self::verify_directory_inventory(install_root, &absolute, inventory)?;
                     }
                     search_dirs.insert(directory);
                 }
@@ -727,15 +753,12 @@ impl EngineBundle {
             if is_windows_system_dll(import) {
                 continue;
             }
-            let target = inventory
-                .files
-                .iter()
-                .find(|(name, _)| name.to_string_lossy().eq_ignore_ascii_case(import))
-                .map(|(_, (target, _))| *target)
-                .ok_or_else(|| invalid(format!("unverified DLL dependency: {import}")))?;
-            if target.parent().unwrap_or_else(|| Path::new("")) != own_dir {
+            // Resolved exactly as Windows does: beside the importer, matched
+            // case-insensitively, and it must be a manifest-listed binary.
+            let key = manifest_key(&own_dir.join(import));
+            if !inventory.by_relative.contains_key(&key) {
                 return Err(invalid(format!(
-                    "DLL dependency is not beside its importer: {import}"
+                    "unverified DLL dependency beside importer: {import}"
                 )));
             }
         }
@@ -770,26 +793,22 @@ impl EngineBundle {
     fn verify_directory_inventory(
         root: &Path,
         directory: &Path,
-        manifest: &EngineManifest,
-        manifest_path: &Path,
+        inventory: &BundleInventory<'_>,
     ) -> Result<(), EngineError> {
+        let manifest_path = inventory.manifest_path;
         Self::check_directory(directory)?;
         for entry in fs::read_dir(directory).map_err(EngineError::Io)? {
             let entry = entry.map_err(EngineError::Io)?;
             let path = entry.path();
             let metadata = fs::symlink_metadata(&path).map_err(EngineError::Io)?;
             if metadata.is_dir() {
-                Self::verify_directory_inventory(root, &path, manifest, manifest_path)?;
+                Self::verify_directory_inventory(root, &path, inventory)?;
             } else {
                 let relative = path.strip_prefix(root).expect("root-confined inventory");
-                let key = relative.to_string_lossy();
+                let key = manifest_key(relative);
                 if !metadata.is_file()
-                    || (!manifest.libraries.contains_key(key.as_ref())
-                        && !manifest.resources.contains_key(key.as_ref())
-                        && !manifest
-                            .engines
-                            .values()
-                            .any(|engine| engine.path == relative))
+                    || (!inventory.by_relative.contains_key(&key)
+                        && !inventory.resource_keys.contains(&key))
                 {
                     return Err(EngineError::ManifestInvalid {
                         path: manifest_path.to_path_buf(),
@@ -941,6 +960,15 @@ fn is_windows_system_dll(name: &str) -> bool {
             | "shfolder.dll"
             | "msacm32.dll"
             | "glu32.dll"
+            | "avicap32.dll"
+            | "msvfw32.dll"
+            | "xmllite.dll"
+            | "activeds.dll"
+            | "mfplay.dll"
+            | "oledlg.dll"
+            | "httpapi.dll"
+            | "wer.dll"
+            | "fontsub.dll"
     )
 }
 
@@ -1226,6 +1254,22 @@ pub(crate) mod test_fixture {
 mod tests {
     use super::test_fixture::NativeBundle;
     use super::*;
+
+    #[test]
+    fn manifest_key_normalizes_windows_paths() {
+        assert_eq!(
+            manifest_key_with(Path::new(r"Engines\FFmpeg\LibStdC++-6.DLL"), true),
+            "engines/ffmpeg/libstdc++-6.dll"
+        );
+        assert_eq!(
+            manifest_key_with(Path::new("engines/ffmpeg/a.dll"), true),
+            "engines/ffmpeg/a.dll"
+        );
+        assert_eq!(
+            manifest_key_with(Path::new("Engines/A.so"), false),
+            "Engines/A.so"
+        );
+    }
     use crate::process::private_tempdir;
 
     #[test]

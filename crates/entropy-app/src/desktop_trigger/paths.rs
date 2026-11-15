@@ -17,10 +17,12 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+#[cfg(any(unix, test))]
 /// Maximum payload accepted from an untrusted drag/selection source.
 pub const MAX_SELECTION_PAYLOAD_BYTES: usize = 1024 * 1024;
 /// Maximum number of paths accepted in one transaction.
 pub const MAX_DROPPED_PATHS: usize = 256;
+#[cfg(any(unix, test))]
 /// Maximum encoded URI line length.
 pub const MAX_URI_LINE_BYTES: usize = 16 * 1024;
 
@@ -29,8 +31,10 @@ pub const MAX_URI_LINE_BYTES: usize = 16 * 1024;
 pub enum UriListError {
     #[error("URI payload is empty")]
     Empty,
+    #[cfg(any(unix, test))]
     #[error("URI line exceeds the configured bound")]
     LineTooLong,
+    #[cfg(any(unix, test))]
     #[error("URI is not an absolute local file URI")]
     InvalidUri,
     #[error("drop contains too many paths")]
@@ -39,6 +43,7 @@ pub enum UriListError {
     UnsupportedPath,
 }
 
+#[cfg(any(unix, test))]
 /// Parse and validate a complete `text/uri-list` transaction.
 ///
 /// One invalid, missing, special, or symlinked path rejects the entire payload;
@@ -230,13 +235,14 @@ pub fn parse_local_file_uri(uri: &str) -> Option<PathBuf> {
 /// UNC hosts (`file://server/share/...`), `\\?\` forms, relative or
 /// drive-relative paths, alternate data streams and reserved device names are
 /// rejected. The path is never canonicalized and no link is followed.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub fn parse_local_file_uri(uri: &str) -> Option<PathBuf> {
     let path_part = local_uri_path_part(uri)?;
     let decoded = String::from_utf8(percent_decode(path_part.as_bytes())?).ok()?;
     windows_path_from_uri_path(&decoded).map(PathBuf::from)
 }
 
+#[cfg(any(unix, test))]
 /// The `/…` path portion of a `file://` URI whose authority is empty or local.
 fn local_uri_path_part(uri: &str) -> Option<&str> {
     let remainder = uri.strip_prefix("file://")?;
@@ -263,7 +269,7 @@ fn local_uri_path_part(uri: &str) -> Option<&str> {
 /// Convert a decoded URI path (`/C:/dir/file`) into a backslash drive path.
 ///
 /// Pure string logic so it is verified on every host.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn windows_path_from_uri_path(decoded: &str) -> Option<String> {
     let rest = decoded.strip_prefix('/')?;
     let bytes = rest.as_bytes();
@@ -332,6 +338,7 @@ fn windows_name_is_reserved(segment: &str) -> bool {
     }
 }
 
+#[cfg(any(unix, test))]
 /// Strict percent-decoder used for URI paths.
 pub fn percent_decode(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut result = Vec::with_capacity(bytes.len());
@@ -350,6 +357,7 @@ pub fn percent_decode(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(result)
 }
 
+#[cfg(any(unix, test))]
 const fn hex_digit(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),

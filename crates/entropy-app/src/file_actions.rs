@@ -2,6 +2,7 @@
 //! Desktop integrations; processing engines never resolve through these paths.
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
+#[cfg(unix)]
 use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -31,23 +32,30 @@ pub(crate) fn copy(paths: &[PathBuf]) -> Result<(), String> {
         .iter()
         .map(|f| f.uri().to_string())
         .collect::<Vec<_>>();
-    let copied = format!("copy\n{}", uris.join("\n"));
-    let providers = [
+    // GDK's Windows clipboard publishes the FileList and `text/uri-list` as
+    // CF_HDROP, which is what Explorer pastes. Explorer treats a missing
+    // "Preferred DropEffect" as Copy, so Cut can never be offered.
+    #[allow(unused_mut)]
+    let mut providers = vec![
         gdk::ContentProvider::for_value(&list.to_value()),
         gdk::ContentProvider::for_bytes(
             "text/uri-list",
             &glib::Bytes::from_owned(format!("{}\r\n", uris.join("\r\n")).into_bytes()),
         ),
-        gdk::ContentProvider::for_bytes(
+    ];
+    #[cfg(unix)]
+    {
+        let copied = format!("copy\n{}", uris.join("\n"));
+        providers.push(gdk::ContentProvider::for_bytes(
             "x-special/gnome-copied-files",
             &glib::Bytes::from_owned(copied.into_bytes()),
-        ),
+        ));
         // KDE interprets "0" as Copy and "1" as Cut. Never offer Cut.
-        gdk::ContentProvider::for_bytes(
+        providers.push(gdk::ContentProvider::for_bytes(
             "application/x-kde-cutselection",
             &glib::Bytes::from_static(b"0"),
-        ),
-    ];
+        ));
+    }
     display
         .clipboard()
         .set_content(Some(&gdk::ContentProvider::new_union(&providers)))
@@ -63,6 +71,10 @@ pub(crate) fn copy_paths(paths: &[PathBuf]) -> Result<(), String> {
     // Do not label arbitrary Unix path bytes as UTF-8 or replace them with U+FFFD.
     if let Ok(text) = std::str::from_utf8(&bytes) {
         providers.push(gdk::ContentProvider::for_value(&text.to_value()));
+    } else if cfg!(windows) {
+        // The Windows clipboard carries UTF-16 text only; a path with unpaired
+        // surrogates cannot be represented without substitution.
+        return Err("A selected path cannot be copied as text without changing it".into());
     }
     providers.push(gdk::ContentProvider::for_bytes(
         "text/plain",
@@ -77,10 +89,23 @@ pub(crate) fn copy_paths(paths: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
+/// The path's native bytes: raw Unix bytes, or Windows WTF-8 (UTF-8 unless a
+/// path holds unpaired surrogates).
+fn path_bytes(path: &Path) -> &[u8] {
+    #[cfg(unix)]
+    {
+        path.as_os_str().as_bytes()
+    }
+    #[cfg(windows)]
+    {
+        path.as_os_str().as_encoded_bytes()
+    }
+}
+
 fn path_list_bytes(paths: &[PathBuf]) -> Vec<u8> {
     let capacity = paths
         .iter()
-        .map(|path| path.as_os_str().as_bytes().len())
+        .map(|path| path_bytes(path).len())
         .sum::<usize>()
         + paths.len().saturating_sub(1);
     let mut bytes = Vec::with_capacity(capacity);
@@ -88,7 +113,7 @@ fn path_list_bytes(paths: &[PathBuf]) -> Vec<u8> {
         if index != 0 {
             bytes.push(b'\n');
         }
-        bytes.extend_from_slice(path.as_os_str().as_bytes());
+        bytes.extend_from_slice(path_bytes(path));
     }
     bytes
 }
@@ -125,6 +150,14 @@ fn launch(
     if let Some(directory) = directory {
         command.current_dir(directory);
     }
+    // Console hosts need their own window; a GUI parent has none to lend and a
+    // console parent (debug builds) must not be taken over.
+    #[cfg(windows)]
+    if windows_console_host(executable) {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        command.creation_flags(CREATE_NEW_CONSOLE);
+    }
     let mut child = command
         .spawn()
         .map_err(|e| format!("Could not open {}: {e}", executable.display()))?;
@@ -137,6 +170,7 @@ fn launch(
 /// Host desktop services must not inherit AppImage loader/module overrides.
 /// Keep only session identity and localization; children resolve desktop helpers
 /// through the fixed host PATH, never an AppDir or caller-controlled PATH.
+#[cfg(unix)]
 fn host_command(executable: &Path) -> std::process::Command {
     let mut command = std::process::Command::new(executable);
     command.env_clear().env("PATH", "/usr/bin:/bin");
@@ -172,11 +206,59 @@ fn host_command(executable: &Path) -> std::process::Command {
     command
 }
 
+/// Windows children get an explicit environment: user profile locations and
+/// the system root, with PATH pinned to the system directories so nothing is
+/// resolved through a caller-controlled search path.
+#[cfg(windows)]
+fn host_command(executable: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(executable);
+    command.env_clear();
+    if let Some(root) = std::env::var_os("SystemRoot").filter(|root| !root.is_empty()) {
+        let root = PathBuf::from(root);
+        if let Ok(search) = std::env::join_paths([root.join("System32"), root]) {
+            command.env("PATH", search);
+        }
+    }
+    for name in [
+        "SystemRoot",
+        "windir",
+        "SystemDrive",
+        "ComSpec",
+        "PATHEXT",
+        "USERPROFILE",
+        "USERNAME",
+        "USERDOMAIN",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "ProgramData",
+        "ProgramFiles",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command.stdin(std::process::Stdio::null());
+    command
+}
+
+#[cfg(unix)]
 fn installed_executable(path: &Path) -> bool {
     std::fs::metadata(path)
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
+/// Windows has no executable bit, and `wt.exe` is an app-execution alias (a
+/// reparse point that `metadata` cannot follow), so the entry itself is checked.
+#[cfg(windows)]
+fn installed_executable(path: &Path) -> bool {
+    path.is_absolute() && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+}
+
+#[cfg(unix)]
 const TERMINALS: &[&str] = &[
     "/usr/bin/konsole",
     "/usr/bin/gnome-terminal",
@@ -184,17 +266,70 @@ const TERMINALS: &[&str] = &[
     "/usr/bin/xterm",
 ];
 
+/// Windows Terminal, then Windows PowerShell, then the command prompt, by
+/// absolute path only.
+#[cfg(windows)]
+fn windows_terminals() -> Vec<PathBuf> {
+    let absolute = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let mut terminals = Vec::new();
+    if let Some(local) = absolute("LOCALAPPDATA") {
+        terminals.push(local.join(r"Microsoft\WindowsApps\wt.exe"));
+    }
+    if let Some(root) = absolute("SystemRoot") {
+        terminals.push(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+        terminals.push(root.join(r"System32\cmd.exe"));
+    }
+    terminals
+}
+
+#[cfg(windows)]
+fn windows_console_host(executable: &Path) -> bool {
+    matches!(
+        executable
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("powershell.exe" | "cmd.exe")
+    )
+}
+
+/// Arguments that open `folder` in the given Windows terminal. Windows
+/// PowerShell 5.1 has no `-WorkingDirectory` switch and `cmd.exe` has none
+/// either, so those two start in the working directory the child is spawned in.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_terminal_arguments(executable: &Path, folder: &Path) -> Vec<std::ffi::OsString> {
+    match executable
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("wt.exe") => vec!["-d".into(), folder.as_os_str().to_owned()],
+        Some("powershell.exe") => vec!["-NoExit".into(), "-NoProfile".into()],
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn terminal_available() -> bool {
     TERMINALS.iter().any(|p| installed_executable(Path::new(p)))
 }
 
-pub(crate) fn terminal(paths: &[PathBuf]) -> Result<(), String> {
-    validate(paths)?;
-    let executable = TERMINALS
+#[cfg(windows)]
+pub(crate) fn terminal_available() -> bool {
+    windows_terminals()
         .iter()
-        .map(Path::new)
-        .find(|p| installed_executable(p))
-        .ok_or("Install Konsole, GNOME Terminal, Xfce Terminal, or xterm to use Terminal")?;
+        .any(|path| installed_executable(path))
+}
+
+/// Distinct containing folders of the selection (the folder itself for directories).
+fn terminal_folders(paths: &[PathBuf]) -> Result<std::collections::BTreeSet<PathBuf>, String> {
     let mut folders = std::collections::BTreeSet::new();
     for path in paths {
         let folder = if path.is_dir() {
@@ -204,7 +339,18 @@ pub(crate) fn terminal(paths: &[PathBuf]) -> Result<(), String> {
         };
         folders.insert(folder.to_path_buf());
     }
-    for folder in folders {
+    Ok(folders)
+}
+
+#[cfg(unix)]
+pub(crate) fn terminal(paths: &[PathBuf]) -> Result<(), String> {
+    validate(paths)?;
+    let executable = TERMINALS
+        .iter()
+        .map(Path::new)
+        .find(|p| installed_executable(p))
+        .ok_or("Install Konsole, GNOME Terminal, Xfce Terminal, or xterm to use Terminal")?;
+    for folder in terminal_folders(paths)? {
         let args = match executable.file_name().and_then(|n| n.to_str()) {
             Some("konsole") => vec!["--workdir".into(), folder.as_os_str().to_owned()],
             Some("gnome-terminal" | "xfce4-terminal") => {
@@ -217,10 +363,33 @@ pub(crate) fn terminal(paths: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub(crate) fn terminal(paths: &[PathBuf]) -> Result<(), String> {
+    validate(paths)?;
+    let executable = windows_terminals()
+        .into_iter()
+        .find(|path| installed_executable(path))
+        .ok_or("Windows Terminal, PowerShell, or the command prompt was not found")?;
+    for folder in terminal_folders(paths)? {
+        let args = windows_terminal_arguments(&executable, &folder);
+        launch(&executable, &args, Some(&folder))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 pub(crate) fn share_available() -> bool {
     installed_executable(Path::new("/usr/bin/bluetooth-sendto"))
 }
 
+/// The Windows share sheet (Nearby Sharing, Bluetooth, Mail, ...) ships with
+/// every supported Windows release.
+#[cfg(windows)]
+pub(crate) fn share_available() -> bool {
+    true
+}
+
+#[cfg(unix)]
 pub(crate) fn share(
     paths: &[PathBuf],
 ) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, String> {
@@ -244,6 +413,7 @@ pub(crate) fn share(
     Ok(receiver)
 }
 
+#[cfg(unix)]
 fn share_blocking(paths: &[PathBuf]) -> Result<(), String> {
     let temporary = private_share_directory()?;
     let files = prepare_share(paths, temporary.path())?;
@@ -257,6 +427,211 @@ fn share_blocking(paths: &[PathBuf]) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("Bluetooth sharing ended with {status}"))
+    }
+}
+
+/// Private ZIP staging for the share currently open in the Windows share
+/// sheet. The sheet reads its files after `ShowShareUIForWindow` returns, so
+/// the archive lives until the next share or application shutdown.
+#[cfg(windows)]
+static SHARE_STAGING: std::sync::Mutex<Option<tempfile::TempDir>> = std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+fn replace_share_staging(staging: Option<tempfile::TempDir>) {
+    let mut slot = SHARE_STAGING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = staging;
+}
+
+/// Deletes any private ZIP staging left for the share sheet.
+#[cfg(windows)]
+pub(crate) fn release_share_staging() {
+    replace_share_staging(None);
+}
+
+/// Hands the selection to the Windows share sheet, anchored to an Entropy
+/// window. Folders are zipped first, exactly as for Bluetooth on Linux. The
+/// receiver reports when the sheet was shown (or why it could not be).
+#[cfg(windows)]
+pub(crate) fn share(
+    paths: &[PathBuf],
+) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, String> {
+    validate(paths)?;
+    let window = share_window_handle().ok_or(
+        "The Windows share sheet needs an open Entropy window to attach to; open Entropy settings and try again",
+    )?;
+    static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ACTIVE.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return Err("A share is already being prepared".into());
+    }
+    let paths = paths.to_vec();
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        // Archive creation and file resolution run off the UI thread; showing
+        // the sheet must happen on the thread that owns the window.
+        let prepared = (|| {
+            let temporary = private_share_directory()?;
+            let files = prepare_share(&paths, temporary.path())?;
+            validate(&files)?;
+            let items = windows_share::resolve_items(&files)?;
+            Ok::<_, String>((temporary, files, items))
+        })();
+        match prepared {
+            Err(error) => {
+                ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+                let _ = sender.send(Err(error));
+            }
+            Ok((temporary, files, items)) => {
+                glib::MainContext::default().invoke(move || {
+                    let result = windows_share::show(window, items, &share_title(&files));
+                    if result.is_ok() {
+                        replace_share_staging(Some(temporary));
+                    }
+                    ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+                    let _ = sender.send(result);
+                });
+            }
+        }
+    });
+    Ok(receiver)
+}
+
+#[cfg(windows)]
+fn share_title(files: &[PathBuf]) -> String {
+    match files {
+        [only] => only.file_name().map_or_else(
+            || "Entropy".to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        ),
+        files => format!("{} files", files.len()),
+    }
+}
+
+/// HWND (as an integer so it can cross threads) of the Entropy window the
+/// share sheet attaches to: the active window, then any visible one, then any
+/// realized one.
+#[cfg(windows)]
+fn share_window_handle() -> Option<isize> {
+    let application = gio::Application::default()?
+        .downcast::<gtk::Application>()
+        .ok()?;
+    let windows = application.windows();
+    let ordered = application
+        .active_window()
+        .into_iter()
+        .chain(windows.iter().filter(|window| window.is_visible()).cloned())
+        .chain(windows.iter().cloned());
+    ordered.into_iter().find_map(|window| {
+        let surface = window
+            .surface()?
+            .downcast::<gdk4_win32::Win32Surface>()
+            .ok()?;
+        Some(surface.handle().0 as isize)
+    })
+}
+
+/// WinRT side of the share sheet.
+#[cfg(windows)]
+mod windows_share {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use windows::ApplicationModel::DataTransfer::{DataRequestedEventArgs, DataTransferManager};
+    use windows::Foundation::TypedEventHandler;
+    use windows::Storage::{IStorageItem, StorageFile};
+    use windows::Win32::Foundation::{E_FAIL, HWND};
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::UI::Shell::IDataTransferManagerInterop;
+    use windows::core::{HSTRING, Interface as _};
+    use windows_collections::IIterable;
+
+    /// `StorageFile` is a free-threaded (agile) WinRT class, so the resolved
+    /// items may be created on a worker thread and consumed on the UI thread.
+    pub struct StorageItems(Vec<IStorageItem>);
+
+    // SAFETY: every element is a `StorageFile` cast to `IStorageItem`;
+    // `StorageFile` is marked agile, which permits use from any apartment.
+    unsafe impl Send for StorageItems {}
+
+    struct ComApartment(bool);
+
+    impl ComApartment {
+        fn enter() -> Self {
+            // SAFETY: balanced by `CoUninitialize` in `Drop` when this succeeded.
+            // A thread already in another apartment mode is left as it is.
+            Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+        }
+    }
+
+    impl Drop for ComApartment {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: pairs the successful `CoInitializeEx` above.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    /// Opens each local file as a WinRT `StorageFile` (blocks; worker thread only).
+    pub fn resolve_items(files: &[PathBuf]) -> Result<StorageItems, String> {
+        let _apartment = ComApartment::enter();
+        let mut items = Vec::with_capacity(files.len());
+        for path in files {
+            let describe = |error: windows::core::Error| {
+                format!("Could not prepare {} for sharing: {error}", path.display())
+            };
+            let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_path()))
+                .and_then(|operation| operation.join())
+                .map_err(describe)?;
+            items.push(file.cast::<IStorageItem>().map_err(describe)?);
+        }
+        Ok(StorageItems(items))
+    }
+
+    /// Shows the system share sheet for `items` on the window `hwnd` (UI thread only).
+    pub fn show(hwnd: isize, items: StorageItems, title: &str) -> Result<(), String> {
+        let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+        let interop = windows::core::factory::<DataTransferManager, IDataTransferManagerInterop>()
+            .map_err(|e| format!("Windows share sheet is unavailable: {e}"))?;
+        // SAFETY: `hwnd` is a live top-level window owned by this thread.
+        let manager: DataTransferManager = unsafe { interop.GetForWindow(hwnd) }
+            .map_err(|e| format!("Could not attach the share sheet to the window: {e}"))?;
+
+        let pending = Arc::new(Mutex::new(Some(items)));
+        let token = Arc::new(AtomicI64::new(0));
+        let title = HSTRING::from(title);
+        let handler = {
+            let token = Arc::clone(&token);
+            TypedEventHandler::<DataTransferManager, DataRequestedEventArgs>::new(
+                move |sender, args| {
+                    // One-shot: later shares register their own handler.
+                    if let Ok(sender) = sender.ok() {
+                        let _ = sender.RemoveDataRequested(token.load(Ordering::Acquire));
+                    }
+                    let items = pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                        .ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+                    let data = args.ok()?.Request()?.Data()?;
+                    data.Properties()?.SetTitle(&title)?;
+                    let items: Vec<Option<IStorageItem>> = items.0.into_iter().map(Some).collect();
+                    data.SetStorageItems(&IIterable::<IStorageItem>::from(items), true)
+                },
+            )
+        };
+        let registered = manager
+            .DataRequested(&handler)
+            .map_err(|e| format!("Could not register the share data provider: {e}"))?;
+        token.store(registered, Ordering::Release);
+        // SAFETY: as above.
+        if let Err(error) = unsafe { interop.ShowShareUIForWindow(hwnd) } {
+            let _ = manager.RemoveDataRequested(registered);
+            return Err(format!("Could not show the Windows share sheet: {error}"));
+        }
+        Ok(())
     }
 }
 
@@ -297,10 +672,12 @@ fn prepare_share(paths: &[PathBuf], directory: &Path) -> Result<Vec<PathBuf>, St
         });
         if result.status != JobStatus::Completed {
             return Err(format!(
-                "Could not prepare Bluetooth archive: {:?}",
+                "Could not prepare {} archive: {:?}",
+                if cfg!(windows) { "share" } else { "Bluetooth" },
                 result.errors
             ));
         }
+        #[cfg(unix)]
         for output in &result.outputs {
             std::fs::set_permissions(output, std::fs::Permissions::from_mode(0o600))
                 .map_err(|e| e.to_string())?;
@@ -311,6 +688,7 @@ fn prepare_share(paths: &[PathBuf], directory: &Path) -> Result<Vec<PathBuf>, St
 }
 
 /// Owner-only (0700) staging directory, set explicitly so the host umask cannot widen it.
+#[cfg(unix)]
 fn private_share_directory() -> Result<tempfile::TempDir, String> {
     let directory = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
@@ -321,11 +699,23 @@ fn private_share_directory() -> Result<tempfile::TempDir, String> {
     Ok(directory)
 }
 
+/// A fresh directory under the user's own `%TEMP%`, whose inherited ACL
+/// already restricts access to the user, SYSTEM, and administrators.
+#[cfg(windows)]
+fn private_share_directory() -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new()
+        .prefix("entropy-share-")
+        .tempdir()
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::ffi::OsStringExt;
 
+    #[cfg(unix)]
     #[test]
     fn copy_path_keeps_newlines_and_non_utf8_bytes_without_substitution() {
         let directory = tempfile::tempdir().unwrap();
@@ -356,6 +746,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn desktop_actions_reject_ancestor_substitution_and_special_files() {
         let directory = tempfile::tempdir().unwrap();
@@ -375,6 +766,7 @@ mod tests {
         assert!(validate(&[socket_path]).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn optional_integrations_require_an_executable_regular_file() {
         let directory = tempfile::tempdir().unwrap();
@@ -387,6 +779,7 @@ mod tests {
         assert!(!installed_executable(directory.path()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn desktop_child_environment_is_explicit_and_excludes_loader_overrides() {
         let command = host_command(Path::new("/usr/bin/bluetooth-sendto"));
@@ -422,6 +815,7 @@ mod tests {
         let original = folder.join("report.txt");
         std::fs::write(&original, b"Bluetooth folder source").unwrap();
         let private = private_share_directory().unwrap();
+        #[cfg(unix)]
         assert_eq!(
             std::fs::metadata(private.path())
                 .unwrap()
@@ -434,6 +828,7 @@ mod tests {
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].parent(), Some(private.path()));
         assert_eq!(outputs[0].extension(), Some(std::ffi::OsStr::new("zip")));
+        #[cfg(unix)]
         assert_eq!(
             std::fs::metadata(&outputs[0]).unwrap().permissions().mode() & 0o777,
             0o600
@@ -463,6 +858,7 @@ mod tests {
         assert_eq!(std::fs::read(original).unwrap(), b"Bluetooth folder source");
     }
 
+    #[cfg(unix)]
     #[test]
     fn folder_share_rejects_links_without_modifying_any_source() {
         let source = tempfile::tempdir().unwrap();
@@ -475,5 +871,25 @@ mod tests {
         assert!(prepare_share(&[folder], private.path()).is_err());
         assert_eq!(std::fs::read(outside).unwrap(), b"private source");
         assert_eq!(std::fs::read_dir(private.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn windows_terminal_arguments_open_the_folder_without_unsupported_switches() {
+        let folder = Path::new("folder");
+        assert_eq!(
+            windows_terminal_arguments(Path::new("wt.exe"), folder),
+            [
+                std::ffi::OsString::from("-d"),
+                std::ffi::OsString::from("folder")
+            ]
+        );
+        assert_eq!(
+            windows_terminal_arguments(Path::new("PowerShell.exe"), folder),
+            [
+                std::ffi::OsString::from("-NoExit"),
+                std::ffi::OsString::from("-NoProfile")
+            ]
+        );
+        assert!(windows_terminal_arguments(Path::new("cmd.exe"), folder).is_empty());
     }
 }
