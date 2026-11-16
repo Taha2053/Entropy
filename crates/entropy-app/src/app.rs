@@ -2459,54 +2459,73 @@ pub(crate) fn engine_install_root() -> Result<PathBuf, String> {
 // ── Theme application ──────────────────────────────────────
 
 pub(crate) fn apply_theme(settings: &Settings) {
-    let style_manager = adw::StyleManager::default();
-    match settings.theme {
-        ThemeMode::Light => style_manager.set_color_scheme(adw::ColorScheme::ForceLight),
-        ThemeMode::Dark => style_manager.set_color_scheme(adw::ColorScheme::ForceDark),
-        ThemeMode::System => style_manager.set_color_scheme(adw::ColorScheme::Default),
-    }
-
-    thread_local! {
-        static DYNAMIC_PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
-    }
-
-    DYNAMIC_PROVIDER.with(|cell| {
-        let mut opt = cell.borrow_mut();
-        match settings.theme {
-            ThemeMode::Light | ThemeMode::Dark => {
-                let accent_hex = format!(
-                    "#{:02x}{:02x}{:02x}",
-                    settings.accent_color.r, settings.accent_color.g, settings.accent_color.b
-                );
-                let text_hex = format!(
-                    "#{:02x}{:02x}{:02x}",
-                    settings.text_color.r, settings.text_color.g, settings.text_color.b
-                );
-                let css = format!(
-                    "@define-color accent_color {accent_hex};\n\
-                     @define-color accent_bg_color {accent_hex};\n\
-                     @define-color window_fg_color {text_hex};\n"
-                );
-                let provider = opt.get_or_insert_with(gtk::CssProvider::new);
-                provider.load_from_string(&css);
-
-                if let Some(display) = gtk::gdk::Display::default() {
-                    gtk::style_context_add_provider_for_display(
-                        &display,
-                        provider,
-                        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
-                    );
-                }
-            }
-            ThemeMode::System => {
-                if let Some(provider) = opt.as_ref() {
-                    provider.load_from_string("");
-                }
-            }
-        }
-    });
+    apply_appearance(
+        settings.theme,
+        Some(&settings.accent_color),
+        Some(&settings.text_color),
+    );
     if let Some(gtk_settings) = gtk::Settings::default() {
         gtk_settings.set_gtk_enable_animations(settings.animations_enabled);
+    }
+}
+
+/// Apply theme mode and custom colours through one display-wide provider.
+///
+/// Saved settings and the live Settings preview share this provider, so a
+/// preview can never be overridden by stale saved colours. The colour CSS is
+/// loaded before the colour scheme changes: each switch restyles once, with
+/// the final colours, instead of flashing the old colours on the new scheme.
+pub(crate) fn apply_appearance(
+    theme: ThemeMode,
+    accent: Option<&entropy_core::config::HexColor>,
+    text: Option<&entropy_core::config::HexColor>,
+) {
+    thread_local! {
+        static PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
+    }
+    let css = match (theme, accent, text) {
+        (ThemeMode::Light | ThemeMode::Dark, Some(accent), Some(text)) => {
+            let accent = accent.to_string();
+            let text = text.to_string();
+            // The text colour drives every foreground libadwaita derives
+            // surfaces from, not only plain windows.
+            format!(
+                "@define-color accent_color {accent};\n\
+                 @define-color accent_bg_color {accent};\n\
+                 @define-color window_fg_color {text};\n\
+                 @define-color view_fg_color {text};\n\
+                 @define-color card_fg_color {text};\n\
+                 @define-color headerbar_fg_color {text};\n\
+                 @define-color popover_fg_color {text};\n\
+                 @define-color dialog_fg_color {text};\n\
+                 @define-color sidebar_fg_color {text};\n"
+            )
+        }
+        _ => String::new(),
+    };
+    PROVIDER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let provider = slot.get_or_insert_with(|| {
+            let provider = gtk::CssProvider::new();
+            if let Some(display) = gtk::gdk::Display::default() {
+                gtk::style_context_add_provider_for_display(
+                    &display,
+                    &provider,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+                );
+            }
+            provider
+        });
+        provider.load_from_string(&css);
+    });
+    let scheme = match theme {
+        ThemeMode::Light => adw::ColorScheme::ForceLight,
+        ThemeMode::Dark => adw::ColorScheme::ForceDark,
+        ThemeMode::System => adw::ColorScheme::Default,
+    };
+    let style_manager = adw::StyleManager::default();
+    if style_manager.color_scheme() != scheme {
+        style_manager.set_color_scheme(scheme);
     }
 }
 
