@@ -451,25 +451,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::thread::sleep(Duration::from_millis(20));
 
     // Send XdndPosition
-    let pos_msg = ClientMessageEvent::new(
-        32,
-        target_window,
-        atoms.xdnd_position,
-        [
-            source_window,
-            0,
-            (((pos_x as u32) << 16) | ((pos_y as u32) & 0xffff)),
-            // Real sources send server time; CURRENT_TIME is rejected as stale.
-            std::fs::read_to_string("/proc/uptime")
-                .ok()
-                .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
-                .map_or(1, |secs| (secs * 1000.0) as u32),
-            atoms.xdnd_action_copy,
-        ],
-    );
-    conn.send_event(false, target_window, EventMask::NO_EVENT, pos_msg)?
-        .check()?;
-    conn.flush()?;
+    let send_position = || -> Result<(), Box<dyn std::error::Error>> {
+        let pos_msg = ClientMessageEvent::new(
+            32,
+            target_window,
+            atoms.xdnd_position,
+            [
+                source_window,
+                0,
+                (((pos_x as u32) << 16) | ((pos_y as u32) & 0xffff)),
+                // Real sources send server time; CURRENT_TIME is rejected as stale.
+                std::fs::read_to_string("/proc/uptime")
+                    .ok()
+                    .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+                    .map_or(1, |secs| (secs * 1000.0) as u32),
+                atoms.xdnd_action_copy,
+            ],
+        );
+        conn.send_event(false, target_window, EventMask::NO_EVENT, pos_msg)?
+            .check()?;
+        conn.flush()?;
+        Ok(())
+    };
+    send_position()?;
+    let mut last_position_sent = Instant::now();
 
     // 8. Event loop: handle SelectionRequest, XdndStatus, and perform action
     let mut status_received = false;
@@ -539,8 +544,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             status_action = Some(format!("Atom({})", data[4]));
                         }
 
-                        // Status received: now dispatch configured action
-                        if !action_sent {
+                        // Real sources (Qt, GTK) drop only on an accepting status and
+                        // keep re-sending Position while the target has not accepted.
+                        // Leave/Escape/Stay act on the first status as before.
+                        let drop_ready = config.action != ActionType::Drop || status_accepted;
+                        if !action_sent && drop_ready {
                             action_sent = true;
                             match config.action {
                                 ActionType::Drop => {
@@ -656,6 +664,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
 
+        if !action_sent
+            && config.action == ActionType::Drop
+            && last_position_sent.elapsed() >= Duration::from_millis(100)
+        {
+            send_position()?;
+            last_position_sent = Instant::now();
+        }
         std::thread::sleep(Duration::from_millis(15));
     }
 

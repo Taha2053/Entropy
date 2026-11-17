@@ -30,7 +30,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use adw::prelude::*;
-use gtk::{gdk, gio};
+use gtk::{gdk, gio, glib};
 
 use crate::desktop_trigger::window::{self, ScreenEdge};
 
@@ -88,8 +88,9 @@ pub(crate) fn show(paths: &[PathBuf]) -> Result<(), String> {
             update_header(state);
             install_drag_all(state);
             state.window.present();
+            window::raise_shelf(&state.window, SHELF_TITLE);
         } else {
-            let state = build_shelf(&paths);
+            let state = build_shelf(&paths, window::pointer_position());
             state.window.present();
             *opt = Some(state);
         }
@@ -97,9 +98,15 @@ pub(crate) fn show(paths: &[PathBuf]) -> Result<(), String> {
     })
 }
 
+/// The live shelf window, for isolated-display smoke tests.
+#[cfg(all(test, unix))]
+pub(crate) fn window() -> Option<gtk::Window> {
+    SHELF.with(|cell| cell.borrow().as_ref().map(|state| state.window.clone()))
+}
+
 // ── Window construction ────────────────────────────────────
 
-fn build_shelf(initial_paths: &[PathBuf]) -> ShelfState {
+fn build_shelf(initial_paths: &[PathBuf], anchor: Option<(i32, i32)>) -> ShelfState {
     // ── Window ──────────────────────────────────────────
     let window = gtk::Window::builder()
         .title(SHELF_TITLE)
@@ -116,8 +123,9 @@ fn build_shelf(initial_paths: &[PathBuf]) -> ShelfState {
         window.set_application(Some(&application));
     }
 
-    // Utility type hint — stays above main windows, no taskbar entry.
-    window::mark_shelf_window(&window, SHELF_TITLE);
+    // Utility window: above other windows on every desktop, centred on the
+    // pointer (where the wheel was) once it maps.
+    window::mark_shelf_window(&window, SHELF_TITLE, anchor);
 
     // ── Header bar ──────────────────────────────────────
     let header = gtk::HeaderBar::new();
@@ -249,11 +257,15 @@ fn build_shelf(initial_paths: &[PathBuf]) -> ShelfState {
         });
     }
 
-    // ── Cleanup on destroy ──────────────────────────────
-    window.connect_destroy(|_| {
+    // ── Cleanup on close ────────────────────────────────
+    // The window is destroyed after this handler, but the state keeps its own
+    // reference to it, so the `destroy` signal would never fire and the next
+    // `show` would present a destroyed window (nothing appears).
+    window.connect_close_request(|_| {
         SHELF.with(|cell| {
             cell.borrow_mut().take();
         });
+        glib::Propagation::Proceed
     });
 
     state
@@ -753,8 +765,8 @@ mod tests {
         });
         main_loop.run();
 
-        // Cleanup: destroy the window to reset the thread-local.
+        // Cleanup: close the window like the user does to reset the thread-local.
         let window = SHELF.with(|cell| cell.borrow().as_ref().unwrap().window.clone());
-        window.destroy();
+        window.close();
     }
 }
