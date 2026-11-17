@@ -72,7 +72,7 @@ fn scaled_root_to_local(
 /// Shift `(x, y)` of a `w`x`h` rectangle so it lies inside `area`
 /// (`left, top, right, bottom`); a rectangle larger than the area is aligned to
 /// the area's top-left corner.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, unix))]
 fn clamp_into_area(
     (x, y, w, h): PhysicalGeometry,
     (left, top, right, bottom): (i32, i32, i32, i32),
@@ -84,6 +84,42 @@ fn clamp_into_area(
         .saturating_sub(h.min(i32::MAX as u32) as i32)
         .max(top);
     (x.clamp(left, max_x), y.clamp(top, max_y))
+}
+
+/// Overlap of two `(left, top, right, bottom)` areas, if they intersect.
+#[cfg(unix)]
+fn intersect_areas(
+    (left_a, top_a, right_a, bottom_a): (i32, i32, i32, i32),
+    (left_b, top_b, right_b, bottom_b): (i32, i32, i32, i32),
+) -> Option<(i32, i32, i32, i32)> {
+    let area = (
+        left_a.max(left_b),
+        top_a.max(top_b),
+        right_a.min(right_b),
+        bottom_a.min(bottom_b),
+    );
+    (area.0 < area.2 && area.1 < area.3).then_some(area)
+}
+
+/// Native window origin that centres the `visible` shelf (physical size,
+/// excluding the client-side `inset` shadow) on `anchor`, kept inside `area`.
+#[cfg(unix)]
+fn shelf_origin(
+    anchor: (i32, i32),
+    visible: (i32, i32),
+    inset: (i32, i32),
+    area: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let (x, y) = clamp_into_area(
+        (
+            anchor.0 - visible.0 / 2,
+            anchor.1 - visible.1 / 2,
+            visible.0.max(1) as u32,
+            visible.1.max(1) as u32,
+        ),
+        area,
+    );
+    (x - inset.0, y - inset.1)
 }
 
 /// Window origin pinning a `size` window to `edge` of `area`, vertically
@@ -119,9 +155,7 @@ mod unix_impl {
     use super::{PhysicalGeometry, ScreenEdge};
     use crate::desktop_trigger::state_machine::Point;
     use crate::desktop_trigger::trigger::{overlay_physical_geometry, root_to_widget_local};
-    use crate::desktop_trigger::x11::{
-        DesktopSessionType, X11Client, X11Error, detect_session_type,
-    };
+    use crate::desktop_trigger::x11::{DesktopSessionType, X11Client, detect_session_type};
 
     /// Whether global (system-wide) pointer/modifier triggers can run here.
     // Shared platform API: Linux daemon checks the session type directly.
@@ -326,86 +360,122 @@ mod unix_impl {
             .map_err(|e| e.to_string())
     }
 
-    /// Make `window` a utility window: above main windows, no taskbar/pager
-    /// entry. GTK 4 does not expose `set_type_hint`, so on X11 the properties
-    /// are set after realisation; on Wayland the compositor decides stacking.
-    pub fn mark_shelf_window(window: &impl IsA<gtk::Window>, title: &'static str) {
-        if !is_x11_session() {
-            return;
+    /// Rect `(left, top, right, bottom)` in physical pixels of the monitor
+    /// containing `point`.
+    fn monitor_rect_at(point: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
+        let monitors = gdk::Display::default()?.monitors();
+        (0..monitors.n_items())
+            .filter_map(|index| monitors.item(index)?.downcast::<gdk::Monitor>().ok())
+            .find_map(|monitor| {
+                let scale = monitor.scale_factor().max(1);
+                let geometry = monitor.geometry();
+                let rect = (
+                    geometry.x() * scale,
+                    geometry.y() * scale,
+                    (geometry.x() + geometry.width()) * scale,
+                    (geometry.y() + geometry.height()) * scale,
+                );
+                (point.0 >= rect.0 && point.0 < rect.2 && point.1 >= rect.1 && point.1 < rect.3)
+                    .then_some(rect)
+            })
+    }
+
+    /// Area the shelf may occupy around `anchor`: the pointer's monitor minus
+    /// the panels the window manager reserves.
+    fn shelf_area(client: &X11Client, anchor: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
+        match (monitor_rect_at(anchor), client.work_area()) {
+            (Some(monitor), Some(work)) => {
+                Some(super::intersect_areas(monitor, work).unwrap_or(monitor))
+            }
+            (monitor, work) => monitor.or(work),
         }
-        // After the surface is realised, apply the X11 property.
-        window.as_ref().connect_realize(move |_| {
-            let Ok(x11) = X11Client::connect() else {
-                return;
+    }
+
+    /// Pin the mapped shelf above other windows on every desktop and, when
+    /// `anchor` is given, centre it there inside the monitor work area. Errs
+    /// until the window manager has listed and sized the window.
+    fn pin_shelf(
+        client: &X11Client,
+        window: &gtk::Window,
+        title: &str,
+        anchor: Option<(i32, i32)>,
+    ) -> Result<(), String> {
+        let xid = client
+            .find_window_by_pid_and_title(Some(std::process::id()), title)
+            .map_err(|e| e.to_string())?
+            .ok_or("Shelf window is not mapped yet")?;
+        client.pin_utility_window(xid).map_err(|e| e.to_string())?;
+        let Some(anchor) = anchor else {
+            return Ok(());
+        };
+        let scale = window.scale_factor().max(1);
+        let visible = (window.width() * scale, window.height() * scale);
+        if visible.0 <= 0 || visible.1 <= 0 {
+            return Err("Shelf window has no size yet".into());
+        }
+        let Some(area) = shelf_area(client, anchor) else {
+            return Ok(());
+        };
+        // The client-side shadow surrounds the visible shelf.
+        let (shadow_x, shadow_y) = window.surface_transform();
+        let inset = (
+            (shadow_x * f64::from(scale)).round() as i32,
+            (shadow_y * f64::from(scale)).round() as i32,
+        );
+        let (x, y) = super::shelf_origin(anchor, visible, inset, area);
+        client.move_window(xid, x, y).map_err(|e| e.to_string())
+    }
+
+    /// Retry [`pin_shelf`] until the window manager lists the window (a few
+    /// milliseconds after the map) or two seconds have passed.
+    fn settle_shelf(window: &gtk::Window, title: &'static str, anchor: Option<(i32, i32)>) {
+        let Ok(client) = X11Client::connect() else {
+            return;
+        };
+        let window = window.downgrade();
+        let attempts = Cell::new(0_u32);
+        glib::timeout_add_local(Duration::from_millis(20), move || {
+            let Some(window) = window.upgrade() else {
+                return glib::ControlFlow::Break;
             };
-            let Ok(Some(xid)) = x11.find_window_by_pid_and_title(Some(std::process::id()), title)
-            else {
-                // Window not yet in client list; try after a short delay.
-                let x11_retry = move || -> glib::ControlFlow {
-                    let Ok(x11) = X11Client::connect() else {
-                        return glib::ControlFlow::Break;
-                    };
-                    if let Ok(Some(xid)) =
-                        x11.find_window_by_pid_and_title(Some(std::process::id()), title)
-                    {
-                        let _ = set_utility_type(&x11, xid);
+            match pin_shelf(&client, &window, title, anchor) {
+                Ok(()) => glib::ControlFlow::Break,
+                Err(error) => {
+                    attempts.set(attempts.get() + 1);
+                    if attempts.get() < 100 {
+                        return glib::ControlFlow::Continue;
                     }
+                    eprintln!("[shelf] could not pin the shelf window: {error}");
                     glib::ControlFlow::Break
-                };
-                glib::timeout_add_local_once(Duration::from_millis(50), move || {
-                    x11_retry();
-                });
-                return;
-            };
-            let _ = set_utility_type(&x11, xid);
+                }
+            }
         });
     }
 
-    fn set_utility_type(
-        x11: &X11Client,
-        xid: x11rb::protocol::xproto::Window,
-    ) -> Result<(), X11Error> {
-        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, PropMode};
+    /// Make `window` a utility window: above main windows on every desktop,
+    /// no taskbar/pager entry, centred on the physical `anchor` the first
+    /// time it maps. GTK 4 exposes neither a type hint nor placement, so on X11
+    /// this runs through EWMH once the window is mapped; on Wayland the
+    /// compositor decides stacking and placement.
+    pub fn mark_shelf_window(
+        window: &impl IsA<gtk::Window>,
+        title: &'static str,
+        anchor: Option<(i32, i32)>,
+    ) {
+        if !is_x11_session() {
+            return;
+        }
+        let anchor = Cell::new(anchor);
+        window
+            .as_ref()
+            .connect_map(move |window| settle_shelf(window, title, anchor.take()));
+    }
 
-        // Set _NET_WM_WINDOW_TYPE = UTILITY.
-        let type_atom = x11.atoms().net_wm_window_type;
-        let utility_atom = x11.atoms().net_wm_window_type_utility;
-        let data = utility_atom.to_ne_bytes();
-        x11.connection()
-            .change_property(
-                PropMode::REPLACE,
-                xid,
-                type_atom,
-                u32::from(AtomEnum::ATOM),
-                32,
-                1,
-                &data,
-            )?
-            .check()?;
-
-        // Set _NET_WM_STATE: above + skip_taskbar + skip_pager.
-        let state_atom = x11.atoms().net_wm_state;
-        let above = x11.atoms().net_wm_state_above;
-        let skip_tb = x11.atoms().net_wm_state_skip_taskbar;
-        let skip_pg = x11.atoms().net_wm_state_skip_pager;
-        let state_data: Vec<u8> = [above, skip_tb, skip_pg]
-            .iter()
-            .flat_map(|a| a.to_ne_bytes())
-            .collect();
-        x11.connection()
-            .change_property(
-                PropMode::REPLACE,
-                xid,
-                state_atom,
-                u32::from(AtomEnum::ATOM),
-                32,
-                3,
-                &state_data,
-            )?
-            .check()?;
-
-        x11.connection().flush()?;
-        Ok(())
+    /// Raise an already existing shelf above everything again without moving it.
+    pub fn raise_shelf(window: &impl IsA<gtk::Window>, title: &'static str) {
+        if is_x11_session() {
+            settle_shelf(window.as_ref(), title, None);
+        }
     }
 }
 
@@ -740,9 +810,16 @@ mod windows_impl {
     /// Make `window` a utility window: above main windows with no taskbar
     /// button. The shelf is a drag source and drop target, so it stays
     /// activatable.
-    pub fn mark_shelf_window(window: &impl IsA<gtk::Window>, _title: &'static str) {
+    pub fn mark_shelf_window(
+        window: &impl IsA<gtk::Window>,
+        _title: &'static str,
+        _anchor: Option<(i32, i32)>,
+    ) {
         style_on_realize(window.as_ref(), true);
     }
+
+    /// Windows raises the shelf through `present()`; nothing more is needed.
+    pub fn raise_shelf(_window: &impl IsA<gtk::Window>, _title: &'static str) {}
 }
 
 #[cfg(test)]
@@ -824,5 +901,41 @@ mod tests {
             edge_pinned_origin(ScreenEdge::Left, area, (320, 2000), 0),
             (0, 40)
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shelf_geometry_tests {
+    use super::*;
+
+    #[test]
+    fn shelf_is_centred_on_the_pointer_inside_the_work_area() {
+        let area = (0, 40, 1920, 1080);
+        // Visible 320x200 shelf centred on the pointer; the 61/55 px
+        // client-side shadow sits outside the visible rectangle.
+        assert_eq!(
+            shelf_origin((960, 540), (320, 200), (61, 55), area),
+            (960 - 160 - 61, 540 - 100 - 55)
+        );
+        // Pointer in the top-left corner: the visible shelf stays on screen.
+        assert_eq!(
+            shelf_origin((10, 10), (320, 200), (61, 55), area),
+            (-61, 40 - 55)
+        );
+        // Pointer in the bottom-right corner (under the panel edge).
+        assert_eq!(
+            shelf_origin((1919, 1079), (320, 200), (0, 0), area),
+            (1600, 880)
+        );
+    }
+
+    #[test]
+    fn work_area_is_limited_to_the_pointer_monitor() {
+        let monitor = (1920, 0, 3840, 1080);
+        assert_eq!(
+            intersect_areas(monitor, (0, 0, 3840, 1040)),
+            Some((1920, 0, 3840, 1040))
+        );
+        assert_eq!(intersect_areas(monitor, (0, 0, 1920, 1080)), None);
     }
 }

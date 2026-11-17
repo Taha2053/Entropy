@@ -39,6 +39,7 @@ WHEEL_ICONS: dict[str, str] = {
     "entropy-rename-symbolic.svg": "pencil.svg",
     "entropy-more-symbolic.svg": "more-horizontal.svg",
     "entropy-share-symbolic.svg": "bluetooth.svg",
+    "entropy-share-sheet-symbolic.svg": "share-2.svg",
     "entropy-shelf-symbolic.svg": "panel-right.svg",
     "entropy-terminal-symbolic.svg": "terminal.svg",
 }
@@ -101,6 +102,8 @@ UI_ICONS: dict[str, str] = {
     "entropy-undo-symbolic.svg": "undo-2.svg",
     "entropy-rotate-left-symbolic.svg": "rotate-ccw.svg",
     "entropy-link-symbolic.svg": "link.svg",
+    "entropy-folder-symbolic.svg": "folder.svg",
+    "entropy-file-symbolic.svg": "file.svg",
     "entropy-redo-symbolic.svg": "redo-2.svg",
     "entropy-trash-symbolic.svg": "trash-2.svg",
     "entropy-export-symbolic.svg": "download.svg",

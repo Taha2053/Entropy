@@ -197,9 +197,12 @@
     background: alpha(@window_bg_color, 0.92);
 }
 
+/* The overlay window is transparent: keep the chip's opaque surface and
+   layer the accent tint on top, or the desktop shows through dark. */
 .wheel-category-unit.active {
     border-color: alpha(@accent_color, 0.55);
-    background: alpha(@accent_bg_color, 0.14);
+    background-color: alpha(@window_bg_color, 0.92);
+    background-image: linear-gradient(alpha(@accent_bg_color, 0.14), alpha(@accent_bg_color, 0.14));
 }
 
 .wheel-keycap {
@@ -391,4 +394,25 @@ window.entropy-overlay-window.background,
 .onboarding-card-title {
     font-weight: 600;
     font-size: 13px;
+}
+
+/* -- Floating shelf ---------------------------------------------------- */
+
+.shelf-item-tile {
+    border-radius: 8px;
+    background: alpha(@accent_bg_color, 0.12);
+    color: @accent_color;
+}
+
+.shelf-item-tile.thumbnail {
+    background: alpha(@window_fg_color, 0.06);
+}
+
+.shelf-item-name {
+    font-weight: 600;
+}
+
+.shelf-item-detail {
+    font-size: 11px;
+    color: alpha(@window_fg_color, 0.6);
 }

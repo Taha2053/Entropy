@@ -39,6 +39,25 @@ fn main() {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "release".to_string());
     println!("cargo:rustc-env=ENTROPY_BUILD_COMMIT={}", git_commit);
+    // Re-stamp the commit whenever HEAD moves (checkout, commit, merge).
+    let git_dir = Command::new("git")
+        .args(["rev-parse", "--absolute-git-dir"])
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|path| path.is_dir());
+    if let Some(git_dir) = git_dir {
+        println!("cargo:rerun-if-changed={}", git_dir.join("HEAD").display());
+        println!(
+            "cargo:rerun-if-changed={}",
+            git_dir.join("refs/heads").display()
+        );
+        println!(
+            "cargo:rerun-if-changed={}",
+            git_dir.join("packed-refs").display()
+        );
+    }
     let status = Command::new("glib-compile-resources")
         .arg("--target")
         .arg(&target)

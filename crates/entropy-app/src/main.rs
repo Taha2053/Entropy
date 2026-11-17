@@ -9,6 +9,8 @@ mod file_actions;
 mod floating_shelf;
 mod image_editor;
 mod metadata_editor;
+#[cfg(any(windows, test))]
+mod obex;
 mod operation_dialog;
 mod overlay;
 mod pdf_organizer;

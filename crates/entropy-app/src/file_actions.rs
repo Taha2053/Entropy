@@ -379,7 +379,7 @@ pub(crate) fn terminal(paths: &[PathBuf]) -> Result<(), String> {
 
 #[cfg(unix)]
 pub(crate) fn share_available() -> bool {
-    installed_executable(Path::new("/usr/bin/bluetooth-sendto"))
+    bluetooth_sender().is_some()
 }
 
 /// The Windows share sheet (Nearby Sharing, Bluetooth, Mail, ...) ships with
@@ -395,9 +395,7 @@ pub(crate) fn share(
 ) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, String> {
     validate(paths)?;
     if !share_available() {
-        return Err(
-            "Bluetooth sharing requires the desktop bluetooth-sendto recipient picker".into(),
-        );
+        return Err("Bluetooth sharing needs BlueDevil (KDE) or GNOME Bluetooth".into());
     }
     static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if ACTIVE.swap(true, std::sync::atomic::Ordering::AcqRel) {
@@ -415,19 +413,62 @@ pub(crate) fn share(
 
 #[cfg(unix)]
 fn share_blocking(paths: &[PathBuf]) -> Result<(), String> {
+    let sender = bluetooth_sender().ok_or("No Bluetooth file sender is installed")?;
     let temporary = private_share_directory()?;
     let files = prepare_share(paths, temporary.path())?;
     validate(&files)?;
-    let mut command = host_command(Path::new("/usr/bin/bluetooth-sendto"));
-    command.args(&files);
+    let mut command = host_command(Path::new(sender.executable));
+    for file in &files {
+        if let Some(flag) = sender.file_flag {
+            command.arg(flag);
+        }
+        command.arg(file);
+    }
     let status = command.status().map_err(|e| e.to_string())?;
     // Keep the private archive alive until the recipient picker/transfer exits.
     drop(temporary);
     if status.success() {
         Ok(())
     } else {
-        Err(format!("Bluetooth sharing ended with {status}"))
+        Err(format!(
+            "The Bluetooth sender closed without sending ({status}). Check that Bluetooth is on and the receiving device is paired."
+        ))
     }
+}
+
+/// A desktop Bluetooth sender that shows its own device picker.
+#[cfg(unix)]
+struct BluetoothSender {
+    executable: &'static str,
+    /// Flag placed before every file, if the tool needs one.
+    file_flag: Option<&'static str>,
+}
+
+/// KDE's BlueDevil wizard on Plasma (GNOME's picker exits immediately there),
+/// GNOME's `bluetooth-sendto` elsewhere, falling back to whichever exists.
+#[cfg(unix)]
+fn bluetooth_sender() -> Option<BluetoothSender> {
+    const BLUEDEVIL: BluetoothSender = BluetoothSender {
+        executable: "/usr/bin/bluedevil-sendfile",
+        file_flag: Some("--files"),
+    };
+    const GNOME: BluetoothSender = BluetoothSender {
+        executable: "/usr/bin/bluetooth-sendto",
+        file_flag: None,
+    };
+    let kde = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
+        desktop
+            .split(':')
+            .any(|part| part.eq_ignore_ascii_case("KDE"))
+    });
+    let order = if kde {
+        [BLUEDEVIL, GNOME]
+    } else {
+        [GNOME, BLUEDEVIL]
+    };
+    order
+        .into_iter()
+        .find(|sender| installed_executable(Path::new(sender.executable)))
 }
 
 /// Private ZIP staging for the share currently open in the Windows share
@@ -448,6 +489,19 @@ fn replace_share_staging(staging: Option<tempfile::TempDir>) {
 #[cfg(windows)]
 pub(crate) fn release_share_staging() {
     replace_share_staging(None);
+}
+
+/// Direct OBEX Object Push to a paired phone (Windows only).
+#[cfg(windows)]
+#[path = "bluetooth_windows.rs"]
+mod windows_bluetooth;
+#[cfg(windows)]
+pub(crate) use windows_bluetooth::{BluetoothEvent, cancel_bluetooth_send, send_bluetooth};
+
+/// Whether the Send via Bluetooth wedge exists on this platform. On Linux
+/// Share already is a Bluetooth sender, so a second wedge would duplicate it.
+pub(crate) fn bluetooth_send_available() -> bool {
+    cfg!(windows)
 }
 
 /// Hands the selection to the Windows share sheet, anchored to an Entropy
@@ -555,10 +609,10 @@ mod windows_share {
     // `StorageFile` is marked agile, which permits use from any apartment.
     unsafe impl Send for StorageItems {}
 
-    struct ComApartment(bool);
+    pub(super) struct ComApartment(bool);
 
     impl ComApartment {
-        fn enter() -> Self {
+        pub(super) fn enter() -> Self {
             // SAFETY: balanced by `CoUninitialize` in `Drop` when this succeeded.
             // A thread already in another apartment mode is left as it is.
             Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())

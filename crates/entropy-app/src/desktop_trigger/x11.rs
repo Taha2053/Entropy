@@ -178,6 +178,10 @@ pub struct X11Atoms {
     pub net_wm_state_above: Atom,
     pub net_wm_state_skip_taskbar: Atom,
     pub net_wm_state_skip_pager: Atom,
+    pub net_wm_state_sticky: Atom,
+    pub net_wm_desktop: Atom,
+    pub net_workarea: Atom,
+    pub net_current_desktop: Atom,
     pub net_wm_window_type: Atom,
     pub net_wm_window_type_popup_menu: Atom,
     pub net_wm_window_type_utility: Atom,
@@ -195,6 +199,10 @@ impl X11Atoms {
         let net_wm_state_above = conn.intern_atom(false, b"_NET_WM_STATE_ABOVE")?;
         let net_wm_state_skip_taskbar = conn.intern_atom(false, b"_NET_WM_STATE_SKIP_TASKBAR")?;
         let net_wm_state_skip_pager = conn.intern_atom(false, b"_NET_WM_STATE_SKIP_PAGER")?;
+        let net_wm_state_sticky = conn.intern_atom(false, b"_NET_WM_STATE_STICKY")?;
+        let net_wm_desktop = conn.intern_atom(false, b"_NET_WM_DESKTOP")?;
+        let net_workarea = conn.intern_atom(false, b"_NET_WORKAREA")?;
+        let net_current_desktop = conn.intern_atom(false, b"_NET_CURRENT_DESKTOP")?;
         let net_wm_window_type = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE")?;
         let net_wm_window_type_popup_menu =
             conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_POPUP_MENU")?;
@@ -210,6 +218,10 @@ impl X11Atoms {
             net_wm_state_above: net_wm_state_above.reply()?.atom,
             net_wm_state_skip_taskbar: net_wm_state_skip_taskbar.reply()?.atom,
             net_wm_state_skip_pager: net_wm_state_skip_pager.reply()?.atom,
+            net_wm_state_sticky: net_wm_state_sticky.reply()?.atom,
+            net_wm_desktop: net_wm_desktop.reply()?.atom,
+            net_workarea: net_workarea.reply()?.atom,
+            net_current_desktop: net_current_desktop.reply()?.atom,
             net_wm_window_type: net_wm_window_type.reply()?.atom,
             net_wm_window_type_popup_menu: net_wm_window_type_popup_menu.reply()?.atom,
             net_wm_window_type_utility: net_wm_window_type_utility.reply()?.atom,
@@ -446,11 +458,6 @@ impl X11Client {
     /// Screen index.
     pub fn screen_num(&self) -> usize {
         self.screen_num
-    }
-
-    /// Interned atoms.
-    pub fn atoms(&self) -> &X11Atoms {
-        &self.atoms
     }
 
     /// Fast round-trip snapshot of root pointer coordinates, modifiers, buttons,
@@ -824,6 +831,93 @@ impl X11Client {
             .translate_coordinates(window, self.root, 0, 0)?
             .reply()?;
         Ok(Point::new(i32::from(reply.dst_x), i32::from(reply.dst_y)))
+    }
+
+    /// Moves a window without resizing it.
+    pub fn move_window(&self, window: Window, x: i32, y: i32) -> Result<(), X11Error> {
+        self.conn
+            .configure_window(window, &ConfigureWindowAux::new().x(x).y(y))?
+            .check()?;
+        self.conn.flush()?;
+        Ok(())
+    }
+
+    /// Work area `(left, top, right, bottom)` of the current virtual desktop
+    /// (EWMH `_NET_WORKAREA`: the screen minus panels), if the window manager
+    /// publishes it.
+    pub fn work_area(&self) -> Option<(i32, i32, i32, i32)> {
+        let read_cardinals = |atom: Atom, length: u32| -> Option<Vec<u32>> {
+            let reply = self
+                .conn
+                .get_property(false, self.root, atom, AtomEnum::CARDINAL, 0, length)
+                .ok()?
+                .reply()
+                .ok()?;
+            if reply.format != 32 {
+                return None;
+            }
+            Some(reply.value32()?.collect())
+        };
+        let desktop = read_cardinals(self.atoms.net_current_desktop, 1)
+            .and_then(|values| values.first().copied())
+            .unwrap_or(0) as usize;
+        let areas = read_cardinals(self.atoms.net_workarea, 4096)?;
+        let area = areas.chunks_exact(4).nth(desktop)?;
+        let (x, y) = (area[0] as i32, area[1] as i32);
+        let right = x.checked_add(i32::try_from(area[2]).ok()?)?;
+        let bottom = y.checked_add(i32::try_from(area[3]).ok()?)?;
+        (right > x && bottom > y).then_some((x, y, right, bottom))
+    }
+
+    /// Keeps a utility window (the floating shelf) visible: above every other
+    /// window, on every virtual desktop, without taskbar or pager entries, and
+    /// raised. Mapped windows only honour EWMH ClientMessages (not state
+    /// properties), and the window is never activated so the file manager
+    /// keeps keyboard focus.
+    pub fn pin_utility_window(&self, window: Window) -> Result<(), X11Error> {
+        change_property_u32(
+            &self.conn,
+            PropMode::REPLACE,
+            window,
+            self.atoms.net_wm_window_type,
+            u32::from(AtomEnum::ATOM),
+            &[self.atoms.net_wm_window_type_utility],
+        )?;
+        self.send_net_wm_state_message(
+            window,
+            1,
+            self.atoms.net_wm_state_above,
+            self.atoms.net_wm_state_sticky,
+        )?;
+        self.send_net_wm_state_message(
+            window,
+            1,
+            self.atoms.net_wm_state_skip_taskbar,
+            self.atoms.net_wm_state_skip_pager,
+        )?;
+        // `_NET_WM_DESKTOP` 0xFFFFFFFF: all desktops.
+        let on_all_desktops = ClientMessageEvent::new(
+            32,
+            window,
+            self.atoms.net_wm_desktop,
+            [0xFFFF_FFFF, 1, 0, 0, 0],
+        );
+        self.conn
+            .send_event(
+                false,
+                self.root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                on_all_desktops,
+            )?
+            .check()?;
+        self.conn
+            .configure_window(
+                window,
+                &ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE),
+            )?
+            .check()?;
+        self.conn.flush()?;
+        Ok(())
     }
 
     /// Helper to send `_NET_WM_STATE` ClientMessage to root.

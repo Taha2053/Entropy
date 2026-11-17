@@ -45,6 +45,8 @@ pub struct JobView {
 pub struct StatusState {
     pub jobs: Vec<JobView>,
     pub fatal_error: Option<String>,
+    /// Bumped on every new fatal error, so repeats of one message still count.
+    pub fatal_generation: u64,
     pub info_message: Option<String>,
 }
 
@@ -112,6 +114,7 @@ impl StatusModel {
                     }
                 }
                 state.fatal_error = Some(message);
+                state.fatal_generation = state.fatal_generation.wrapping_add(1);
             }
         }
         drop(state);
@@ -133,7 +136,10 @@ impl StatusModel {
     }
 
     pub fn set_fatal(&self, message: impl Into<String>) {
-        self.state.borrow_mut().fatal_error = Some(message.into());
+        let mut state = self.state.borrow_mut();
+        state.fatal_error = Some(message.into());
+        state.fatal_generation = state.fatal_generation.wrapping_add(1);
+        drop(state);
         self.notify();
     }
     pub fn set_info(&self, message: impl Into<String>) {
@@ -382,7 +388,10 @@ pub fn build_app() -> adw::Application {
             }
         });
         #[cfg(windows)]
-        crate::file_actions::release_share_staging();
+        {
+            crate::file_actions::cancel_bluetooth_send();
+            crate::file_actions::release_share_staging();
+        }
     });
 
     app
@@ -614,6 +623,7 @@ thread_local! {
 
 struct DaemonHolder {
     _hold_guard: gio::ApplicationHoldGuard,
+    _error_notifier: StatusListener,
     handle: Option<crate::desktop_trigger::daemon::TriggerDaemonHandle>,
     overlay: Rc<crate::overlay::OverlaySession>,
     settings: Rc<RefCell<Settings>>,
@@ -695,7 +705,7 @@ fn ensure_daemon_running(app: &adw::Application) {
                 processing,
                 overlay_session.status(),
                 processing_poll_active,
-                notifications,
+                notifications.clone(),
             );
         }
 
@@ -704,8 +714,21 @@ fn ensure_daemon_running(app: &adw::Application) {
             settings.clone(),
         );
 
+        // Daemon actions have no window to show errors in: surface each new
+        // fatal status (e.g. a failed Bluetooth share) as a notification.
+        let seen = Cell::new(overlay_session.status().snapshot().fatal_generation);
+        let error_notifier = overlay_session.status().connect_changed(move |state| {
+            if state.fatal_generation != seen.get() {
+                seen.set(state.fatal_generation);
+                if let Some(message) = &state.fatal_error {
+                    notifications.notify_error(message);
+                }
+            }
+        });
+
         *holder = Some(DaemonHolder {
             _hold_guard: hold_guard,
+            _error_notifier: error_notifier,
             handle,
             overlay: overlay_session,
             settings,
@@ -1884,6 +1907,10 @@ pub(crate) fn execute_file_action(
     status: &StatusModel,
     settings: &Settings,
 ) -> bool {
+    #[cfg(windows)]
+    if action == FileManagementAction::SendBluetooth {
+        return start_bluetooth_send(paths, status, settings.notifications_enabled);
+    }
     if action == FileManagementAction::Share {
         match crate::file_actions::share(paths) {
             Err(error) => {
@@ -1963,6 +1990,70 @@ pub(crate) fn execute_file_action(
         return false;
     }
     enqueue_file_action(action, paths, status, Path::new(&settings.output_directory))
+}
+
+/// Opens the Bluetooth device picker and follows the transfer on the UI
+/// thread: progress goes to the status line, the outcome to a tray
+/// notification (when notifications are on) or, for a failure, a fatal status
+/// that the daemon surfaces as its own notification.
+#[cfg(windows)]
+fn start_bluetooth_send(paths: &[PathBuf], status: &StatusModel, notify: bool) -> bool {
+    use crate::file_actions::BluetoothEvent;
+    let receiver = match crate::file_actions::send_bluetooth(paths) {
+        Ok(receiver) => receiver,
+        Err(error) => {
+            status.set_fatal(error);
+            return false;
+        }
+    };
+    status.set_info("Choose a phone to send to");
+    let status = status.clone();
+    let hold = gio::Application::default().map(|application| application.hold());
+    glib::timeout_add_local(Duration::from_millis(100), move || {
+        let _keep_application_alive = &hold;
+        loop {
+            match receiver.try_recv() {
+                Ok(BluetoothEvent::Connecting { device }) => {
+                    status.set_info(format!("Connecting to {device}"));
+                }
+                Ok(BluetoothEvent::Progress {
+                    device,
+                    file,
+                    file_index,
+                    file_count,
+                    percent,
+                }) => status.set_info(if file_count > 1 {
+                    format!(
+                        "Sending {file} ({} of {file_count}) to {device}: {percent}%",
+                        file_index + 1
+                    )
+                } else {
+                    format!("Sending {file} to {device}: {percent}%")
+                }),
+                Ok(BluetoothEvent::Dismissed) => {
+                    status.set_info("Bluetooth send cancelled");
+                    return glib::ControlFlow::Break;
+                }
+                Ok(BluetoothEvent::Finished(Ok(summary))) => {
+                    status.set_info(summary.clone());
+                    if notify {
+                        crate::tray::notify("Sent over Bluetooth", &summary);
+                    }
+                    return glib::ControlFlow::Break;
+                }
+                Ok(BluetoothEvent::Finished(Err(error))) => {
+                    status.set_fatal(error);
+                    return glib::ControlFlow::Break;
+                }
+                Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    status.set_fatal("Bluetooth send worker stopped");
+                    return glib::ControlFlow::Break;
+                }
+            }
+        }
+    });
+    true
 }
 
 fn enqueue_file_action(
@@ -2459,55 +2550,106 @@ pub(crate) fn engine_install_root() -> Result<PathBuf, String> {
 // ── Theme application ──────────────────────────────────────
 
 pub(crate) fn apply_theme(settings: &Settings) {
-    let style_manager = adw::StyleManager::default();
-    match settings.theme {
-        ThemeMode::Light => style_manager.set_color_scheme(adw::ColorScheme::ForceLight),
-        ThemeMode::Dark => style_manager.set_color_scheme(adw::ColorScheme::ForceDark),
-        ThemeMode::System => style_manager.set_color_scheme(adw::ColorScheme::Default),
-    }
-
-    thread_local! {
-        static DYNAMIC_PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
-    }
-
-    DYNAMIC_PROVIDER.with(|cell| {
-        let mut opt = cell.borrow_mut();
-        match settings.theme {
-            ThemeMode::Light | ThemeMode::Dark => {
-                let accent_hex = format!(
-                    "#{:02x}{:02x}{:02x}",
-                    settings.accent_color.r, settings.accent_color.g, settings.accent_color.b
-                );
-                let text_hex = format!(
-                    "#{:02x}{:02x}{:02x}",
-                    settings.text_color.r, settings.text_color.g, settings.text_color.b
-                );
-                let css = format!(
-                    "@define-color accent_color {accent_hex};\n\
-                     @define-color accent_bg_color {accent_hex};\n\
-                     @define-color window_fg_color {text_hex};\n"
-                );
-                let provider = opt.get_or_insert_with(gtk::CssProvider::new);
-                provider.load_from_string(&css);
-
-                if let Some(display) = gtk::gdk::Display::default() {
-                    gtk::style_context_add_provider_for_display(
-                        &display,
-                        provider,
-                        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
-                    );
-                }
-            }
-            ThemeMode::System => {
-                if let Some(provider) = opt.as_ref() {
-                    provider.load_from_string("");
-                }
-            }
-        }
-    });
+    apply_appearance(
+        settings.theme,
+        Some(&settings.accent_color),
+        Some(&settings.text_color),
+    );
     if let Some(gtk_settings) = gtk::Settings::default() {
         gtk_settings.set_gtk_enable_animations(settings.animations_enabled);
     }
+}
+
+/// Apply theme mode and custom colours through one display-wide provider.
+///
+/// Saved settings and the live Settings preview share this provider, so a
+/// preview can never be overridden by stale saved colours. The colour CSS is
+/// loaded before the colour scheme changes: each switch restyles once, with
+/// the final colours, instead of flashing the old colours on the new scheme.
+pub(crate) fn apply_appearance(
+    theme: ThemeMode,
+    accent: Option<&entropy_core::config::HexColor>,
+    text: Option<&entropy_core::config::HexColor>,
+) {
+    thread_local! {
+        static PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
+    }
+    let css = appearance_css(theme, accent, text);
+    PROVIDER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let provider = slot.get_or_insert_with(|| {
+            let provider = gtk::CssProvider::new();
+            if let Some(display) = gtk::gdk::Display::default() {
+                gtk::style_context_add_provider_for_display(
+                    &display,
+                    &provider,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+                );
+            }
+            provider
+        });
+        provider.load_from_string(&css);
+    });
+    let scheme = match theme {
+        ThemeMode::Light => adw::ColorScheme::ForceLight,
+        ThemeMode::Dark => adw::ColorScheme::ForceDark,
+        ThemeMode::System => adw::ColorScheme::Default,
+    };
+    let style_manager = adw::StyleManager::default();
+    if style_manager.color_scheme() != scheme {
+        style_manager.set_color_scheme(scheme);
+    }
+}
+
+/// Custom colour CSS for an explicit Light or Dark theme.
+///
+/// Each colour applies only if it stays readable on that theme's surface
+/// (the same WCAG limits Settings enforces), so switching between Light and
+/// Dark never shows, e.g., the dark default text colour on a dark window.
+fn appearance_css(
+    theme: ThemeMode,
+    accent: Option<&entropy_core::config::HexColor>,
+    text: Option<&entropy_core::config::HexColor>,
+) -> String {
+    use entropy_core::config::HexColor;
+    let surface = match theme {
+        ThemeMode::Light => HexColor {
+            r: 0xF7,
+            g: 0xF8,
+            b: 0xFC,
+        },
+        ThemeMode::Dark => HexColor {
+            r: 0x17,
+            g: 0x19,
+            b: 0x1F,
+        },
+        ThemeMode::System => return String::new(),
+    };
+    let mut css = String::new();
+    if let Some(accent) =
+        accent.filter(|c| c.contrast_ratio(&surface) >= crate::settings::MIN_CONTRAST_LARGE)
+    {
+        css.push_str(&format!(
+            "@define-color accent_color {accent};\n@define-color accent_bg_color {accent};\n"
+        ));
+    }
+    if let Some(text) =
+        text.filter(|c| c.contrast_ratio(&surface) >= crate::settings::MIN_CONTRAST_NORMAL)
+    {
+        // The text colour drives every libadwaita foreground, not only windows.
+        for name in [
+            "window_fg_color",
+            "view_fg_color",
+            "card_fg_color",
+            "headerbar_fg_color",
+            "popover_fg_color",
+            "dialog_fg_color",
+            "sidebar_fg_color",
+        ] {
+            css.push_str(&format!("@define-color {name} {text};\n"));
+        }
+    }
+    css
 }
 
 // ── Operation labels ───────────────────────────────────────
@@ -2556,6 +2698,32 @@ pub fn load_css() {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn custom_colors_apply_only_when_readable_on_the_theme() {
+        let dark_text = entropy_core::config::HexColor {
+            r: 0x17,
+            g: 0x1A,
+            b: 0x23,
+        };
+        let light_text = entropy_core::config::HexColor {
+            r: 0xC0,
+            g: 0xBF,
+            b: 0xBC,
+        };
+        let accent = entropy_core::config::HexColor {
+            r: 0x31,
+            g: 0x57,
+            b: 0xD5,
+        };
+        // Default dark text: used in Light, ignored in Dark.
+        let light = appearance_css(ThemeMode::Light, Some(&accent), Some(&dark_text));
+        assert!(light.contains("@define-color window_fg_color #171A23;"));
+        let dark = appearance_css(ThemeMode::Dark, Some(&accent), Some(&dark_text));
+        assert!(!dark.contains("window_fg_color"));
+        assert!(appearance_css(ThemeMode::Dark, None, Some(&light_text)).contains("view_fg_color"));
+        assert!(appearance_css(ThemeMode::System, Some(&accent), Some(&light_text)).is_empty());
+    }
 
     fn pb(names: &[&str]) -> Vec<PathBuf> {
         names.iter().map(PathBuf::from).collect()

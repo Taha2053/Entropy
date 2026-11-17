@@ -86,6 +86,23 @@ impl NotificationController {
                 .send_notification(Some(&format!("job-{}", result.id)), &notification);
         }
     }
+
+    /// Report a failed wheel action. The daemon has no window of its own, so
+    /// without this a file action error (e.g. a Bluetooth sender that could
+    /// not start) would be invisible. Shown even with job notifications off.
+    pub fn notify_error(&self, message: &str) {
+        eprintln!("entropy: {message}");
+        #[cfg(windows)]
+        crate::tray::notify("Entropy action failed", message);
+        #[cfg(unix)]
+        {
+            let notification = gio::Notification::new("Entropy action failed");
+            notification.set_body(Some(message));
+            notification.set_priority(gio::NotificationPriority::High);
+            self.application
+                .send_notification(Some("action-error"), &notification);
+        }
+    }
 }
 #[cfg(unix)]
 /// Resolves the stable launcher to use for desktop integrations.

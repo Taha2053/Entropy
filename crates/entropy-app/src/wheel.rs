@@ -665,6 +665,9 @@ impl RadialWheel {
                     WheelAction::FileAction(FileManagementAction::Share) => {
                         crate::file_actions::share_available()
                     }
+                    WheelAction::FileAction(FileManagementAction::SendBluetooth) => {
+                        crate::file_actions::bluetooth_send_available()
+                    }
                     WheelAction::FileAction(FileManagementAction::Terminal) => {
                         crate::file_actions::terminal_available()
                     }
@@ -862,7 +865,11 @@ fn operation_icon_name(operation: OperationId) -> &'static str {
 
 fn file_action_icon_name(action: FileManagementAction) -> &'static str {
     match action {
-        FileManagementAction::Share => "entropy-share-symbolic",
+        // On Windows Share is the system share sheet and Bluetooth is its own wedge.
+        FileManagementAction::Share if cfg!(windows) => "entropy-share-sheet-symbolic",
+        FileManagementAction::Share | FileManagementAction::SendBluetooth => {
+            "entropy-share-symbolic"
+        }
         FileManagementAction::Float => "entropy-shelf-symbolic",
         FileManagementAction::Terminal => "entropy-terminal-symbolic",
         FileManagementAction::Copy => "entropy-copy-symbolic",

@@ -11,7 +11,9 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 
-use entropy_core::capabilities::{HiddenWheelAction, WheelCategory, configurable_wheel_items};
+use entropy_core::capabilities::{
+    FileManagementAction, HiddenWheelAction, WheelAction, WheelCategory, configurable_wheel_items,
+};
 use entropy_core::config::{
     CollisionPolicy, CompressionPreset, HexColor, ModifierKey, Settings, ThemeMode, WheelMode,
 };
@@ -555,58 +557,6 @@ impl SettingsState {
     }
 }
 
-// ── Live Preview Helpers ────────────────────────────────────────────
-
-/// Apply theme color scheme and CSS overrides for accent and text colors.
-fn apply_preview(
-    theme: ThemeMode,
-    accent: Option<&HexColor>,
-    text: Option<&HexColor>,
-    provider: &gtk::CssProvider,
-) {
-    let manager = adw::StyleManager::default();
-    match theme {
-        ThemeMode::Light => {
-            manager.set_color_scheme(adw::ColorScheme::ForceLight);
-            if let (Some(a), Some(t)) = (accent, text) {
-                let css = format!(
-                    "@define-color accent_color #{:02X}{:02X}{:02X};\n\
-                     @define-color accent_bg_color #{:02X}{:02X}{:02X};\n\
-                     @define-color window_fg_color #{:02X}{:02X}{:02X};",
-                    a.r, a.g, a.b, a.r, a.g, a.b, t.r, t.g, t.b,
-                );
-                provider.load_from_string(&css);
-            }
-        }
-        ThemeMode::Dark => {
-            manager.set_color_scheme(adw::ColorScheme::ForceDark);
-            if let (Some(a), Some(t)) = (accent, text) {
-                let css = format!(
-                    "@define-color accent_color #{:02X}{:02X}{:02X};\n\
-                     @define-color accent_bg_color #{:02X}{:02X}{:02X};\n\
-                     @define-color window_fg_color #{:02X}{:02X}{:02X};",
-                    a.r, a.g, a.b, a.r, a.g, a.b, t.r, t.g, t.b,
-                );
-                provider.load_from_string(&css);
-            }
-        }
-        ThemeMode::System => {
-            manager.set_color_scheme(adw::ColorScheme::Default);
-            provider.load_from_string("");
-        }
-    }
-}
-
-/// Restore original theme and color preview state.
-fn restore_preview(original: &Settings, provider: &gtk::CssProvider) {
-    apply_preview(
-        original.theme,
-        Some(&original.accent_color),
-        Some(&original.text_color),
-        provider,
-    );
-}
-
 /// Recursively find an [`adw::HeaderBar`] inside a widget hierarchy.
 fn find_header_bar(widget: &gtk::Widget) -> Option<adw::HeaderBar> {
     if let Ok(hb) = widget.clone().downcast::<adw::HeaderBar>() {
@@ -673,16 +623,6 @@ pub fn present_settings(
     let original_for_cancel = current.clone();
     let saved = Rc::new(Cell::new(false));
     let on_save = Rc::new(on_save);
-
-    // CSS provider for live color preview
-    let css_provider = gtk::CssProvider::new();
-    if let Some(display) = gtk::gdk::Display::default() {
-        gtk::style_context_add_provider_for_display(
-            &display,
-            &css_provider,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
-        );
-    }
 
     // ── Window ──────────────────────────────────────────────────────
     let window = adw::PreferencesWindow::builder()
@@ -1218,6 +1158,11 @@ pub fn present_settings(
             (WheelCategory::FileActions, "Actions"),
         ] {
             for item in configurable_wheel_items(kind, category) {
+                if item.action == WheelAction::FileAction(FileManagementAction::SendBluetooth)
+                    && !crate::file_actions::bluetooth_send_available()
+                {
+                    continue;
+                }
                 any = true;
                 let entry = HiddenWheelAction {
                     kind,
@@ -1378,7 +1323,6 @@ pub fn present_settings(
         let state = Rc::clone(&state);
         let widgets = Rc::clone(&widgets);
         let hidden_actions = Rc::clone(&hidden_actions);
-        let provider = css_provider.clone();
 
         move || {
             let mut s = state.borrow_mut();
@@ -1550,12 +1494,7 @@ pub fn present_settings(
             }
 
             // Live preview
-            apply_preview(
-                s.theme,
-                parsed_accent.as_ref(),
-                parsed_text.as_ref(),
-                &provider,
-            );
+            crate::app::apply_appearance(s.theme, parsed_accent.as_ref(), parsed_text.as_ref());
         }
     };
 
@@ -1790,11 +1729,10 @@ pub fn present_settings(
     // ── Close Request (Escape / WM close) ───────────────────────────
     {
         let original = original_for_cancel;
-        let provider = css_provider.clone();
         let saved = Rc::clone(&saved);
         window.connect_close_request(move |_| {
             if !saved.get() {
-                restore_preview(&original, &provider);
+                crate::app::apply_theme(&original);
             }
             gtk::glib::Propagation::Proceed
         });

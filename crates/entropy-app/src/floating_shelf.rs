@@ -30,7 +30,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use adw::prelude::*;
-use gtk::{gdk, gio};
+use gtk::{gdk, gio, glib};
 
 use crate::desktop_trigger::window::{self, ScreenEdge};
 
@@ -88,8 +88,9 @@ pub(crate) fn show(paths: &[PathBuf]) -> Result<(), String> {
             update_header(state);
             install_drag_all(state);
             state.window.present();
+            window::raise_shelf(&state.window, SHELF_TITLE);
         } else {
-            let state = build_shelf(&paths);
+            let state = build_shelf(&paths, window::pointer_position());
             state.window.present();
             *opt = Some(state);
         }
@@ -97,9 +98,15 @@ pub(crate) fn show(paths: &[PathBuf]) -> Result<(), String> {
     })
 }
 
+/// The live shelf window, for isolated-display smoke tests.
+#[cfg(all(test, unix))]
+pub(crate) fn window() -> Option<gtk::Window> {
+    SHELF.with(|cell| cell.borrow().as_ref().map(|state| state.window.clone()))
+}
+
 // ── Window construction ────────────────────────────────────
 
-fn build_shelf(initial_paths: &[PathBuf]) -> ShelfState {
+fn build_shelf(initial_paths: &[PathBuf], anchor: Option<(i32, i32)>) -> ShelfState {
     // ── Window ──────────────────────────────────────────
     let window = gtk::Window::builder()
         .title(SHELF_TITLE)
@@ -116,8 +123,9 @@ fn build_shelf(initial_paths: &[PathBuf]) -> ShelfState {
         window.set_application(Some(&application));
     }
 
-    // Utility type hint — stays above main windows, no taskbar entry.
-    window::mark_shelf_window(&window, SHELF_TITLE);
+    // Utility window: above other windows on every desktop, centred on the
+    // pointer (where the wheel was) once it maps.
+    window::mark_shelf_window(&window, SHELF_TITLE, anchor);
 
     // ── Header bar ──────────────────────────────────────
     let header = gtk::HeaderBar::new();
@@ -249,16 +257,149 @@ fn build_shelf(initial_paths: &[PathBuf]) -> ShelfState {
         });
     }
 
-    // ── Cleanup on destroy ──────────────────────────────
-    window.connect_destroy(|_| {
+    // ── Cleanup on close ────────────────────────────────
+    // The window is destroyed after this handler, but the state keeps its own
+    // reference to it, so the `destroy` signal would never fire and the next
+    // `show` would present a destroyed window (nothing appears).
+    window.connect_close_request(|_| {
         SHELF.with(|cell| {
             cell.borrow_mut().take();
         });
+        glib::Propagation::Proceed
     });
 
     state
 }
 
+// ── Item visuals ───────────────────────────────────────────
+
+const TILE_PX: i32 = 40;
+/// Thumbnails decode at most this many encoded bytes; larger images keep
+/// their format icon so a shelf of huge photos stays responsive.
+const MAX_THUMBNAIL_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Bundled format icons (`entropy-format-<name>-symbolic`).
+const FORMAT_ICONS: &[&str] = &[
+    "aac", "aiff", "avi", "avif", "bmp", "csv", "docx", "epub", "flac", "gif", "heic", "html",
+    "jpeg", "m4a", "md", "mkv", "mov", "mp3", "mp4", "ods", "ogg", "opus", "pages", "pdf", "png",
+    "pptx", "srt", "tar", "targz", "tiff", "tsv", "txt", "vtt", "wav", "webm", "webp", "wma",
+    "wmv", "xlsx", "zip",
+];
+
+/// Lowercased extension folded onto a bundled format icon name, if one exists.
+fn icon_extension(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let name = match ext.as_str() {
+        "jpg" | "jfif" => "jpeg",
+        "tif" => "tiff",
+        "tgz" | "gz" => "targz",
+        "ppt" | "pps" | "ppsx" | "odp" | "key" => "pptx",
+        "doc" | "odt" | "rtf" | "rtfd" => "docx",
+        "xls" => "xlsx",
+        "htm" => "html",
+        "markdown" => "md",
+        "aif" => "aiff",
+        "heif" => "heic",
+        other => other,
+    };
+    FORMAT_ICONS.contains(&name).then(|| name.to_owned())
+}
+
+fn item_icon_name(path: &Path, is_dir: bool) -> String {
+    if is_dir {
+        return "entropy-folder-symbolic".to_owned();
+    }
+    match icon_extension(path) {
+        Some(ext) => format!("entropy-format-{ext}-symbolic"),
+        None => "entropy-file-symbolic".to_owned(),
+    }
+}
+
+/// "PNG · 1.2 MB", "Folder", or just the size for extensionless files.
+fn item_detail(path: &Path) -> String {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return "Unavailable".to_owned();
+    };
+    if metadata.is_dir() {
+        return "Folder".to_owned();
+    }
+    let size = crate::wheel::format_file_size(metadata.len());
+    let size = if size.is_empty() {
+        "Empty".to_owned()
+    } else {
+        size
+    };
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => format!("{} · {size}", ext.to_ascii_uppercase()),
+        _ => size,
+    }
+}
+
+fn is_thumbnail_candidate(path: &Path) -> bool {
+    matches!(
+        icon_extension(path).as_deref(),
+        Some("png" | "jpeg" | "webp" | "gif" | "bmp" | "tiff")
+    )
+}
+
+/// Icon tile; raster images swap in a thumbnail decoded off the UI thread.
+fn build_item_tile(path: &Path) -> gtk::Image {
+    let is_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    let tile = gtk::Image::builder()
+        .icon_name(item_icon_name(path, is_dir))
+        .pixel_size(TILE_PX / 2)
+        .width_request(TILE_PX)
+        .height_request(TILE_PX)
+        .css_classes(["shelf-item-tile"])
+        .build();
+    if is_dir || !is_thumbnail_candidate(path) {
+        return tile;
+    }
+    let source = path.to_path_buf();
+    let weak = tile.downgrade();
+    glib::spawn_future_local(async move {
+        let decoded = gio::spawn_blocking(move || decode_thumbnail(&source)).await;
+        let (Some(tile), Ok(Some((width, height, rgba)))) = (weak.upgrade(), decoded) else {
+            return;
+        };
+        let texture = gdk::MemoryTexture::new(
+            width as i32,
+            height as i32,
+            gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from_owned(rgba),
+            width as usize * 4,
+        );
+        tile.set_paintable(Some(&texture));
+        tile.set_pixel_size(TILE_PX);
+        tile.add_css_class("thumbnail");
+    });
+    tile
+}
+
+/// Bounded decode to a small RGBA thumbnail; `None` keeps the format icon.
+fn decode_thumbnail(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let file = crate::desktop_trigger::paths::validate_local_paths(&[path.to_path_buf()]).ok()?;
+    let path = file.first()?;
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_THUMBNAIL_SOURCE_BYTES {
+        return None;
+    }
+    let mut reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    reader.limits(limits);
+    let thumbnail = reader
+        .decode()
+        .ok()?
+        .thumbnail(TILE_PX as u32 * 2, TILE_PX as u32 * 2);
+    let rgba = thumbnail.to_rgba8();
+    Some((rgba.width(), rgba.height(), rgba.into_raw()))
+}
 // ── Item row construction ──────────────────────────────────
 
 fn build_item_row(path: &Path) -> gtk::Box {
@@ -279,9 +420,9 @@ fn build_item_row(path: &Path) -> gtk::Box {
     let label = gtk::Label::builder()
         .label(&name)
         .tooltip_text(path.display().to_string())
-        .hexpand(true)
         .xalign(0.0)
         .ellipsize(gtk::pango::EllipsizeMode::Middle)
+        .css_classes(["shelf-item-name"])
         .build();
 
     let remove_btn = gtk::Button::builder()
@@ -294,7 +435,21 @@ fn build_item_row(path: &Path) -> gtk::Box {
     remove_btn.add_css_class("flat");
     remove_btn.add_css_class("circular");
 
-    row.append(&label);
+    row.append(&build_item_tile(path));
+    let text = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .valign(gtk::Align::Center)
+        .hexpand(true)
+        .build();
+    text.append(&label);
+    let detail = gtk::Label::builder()
+        .label(item_detail(path))
+        .xalign(0.0)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .css_classes(["shelf-item-detail"])
+        .build();
+    text.append(&detail);
+    row.append(&text);
     row.append(&remove_btn);
 
     // Per-item drag source: Copy-only single-file FileList.
@@ -448,6 +603,38 @@ fn apply_pin(pin: PinEdge, window: &gtk::Window) -> Result<(), String> {
 mod tests {
     use super::*;
     use gtk::glib;
+
+    #[test]
+    fn item_icons_cover_aliases_and_fall_back() {
+        let icon = |name: &str| item_icon_name(Path::new(name), false);
+        assert_eq!(icon("a.JPG"), "entropy-format-jpeg-symbolic");
+        assert_eq!(icon("deck.ppt"), "entropy-format-pptx-symbolic");
+        assert_eq!(icon("notes.odt"), "entropy-format-docx-symbolic");
+        assert_eq!(icon("x.tar.gz"), "entropy-format-targz-symbolic");
+        assert_eq!(icon("binary.xyz"), "entropy-file-symbolic");
+        assert_eq!(icon("Makefile"), "entropy-file-symbolic");
+        assert_eq!(
+            item_icon_name(Path::new("dir"), true),
+            "entropy-folder-symbolic"
+        );
+        // Every mapped icon must exist in the bundled resource manifest.
+        let manifest = include_str!("../../../data/entropy.gresource.xml");
+        for name in FORMAT_ICONS {
+            assert!(
+                manifest.contains(&format!("entropy-format-{name}-symbolic.svg")),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn item_detail_shows_type_and_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("photo.png");
+        std::fs::write(&file, vec![0u8; 2048]).unwrap();
+        assert_eq!(item_detail(&file), "PNG · 2 KB");
+        assert_eq!(item_detail(dir.path()), "Folder");
+    }
 
     #[test]
     fn rejects_unsafe_paths() {
@@ -753,8 +940,8 @@ mod tests {
         });
         main_loop.run();
 
-        // Cleanup: destroy the window to reset the thread-local.
+        // Cleanup: close the window like the user does to reset the thread-local.
         let window = SHELF.with(|cell| cell.borrow().as_ref().unwrap().window.clone());
-        window.destroy();
+        window.close();
     }
 }

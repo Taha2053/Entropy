@@ -46,8 +46,13 @@ windows = { version = "=0.62.2", features = [
   "Win32_UI_WindowsAndMessaging",
   "Win32_Storage_FileSystem",
   "ApplicationModel_DataTransfer",
+  "Devices_Bluetooth",
+  "Devices_Bluetooth_Rfcomm",
+  "Devices_Enumeration",
   "Foundation",
   "Foundation_Collections",
+  "Networking",
+  "Networking_Sockets",
   "Storage",
   "Storage_Streams",
 ] }
