@@ -388,7 +388,10 @@ pub fn build_app() -> adw::Application {
             }
         });
         #[cfg(windows)]
-        crate::file_actions::release_share_staging();
+        {
+            crate::file_actions::cancel_bluetooth_send();
+            crate::file_actions::release_share_staging();
+        }
     });
 
     app
@@ -1904,6 +1907,10 @@ pub(crate) fn execute_file_action(
     status: &StatusModel,
     settings: &Settings,
 ) -> bool {
+    #[cfg(windows)]
+    if action == FileManagementAction::SendBluetooth {
+        return start_bluetooth_send(paths, status, settings.notifications_enabled);
+    }
     if action == FileManagementAction::Share {
         match crate::file_actions::share(paths) {
             Err(error) => {
@@ -1983,6 +1990,70 @@ pub(crate) fn execute_file_action(
         return false;
     }
     enqueue_file_action(action, paths, status, Path::new(&settings.output_directory))
+}
+
+/// Opens the Bluetooth device picker and follows the transfer on the UI
+/// thread: progress goes to the status line, the outcome to a tray
+/// notification (when notifications are on) or, for a failure, a fatal status
+/// that the daemon surfaces as its own notification.
+#[cfg(windows)]
+fn start_bluetooth_send(paths: &[PathBuf], status: &StatusModel, notify: bool) -> bool {
+    use crate::file_actions::BluetoothEvent;
+    let receiver = match crate::file_actions::send_bluetooth(paths) {
+        Ok(receiver) => receiver,
+        Err(error) => {
+            status.set_fatal(error);
+            return false;
+        }
+    };
+    status.set_info("Choose a phone to send to");
+    let status = status.clone();
+    let hold = gio::Application::default().map(|application| application.hold());
+    glib::timeout_add_local(Duration::from_millis(100), move || {
+        let _keep_application_alive = &hold;
+        loop {
+            match receiver.try_recv() {
+                Ok(BluetoothEvent::Connecting { device }) => {
+                    status.set_info(format!("Connecting to {device}"));
+                }
+                Ok(BluetoothEvent::Progress {
+                    device,
+                    file,
+                    file_index,
+                    file_count,
+                    percent,
+                }) => status.set_info(if file_count > 1 {
+                    format!(
+                        "Sending {file} ({} of {file_count}) to {device}: {percent}%",
+                        file_index + 1
+                    )
+                } else {
+                    format!("Sending {file} to {device}: {percent}%")
+                }),
+                Ok(BluetoothEvent::Dismissed) => {
+                    status.set_info("Bluetooth send cancelled");
+                    return glib::ControlFlow::Break;
+                }
+                Ok(BluetoothEvent::Finished(Ok(summary))) => {
+                    status.set_info(summary.clone());
+                    if notify {
+                        crate::tray::notify("Sent over Bluetooth", &summary);
+                    }
+                    return glib::ControlFlow::Break;
+                }
+                Ok(BluetoothEvent::Finished(Err(error))) => {
+                    status.set_fatal(error);
+                    return glib::ControlFlow::Break;
+                }
+                Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    status.set_fatal("Bluetooth send worker stopped");
+                    return glib::ControlFlow::Break;
+                }
+            }
+        }
+    });
+    true
 }
 
 fn enqueue_file_action(

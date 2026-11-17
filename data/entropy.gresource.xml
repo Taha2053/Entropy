@@ -3,6 +3,7 @@
   <gresource prefix="/io/entropy/Entropy/icons/scalable/actions">
     <file alias="entropy-archive-symbolic.svg">icons/wheel/archive-symbolic.svg</file>
     <file alias="entropy-share-symbolic.svg">icons/wheel/share-symbolic.svg</file>
+    <file alias="entropy-share-sheet-symbolic.svg">icons/wheel/share-sheet-symbolic.svg</file>
     <file alias="entropy-shelf-symbolic.svg">icons/wheel/shelf-symbolic.svg</file>
     <file alias="entropy-terminal-symbolic.svg">icons/wheel/terminal-symbolic.svg</file>
     <file alias="entropy-compress-symbolic.svg">icons/wheel/compress-symbolic.svg</file>
