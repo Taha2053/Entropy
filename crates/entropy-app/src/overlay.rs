@@ -862,3 +862,186 @@ mod drag_visibility_tests {
         assert!(!session.window.is_visible());
     }
 }
+
+#[cfg(all(test, unix))]
+mod float_shelf_tests {
+    use super::*;
+    use crate::desktop_trigger::x11::X11Client;
+    use entropy_core::capabilities::FileManagementAction;
+    use std::time::Duration;
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+
+    fn settle(ms: u64) {
+        let ctx = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_millis(ms);
+        while std::time::Instant::now() < deadline {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn warp_pointer(client: &X11Client, (x, y): (i32, i32)) {
+        let connection = client.connection();
+        let root = connection.setup().roots[client.screen_num()].root;
+        connection
+            .warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, x as i16, y as i16)
+            .expect("warp pointer")
+            .check()
+            .expect("pointer warped");
+        connection.flush().expect("flush");
+    }
+
+    /// Centre of the visible shelf in physical root pixels, from the X server.
+    fn shelf_center(client: &X11Client) -> (i32, i32) {
+        let shelf = crate::floating_shelf::window().expect("shelf was created");
+        assert!(shelf.is_mapped(), "shelf window is not mapped");
+        let xid = client
+            .find_window_by_pid_and_title(Some(std::process::id()), "Entropy Shelf")
+            .expect("query windows")
+            .expect("shelf is a top-level X11 window");
+        let origin = client.window_root_origin(xid).expect("shelf origin");
+        let scale = shelf.scale_factor().max(1);
+        let (shadow_x, shadow_y) = shelf.surface_transform();
+        (
+            origin.x + (shadow_x * f64::from(scale)).round() as i32 + shelf.width() * scale / 2,
+            origin.y + (shadow_y * f64::from(scale)).round() as i32 + shelf.height() * scale / 2,
+        )
+    }
+
+    fn assert_shelf_at(client: &X11Client, pointer: (i32, i32), trigger: &str) {
+        let center = shelf_center(client);
+        assert!(
+            (center.0 - pointer.0).abs() <= 2 && (center.1 - pointer.1).abs() <= 2,
+            "{trigger}: shelf centred at {center:?}, expected near the pointer {pointer:?}"
+        );
+        let xid = client
+            .find_window_by_pid_and_title(Some(std::process::id()), "Entropy Shelf")
+            .unwrap()
+            .unwrap();
+        let utility = client
+            .connection()
+            .get_property(
+                false,
+                xid,
+                client_atom(client, b"_NET_WM_WINDOW_TYPE"),
+                AtomEnum::ATOM,
+                0,
+                8,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+        let utility_atom = client_atom(client, b"_NET_WM_WINDOW_TYPE_UTILITY");
+        assert!(
+            utility
+                .value32()
+                .is_some_and(|mut atoms| atoms.any(|a| a == utility_atom)),
+            "{trigger}: shelf must be a utility window"
+        );
+    }
+
+    fn client_atom(client: &X11Client, name: &[u8]) -> u32 {
+        client
+            .connection()
+            .intern_atom(false, name)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom
+    }
+
+    /// Run under Xvfb with `GDK_BACKEND=x11`:
+    /// `cargo test -p entropy-app overlay::float_shelf_tests -- --ignored`.
+    ///
+    /// Drives exactly what the daemon drives for Float Shelf: hold mode
+    /// (`show_at` then `release` over the wedge) and drag mode (armed drag, Alt
+    /// switches to Actions, readiness gate, then the drop), and checks the
+    /// shelf maps beside the pointer and outlives the overlay.
+    #[test]
+    #[ignore = "requires an isolated X11 display (Xvfb)"]
+    fn float_shelf_appears_near_pointer_from_hold_and_drag_and_outlives_overlay() {
+        adw::init().expect("GTK/X11 display");
+        let app = adw::Application::new(
+            Some("dev.entropy.FloatShelfSmoke"),
+            gtk::gio::ApplicationFlags::NON_UNIQUE,
+        );
+        app.register(None::<&gtk::gio::Cancellable>)
+            .expect("register");
+        let session = OverlaySession::new(
+            &app,
+            Rc::new(RefCell::new(Settings::default())),
+            None,
+            Rc::new(Cell::new(false)),
+            NotificationController::new(&app, false),
+        );
+        let directory = tempfile::tempdir().expect("tempdir");
+        let file = directory.path().join("shelved.txt");
+        std::fs::write(&file, b"entropy\n").expect("write file");
+        let paths = vec![file];
+        let detected = detect_files_helper(&paths);
+        assert_eq!(detected.len(), 1);
+        let client = X11Client::connect().expect("x11");
+
+        // The Float Shelf wedge sits up and to the right of the wheel centre.
+        let float_wedge = |(x, y): (i32, i32)| (x + 78, y - 39);
+
+        // Hold mode: select, hold Alt, release over the Float Shelf wedge.
+        let anchor = (640, 420);
+        warp_pointer(&client, anchor);
+        session.show_at(
+            anchor.0,
+            anchor.1,
+            WheelCategory::FileActions,
+            &paths,
+            &detected,
+        );
+        settle(1500);
+        session.reposition(anchor.0, anchor.1);
+        settle(500);
+        let release_point = float_wedge(anchor);
+        warp_pointer(&client, release_point);
+        assert_eq!(
+            session.release(release_point.0, release_point.1),
+            Some(WheelAction::FileAction(FileManagementAction::Float)),
+            "releasing over the Float Shelf wedge must run Float Shelf"
+        );
+        settle(1500);
+        assert!(!session.window.is_visible(), "overlay must hide on action");
+        assert_shelf_at(&client, release_point, "hold");
+        // The shelf is its own window: later overlay hides never close it.
+        session.cancel();
+        settle(300);
+        assert_shelf_at(&client, release_point, "hold after overlay cancel");
+        crate::floating_shelf::window().expect("shelf").close();
+        settle(300);
+
+        // Drag mode: armed on Conversion, Alt tap switches to Actions, the
+        // XDND readiness gate must accept the wedge, and the drop runs it.
+        let anchor = (500, 600);
+        warp_pointer(&client, anchor);
+        session.begin_drag_at(anchor.0, anchor.1, WheelCategory::Conversion);
+        session.set_drag_paths(paths.clone(), detected.clone());
+        settle(1000);
+        session.switch_category(WheelCategory::FileActions);
+        settle(1500);
+        session.reposition(anchor.0, anchor.1);
+        settle(500);
+        let drop_point = float_wedge(anchor);
+        warp_pointer(&client, drop_point);
+        session.update_root_pointer(drop_point.0, drop_point.1);
+        assert!(
+            session.drag_action_ready(),
+            "the Float Shelf wedge must accept a drag drop"
+        );
+        assert!(
+            session.drop_paths(drop_point.0, drop_point.1, paths),
+            "dropping on the Float Shelf wedge must be accepted"
+        );
+        settle(1500);
+        assert!(!session.window.is_visible(), "overlay must hide on drop");
+        assert_shelf_at(&client, drop_point, "drag");
+        crate::floating_shelf::window().expect("shelf").close();
+        settle(300);
+    }
+}
