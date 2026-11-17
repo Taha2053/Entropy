@@ -45,6 +45,8 @@ pub struct JobView {
 pub struct StatusState {
     pub jobs: Vec<JobView>,
     pub fatal_error: Option<String>,
+    /// Bumped on every new fatal error, so repeats of one message still count.
+    pub fatal_generation: u64,
     pub info_message: Option<String>,
 }
 
@@ -112,6 +114,7 @@ impl StatusModel {
                     }
                 }
                 state.fatal_error = Some(message);
+                state.fatal_generation = state.fatal_generation.wrapping_add(1);
             }
         }
         drop(state);
@@ -133,7 +136,10 @@ impl StatusModel {
     }
 
     pub fn set_fatal(&self, message: impl Into<String>) {
-        self.state.borrow_mut().fatal_error = Some(message.into());
+        let mut state = self.state.borrow_mut();
+        state.fatal_error = Some(message.into());
+        state.fatal_generation = state.fatal_generation.wrapping_add(1);
+        drop(state);
         self.notify();
     }
     pub fn set_info(&self, message: impl Into<String>) {
@@ -614,6 +620,7 @@ thread_local! {
 
 struct DaemonHolder {
     _hold_guard: gio::ApplicationHoldGuard,
+    _error_notifier: StatusListener,
     handle: Option<crate::desktop_trigger::daemon::TriggerDaemonHandle>,
     overlay: Rc<crate::overlay::OverlaySession>,
     settings: Rc<RefCell<Settings>>,
@@ -695,7 +702,7 @@ fn ensure_daemon_running(app: &adw::Application) {
                 processing,
                 overlay_session.status(),
                 processing_poll_active,
-                notifications,
+                notifications.clone(),
             );
         }
 
@@ -704,8 +711,21 @@ fn ensure_daemon_running(app: &adw::Application) {
             settings.clone(),
         );
 
+        // Daemon actions have no window to show errors in: surface each new
+        // fatal status (e.g. a failed Bluetooth share) as a notification.
+        let seen = Cell::new(overlay_session.status().snapshot().fatal_generation);
+        let error_notifier = overlay_session.status().connect_changed(move |state| {
+            if state.fatal_generation != seen.get() {
+                seen.set(state.fatal_generation);
+                if let Some(message) = &state.fatal_error {
+                    notifications.notify_error(message);
+                }
+            }
+        });
+
         *holder = Some(DaemonHolder {
             _hold_guard: hold_guard,
+            _error_notifier: error_notifier,
             handle,
             overlay: overlay_session,
             settings,
