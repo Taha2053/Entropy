@@ -36,6 +36,8 @@
     <file alias="entropy-undo-symbolic.svg">icons/ui/undo-symbolic.svg</file>
     <file alias="entropy-rotate-left-symbolic.svg">icons/ui/rotate-left-symbolic.svg</file>
     <file alias="entropy-link-symbolic.svg">icons/ui/link-symbolic.svg</file>
+    <file alias="entropy-folder-symbolic.svg">icons/ui/folder-symbolic.svg</file>
+    <file alias="entropy-file-symbolic.svg">icons/ui/file-symbolic.svg</file>
     <file alias="entropy-wheel-symbolic.svg">icons/ui/wheel-symbolic.svg</file>
     <file alias="entropy-format-aac-symbolic.svg">icons/format/format-aac-symbolic.svg</file>
     <file alias="entropy-format-aiff-symbolic.svg">icons/format/format-aiff-symbolic.svg</file>
