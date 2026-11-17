@@ -491,6 +491,19 @@ pub(crate) fn release_share_staging() {
     replace_share_staging(None);
 }
 
+/// Direct OBEX Object Push to a paired phone (Windows only).
+#[cfg(windows)]
+#[path = "bluetooth_windows.rs"]
+mod windows_bluetooth;
+#[cfg(windows)]
+pub(crate) use windows_bluetooth::{BluetoothEvent, cancel_bluetooth_send, send_bluetooth};
+
+/// Whether the Send via Bluetooth wedge exists on this platform. On Linux
+/// Share already is a Bluetooth sender, so a second wedge would duplicate it.
+pub(crate) fn bluetooth_send_available() -> bool {
+    cfg!(windows)
+}
+
 /// Hands the selection to the Windows share sheet, anchored to an Entropy
 /// window. Folders are zipped first, exactly as for Bluetooth on Linux. The
 /// receiver reports when the sheet was shown (or why it could not be).
@@ -596,10 +609,10 @@ mod windows_share {
     // `StorageFile` is marked agile, which permits use from any apartment.
     unsafe impl Send for StorageItems {}
 
-    struct ComApartment(bool);
+    pub(super) struct ComApartment(bool);
 
     impl ComApartment {
-        fn enter() -> Self {
+        pub(super) fn enter() -> Self {
             // SAFETY: balanced by `CoUninitialize` in `Drop` when this succeeded.
             // A thread already in another apartment mode is left as it is.
             Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())

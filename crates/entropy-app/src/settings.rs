@@ -11,7 +11,9 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 
-use entropy_core::capabilities::{HiddenWheelAction, WheelCategory, configurable_wheel_items};
+use entropy_core::capabilities::{
+    FileManagementAction, HiddenWheelAction, WheelAction, WheelCategory, configurable_wheel_items,
+};
 use entropy_core::config::{
     CollisionPolicy, CompressionPreset, HexColor, ModifierKey, Settings, ThemeMode, WheelMode,
 };
@@ -1156,6 +1158,11 @@ pub fn present_settings(
             (WheelCategory::FileActions, "Actions"),
         ] {
             for item in configurable_wheel_items(kind, category) {
+                if item.action == WheelAction::FileAction(FileManagementAction::SendBluetooth)
+                    && !crate::file_actions::bluetooth_send_available()
+                {
+                    continue;
+                }
                 any = true;
                 let entry = HiddenWheelAction {
                     kind,

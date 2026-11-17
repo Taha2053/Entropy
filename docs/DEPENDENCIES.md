@@ -76,6 +76,9 @@ the bundled in-process archive backend; the ZIP remains until the sender exits.
 Clipboard file Copy and the floating shelf require no external helper.
 Bluetooth transfer has not been verified end to end: it needs paired Bluetooth
 hardware, which no recorded test exercised.
+On Windows the equivalent is built in: Send via Bluetooth uses the WinRT device
+picker and RFCOMM `StreamSocket` (no external helper) plus the in-process OBEX
+Object Push client in `crates/entropy-app/src/obex.rs`.
 
 ## Reproducibility and updates
 

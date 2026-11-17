@@ -161,7 +161,12 @@ pub enum WheelAction {
 /// File management actions (Alt + Drag).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FileManagementAction {
+    /// Hand the files to the platform's share facility (a Bluetooth sender on
+    /// Linux, the system share sheet on Windows).
     Share,
+    /// Send the files directly to a paired phone over Bluetooth (Windows only;
+    /// on Linux `Share` already is Bluetooth, so the app never shows this).
+    SendBluetooth,
     Float,
     Copy,
     Move,
@@ -1405,7 +1410,14 @@ pub fn file_actions_wheel_items(_files: &[DetectedFile]) -> Vec<WheelItem> {
             label: "Share",
             icon: "document-send-symbolic",
             loss: LossClass::Lossless,
-            description: "Choose a Bluetooth recipient to send files",
+            description: "Share files with another device",
+        },
+        WheelItem {
+            action: WheelAction::FileAction(FileManagementAction::SendBluetooth),
+            label: "Send via Bluetooth",
+            icon: "document-send-symbolic",
+            loss: LossClass::Lossless,
+            description: "Choose a paired phone and send files over Bluetooth",
         },
         WheelItem {
             action: WheelAction::FileAction(FileManagementAction::Float),
@@ -1937,6 +1949,19 @@ mod tests {
         assert!(!items.iter().any(|i| i.label == "Inspect"));
         assert!(!items.iter().any(|i| i.label == "Find Duplicates"));
         assert!(items.iter().any(|i| i.label == "Rename"));
+        for action in [
+            FileManagementAction::Share,
+            FileManagementAction::SendBluetooth,
+        ] {
+            assert_eq!(
+                items
+                    .iter()
+                    .filter(|i| i.action == WheelAction::FileAction(action))
+                    .count(),
+                1,
+                "{action:?} appears exactly once"
+            );
+        }
     }
 
     #[test]

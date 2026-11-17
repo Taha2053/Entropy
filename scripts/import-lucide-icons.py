@@ -39,6 +39,7 @@ WHEEL_ICONS: dict[str, str] = {
     "entropy-rename-symbolic.svg": "pencil.svg",
     "entropy-more-symbolic.svg": "more-horizontal.svg",
     "entropy-share-symbolic.svg": "bluetooth.svg",
+    "entropy-share-sheet-symbolic.svg": "share-2.svg",
     "entropy-shelf-symbolic.svg": "panel-right.svg",
     "entropy-terminal-symbolic.svg": "terminal.svg",
 }
