@@ -41,7 +41,7 @@ Left-align instructional copy. Center only the drop target and wheel because the
 
 ## Wheel behavior
 
-- Maximum eight primary wedges. Additional operations use one explicit “More actions” wedge.
+- Maximum ten primary wedges (`MAX_WEDGES` in `wheel.rs`). Additional operations use one explicit “More actions” wedge.
 - A center dead zone cancels. Selected wedge expands by at most 4 px and changes fill; no glow or particle effect.
 - Hold mode starts on shortcut press and commits on release outside the dead zone. Toggle mode commits with click or Enter; Escape cancels.
 - Arrow keys rotate selection; Home clears; Enter confirms. Labels remain horizontal and never rotate with wedges.
