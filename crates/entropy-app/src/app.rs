@@ -2483,26 +2483,7 @@ pub(crate) fn apply_appearance(
     thread_local! {
         static PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
     }
-    let css = match (theme, accent, text) {
-        (ThemeMode::Light | ThemeMode::Dark, Some(accent), Some(text)) => {
-            let accent = accent.to_string();
-            let text = text.to_string();
-            // The text colour drives every foreground libadwaita derives
-            // surfaces from, not only plain windows.
-            format!(
-                "@define-color accent_color {accent};\n\
-                 @define-color accent_bg_color {accent};\n\
-                 @define-color window_fg_color {text};\n\
-                 @define-color view_fg_color {text};\n\
-                 @define-color card_fg_color {text};\n\
-                 @define-color headerbar_fg_color {text};\n\
-                 @define-color popover_fg_color {text};\n\
-                 @define-color dialog_fg_color {text};\n\
-                 @define-color sidebar_fg_color {text};\n"
-            )
-        }
-        _ => String::new(),
-    };
+    let css = appearance_css(theme, accent, text);
     PROVIDER.with(|cell| {
         let mut slot = cell.borrow_mut();
         let provider = slot.get_or_insert_with(|| {
@@ -2527,6 +2508,57 @@ pub(crate) fn apply_appearance(
     if style_manager.color_scheme() != scheme {
         style_manager.set_color_scheme(scheme);
     }
+}
+
+/// Custom colour CSS for an explicit Light or Dark theme.
+///
+/// Each colour applies only if it stays readable on that theme's surface
+/// (the same WCAG limits Settings enforces), so switching between Light and
+/// Dark never shows, e.g., the dark default text colour on a dark window.
+fn appearance_css(
+    theme: ThemeMode,
+    accent: Option<&entropy_core::config::HexColor>,
+    text: Option<&entropy_core::config::HexColor>,
+) -> String {
+    use entropy_core::config::HexColor;
+    let surface = match theme {
+        ThemeMode::Light => HexColor {
+            r: 0xF7,
+            g: 0xF8,
+            b: 0xFC,
+        },
+        ThemeMode::Dark => HexColor {
+            r: 0x17,
+            g: 0x19,
+            b: 0x1F,
+        },
+        ThemeMode::System => return String::new(),
+    };
+    let mut css = String::new();
+    if let Some(accent) =
+        accent.filter(|c| c.contrast_ratio(&surface) >= crate::settings::MIN_CONTRAST_LARGE)
+    {
+        css.push_str(&format!(
+            "@define-color accent_color {accent};\n@define-color accent_bg_color {accent};\n"
+        ));
+    }
+    if let Some(text) =
+        text.filter(|c| c.contrast_ratio(&surface) >= crate::settings::MIN_CONTRAST_NORMAL)
+    {
+        // The text colour drives every libadwaita foreground, not only windows.
+        for name in [
+            "window_fg_color",
+            "view_fg_color",
+            "card_fg_color",
+            "headerbar_fg_color",
+            "popover_fg_color",
+            "dialog_fg_color",
+            "sidebar_fg_color",
+        ] {
+            css.push_str(&format!("@define-color {name} {text};\n"));
+        }
+    }
+    css
 }
 
 // ── Operation labels ───────────────────────────────────────
@@ -2575,6 +2607,32 @@ pub fn load_css() {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn custom_colors_apply_only_when_readable_on_the_theme() {
+        let dark_text = entropy_core::config::HexColor {
+            r: 0x17,
+            g: 0x1A,
+            b: 0x23,
+        };
+        let light_text = entropy_core::config::HexColor {
+            r: 0xC0,
+            g: 0xBF,
+            b: 0xBC,
+        };
+        let accent = entropy_core::config::HexColor {
+            r: 0x31,
+            g: 0x57,
+            b: 0xD5,
+        };
+        // Default dark text: used in Light, ignored in Dark.
+        let light = appearance_css(ThemeMode::Light, Some(&accent), Some(&dark_text));
+        assert!(light.contains("@define-color window_fg_color #171A23;"));
+        let dark = appearance_css(ThemeMode::Dark, Some(&accent), Some(&dark_text));
+        assert!(!dark.contains("window_fg_color"));
+        assert!(appearance_css(ThemeMode::Dark, None, Some(&light_text)).contains("view_fg_color"));
+        assert!(appearance_css(ThemeMode::System, Some(&accent), Some(&light_text)).is_empty());
+    }
 
     fn pb(names: &[&str]) -> Vec<PathBuf> {
         names.iter().map(PathBuf::from).collect()
