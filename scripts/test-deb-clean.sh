@@ -17,7 +17,19 @@ set -euo pipefail
 deb=$(realpath "$1"); shift
 tags=("${@:-24.04}")
 repo=$(cd "$(dirname "$0")/.." && pwd)
+# A real photo from the developer's QA folder when present; otherwise (CI)
+# a deterministic 1200x800 JPEG generated from the committed PNG fixture.
 fixture="$repo/Manual QA Tests/real-world/01-images/wikimedia-photo.jpg"
+if [ ! -f "$fixture" ]; then
+  generated=$(mktemp -d)
+  trap 'rm -rf "$generated"' EXIT
+  fixture="$generated/photo.jpg"
+  python3 - "$repo/tests/fixtures/sample.png" "$fixture" <<'PY'
+import sys
+from PIL import Image
+Image.open(sys.argv[1]).convert("RGB").resize((1200, 800)).save(sys.argv[2], quality=90)
+PY
+fi
 
 for tag in "${tags[@]}"; do
   echo "=== ubuntu:$tag ==="

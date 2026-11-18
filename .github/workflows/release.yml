@@ -56,7 +56,9 @@ jobs:
       - name: Build .deb
         run: scripts/ci/build-linux-release.sh "${{ needs.version.outputs.version }}" "$RUNNER_TEMP/out"
       - name: Clean-install gate
-        run: scripts/test-deb-clean.sh "$(ls "$RUNNER_TEMP"/out/entropy_*_amd64.deb)" 24.04
+        run: |
+          sudo apt-get install -y -qq python3-pil
+          scripts/test-deb-clean.sh "$(ls "$RUNNER_TEMP"/out/entropy_*_amd64.deb)" 24.04
       - uses: actions/upload-artifact@v4
         with:
           name: linux-deb
