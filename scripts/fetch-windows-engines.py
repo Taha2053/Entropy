@@ -231,15 +231,16 @@ def reject_links(tree: Path) -> None:
             raise FetchError(f"extracted tree contains a symlink: {path}")
 
 
-def extract(artifact_id: str, spec: dict, archive: Path, cache: Path) -> Path:
-    target = cache / "extracted" / artifact_id
+def extract(artifact_id: str, spec: dict, archive: Path, extract_root: Path) -> Path:
+    target = extract_root / artifact_id
     marker = target / ".entropy-archive-sha256"
     if marker.is_file() and marker.read_text().strip() == spec["sha256"]:
         print(f"  extracted {artifact_id} (up to date)")
         return target
     if target.exists():
         shutil.rmtree(target)
-    partial = Path(tempfile.mkdtemp(prefix=f"{artifact_id}-", dir=cache))
+    extract_root.mkdir(parents=True, exist_ok=True)
+    partial = Path(tempfile.mkdtemp(prefix=f".{artifact_id}-", dir=extract_root))
     try:
         kind = spec["format"]
         if kind == "zip":
@@ -368,6 +369,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--lock", type=Path, default=DEFAULT_LOCK)
     parser.add_argument("--cache", type=Path, default=Path("/tmp/entropy-win/cache"))
+    parser.add_argument("--extract-dir", type=Path, help="where archives are unpacked (default: <cache>/extracted)")
     parser.add_argument("--sysroot", type=Path, default=Path("/tmp/entropy-win/sysroot"))
     parser.add_argument("--msys2-cache", type=Path, default=Path(tempfile.gettempdir()) / "entropy-msys2-cache")
     parser.add_argument("--refresh-msys2", action="store_true", help="recompute the MSYS2 DLL closure into the lock")
@@ -386,7 +388,7 @@ def main() -> int:
             print(f"{artifact_id} {spec['version']}")
             archive = args.cache / spec["filename"]
             download(spec["url"], archive, spec["sha256"])
-            extract(artifact_id, spec, archive, args.cache)
+            extract(artifact_id, spec, archive, args.extract_dir or args.cache / "extracted")
         if not args.only and "msys2" in lock:
             verify_msys2(lock, args.sysroot)
     except (FetchError, subprocess.CalledProcessError, OSError) as error:

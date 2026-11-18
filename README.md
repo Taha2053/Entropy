@@ -167,6 +167,7 @@ python3 scripts/package-appimage.py \
 
 - [Architecture & Boundaries](docs/ARCHITECTURE.md)
 - [Packaging Guide](docs/PACKAGING.md)
+- [Building releases](docs/RELEASING.md)
 - [Dependency & License Inventory](docs/DEPENDENCIES.md)
 - [Supported Formats & Operations Matrix](docs/FORMATS.md)
 - [Desktop Integration Architecture](docs/DESKTOP_INTEGRATION.md)

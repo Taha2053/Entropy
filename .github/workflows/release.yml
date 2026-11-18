@@ -1,0 +1,114 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without leading v (default: Cargo.toml version + -ci.<run number>)"
+        required: false
+        type: string
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+            v="${GITHUB_REF_NAME#v}"
+          elif [ -n "${INPUT_VERSION:-}" ]; then
+            v="$INPUT_VERSION"
+          else
+            base=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+            v="${base}-ci.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Building version $v"
+
+  linux:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      ENTROPY_CACHE_DIR: ${{ github.workspace }}/.ci-cache
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: .ci-cache
+          key: linux-dl-${{ hashFiles('packaging/engines/*.lock.json') }}
+          restore-keys: linux-dl-
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux
+      - name: Build .deb
+        run: scripts/ci/build-linux-release.sh "${{ needs.version.outputs.version }}" "$RUNNER_TEMP/out"
+      - name: Clean-install gate
+        run: scripts/test-deb-clean.sh "$(ls "$RUNNER_TEMP"/out/entropy_*_amd64.deb)" 24.04
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-deb
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+
+  windows:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      ENTROPY_CACHE_DIR: ${{ github.workspace }}/.ci-cache
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: .ci-cache
+          key: windows-dl-${{ hashFiles('packaging/windows/*.lock.json') }}
+          restore-keys: windows-dl-
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows
+      - name: Build installer
+        run: scripts/ci/build-windows-release.sh "${{ needs.version.outputs.version }}" "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+
+  publish:
+    needs: [version, linux, windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -l
+          sha256sum entropy_*_amd64.deb Entropy-*-x64-setup.exe > SHA256SUMS
+          cat SHA256SUMS
+          flags=()
+          case "$TAG" in *-*) flags+=(--prerelease);; esac
+          gh release create "$TAG" --verify-tag --title "Entropy ${TAG#v}" --generate-notes \
+            "${flags[@]}" entropy_*_amd64.deb Entropy-*-x64-setup.exe SHA256SUMS

@@ -152,3 +152,40 @@ The full wheel needs an X11 session ("Ubuntu on Xorg" / "Plasma (X11)").
 - Not proven: RAR extraction on a real RAR file, PDF→DOCX, Bluetooth transfer
   (needs hardware), live KDE Plasma session, real hardware GPU rendering in a
   fresh install, licence review of the bundled LibreOffice dependency closure.
+
+## 7. Reproducible CI build (`scripts/ci/build-linux-release.sh`)
+
+`scripts/ci/build-linux-release.sh <version> <outdir>` builds `entropy_<version>_amd64.deb` from a clean
+checkout and prints its SHA-256 (`0.2.0-rc.1` becomes the package version `0.2.0~rc.1`). It needs only
+docker: the build runs in the Ubuntu 24.04 image pinned by digest in
+`packaging/engines/ubuntu-debs.lock.json`, so nothing comes from the host. In order:
+
+1. Every apt package (toolchain, GTK runtime, LibreOffice, libheif, libarchive, jpegtran and all their
+   libraries) is downloaded from one dated `snapshot.ubuntu.com` archive, checked against the lock's
+   SHA-256 and installed from local files (`scripts/ci/ubuntu_debs.py`). The lock lists the 400+ changed
+   packages with version, hash and pool path, plus the version of every package the pinned image
+   already contains (`base`). A hash or version mismatch fails the build.
+2. `rustup-init` (hash pinned in `packaging/engines/linux-toolchain.lock.json`) installs Rust 1.97.1.
+3. FFmpeg and PDFium are downloaded and QPDF and Ghostscript are built from their pinned,
+   checksum-verified sources (`scripts/fetch-*.py`, locks in `packaging/engines/`).
+4. `scripts/ci/component_metadata.py` computes the same dependency closure as the stager, finds the
+   owning dpkg package of every bundled Ubuntu library, takes version, `copyright` file and SPDX
+   license from it (best effort for the SPDX mapping; see the licence review caveat below) and refuses
+   any file whose package is not in the lock.
+5. `scripts/stage-engines.py`, `cargo build --release --locked -p entropy-app`,
+   `scripts/package-appimage.py` (AppDir plus offline smoke test) and `scripts/package-deb.py`.
+
+Caches live under `ENTROPY_CACHE_DIR` (default `~/.cache/entropy-ci`: verified `.deb` files, rustup, the
+cargo registry, engine downloads/builds keyed by their lock files); `CARGO_TARGET_DIR` defaults to
+`<repo>/target`; `ENTROPY_WORK_DIR` holds staging scratch (about 5 GiB, removed on exit unless
+`ENTROPY_KEEP_WORK=1`). The script refuses to overwrite an existing output.
+
+Updating the Ubuntu pins: edit `snapshot`/`roots` (or `base_image`) in
+`packaging/engines/ubuntu-debs.lock.json`, run `scripts/ci/build-linux-release.sh --refresh-lock`
+(resolves against the snapshot with an apt simulation; installs nothing), review the diff, and rebuild.
+Pick a snapshot dated after the base image so no base package would have to be downgraded.
+
+Not covered by SHA-256 pins: the Rust toolchain contents (downloaded by rustup over HTTPS from
+static.rust-lang.org) and `ca-certificates`/`python3`, which the first step installs from the live archive
+before the lock replaces them with the pinned versions. The Debian `copyright` SPDX mapping is mechanical
+and unreviewed.
