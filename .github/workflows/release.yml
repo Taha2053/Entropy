@@ -2,7 +2,6 @@ name: Release
 on:
   push:
     tags: ["v*"]
-    branches: ["ci/github-actions"]
   workflow_dispatch:
     inputs:
       version:
