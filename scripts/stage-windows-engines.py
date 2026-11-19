@@ -75,9 +75,9 @@ def spdx(value: str) -> str:
 
 
 class Stager:
-    def __init__(self, lock: dict, cache: Path, sysroot: Path, staging: Path, allow_unsatisfied: bool):
+    def __init__(self, lock: dict, extract_root: Path, sysroot: Path, staging: Path, allow_unsatisfied: bool):
         self.lock = lock
-        self.cache = cache
+        self.extract_root = extract_root
         self.sysroot = sysroot
         self.root = staging
         self.allow_unsatisfied = allow_unsatisfied
@@ -89,7 +89,7 @@ class Stager:
 
     # -- helpers ----------------------------------------------------------------------
     def extracted(self, artifact_id: str) -> Path:
-        tree = self.cache / "extracted" / artifact_id
+        tree = self.extract_root / artifact_id
         marker = tree / ".entropy-archive-sha256"
         expected = self.lock["artifacts"][artifact_id]["sha256"]
         if not marker.is_file() or marker.read_text().strip() != expected:
@@ -460,7 +460,7 @@ def stage(args: argparse.Namespace) -> int:
     lock = json.loads(args.lock.read_text())
     staging = Path(tempfile.mkdtemp(prefix=".stage-", dir=dest.parent))
     try:
-        stager = Stager(lock, args.cache, args.sysroot, staging, args.allow_unsatisfied)
+        stager = Stager(lock, args.extract_dir or args.cache / "extracted", args.sysroot, staging, args.allow_unsatisfied)
         stager.stage_artifacts()
         stager.stage_msys2()
         stager.fill_runtime()
@@ -494,6 +494,7 @@ def main() -> int:
     parser.add_argument("--verify", type=Path, metavar="ROOT", help="verify an already staged root and exit")
     parser.add_argument("--lock", type=Path, default=DEFAULT_LOCK)
     parser.add_argument("--cache", type=Path, default=Path("/tmp/entropy-win/cache"))
+    parser.add_argument("--extract-dir", type=Path, help="unpacked archives from fetch-windows-engines.py (default: <cache>/extracted)")
     parser.add_argument("--sysroot", type=Path, default=Path("/tmp/entropy-win/sysroot"))
     parser.add_argument("--allow-unsatisfied", action="store_true",
                         help="publish even if verification reports problems (they are still printed)")

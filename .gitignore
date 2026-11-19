@@ -18,3 +18,4 @@ __pycache__/
 /*bundle*/
 /temp_*/
 /Manual QA Tests/
+.ci-cache/
