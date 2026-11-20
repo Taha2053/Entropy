@@ -1,0 +1,11 @@
+{
+  "name": "llvm-mingw",
+  "version": "20261104",
+  "variant": "ucrt-ubuntu-22.04-x86_64",
+  "url": "https://github.com/mstorsjo/llvm-mingw/releases/download/20261104/llvm-mingw-20261104-ucrt-ubuntu-22.04-x86_64.tar.xz",
+  "filename": "llvm-mingw-20261104-ucrt-ubuntu-22.04-x86_64.tar.xz",
+  "sha256": "919380403de87dca3c581c2053230cd298af5e891286628ba0613b7fed370926",
+  "size": 84104244,
+  "top_dir": "llvm-mingw-20261104-ucrt-ubuntu-22.04-x86_64",
+  "license": "Apache-2.0 WITH LLVM-exception (toolchain driver and LLVM); mingw-w64 runtime: ZPL-2.1 / public domain"
+}
