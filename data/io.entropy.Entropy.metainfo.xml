@@ -70,6 +70,11 @@
     <mediatype>application/gzip</mediatype>
   </provides>
   <releases>
+    <release version="0.2.0" date="2026-11-19" type="development">
+      <description>
+        <p>Windows port, Bluetooth sharing on KDE and Windows, Float Shelf fixes with file icons and thumbnails, theme and text colour fixes, action error notifications, and automated builds.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-11-05">
       <description>
         <p>Initial foundation release providing the desktop shell, content detection, contextual radial wheel interface, and local settings.</p>
