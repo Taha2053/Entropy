@@ -251,6 +251,7 @@ enum WheelState {
 }
 struct CategoryChipWidgets {
     unit: gtk::Box,
+    icon: gtk::Image,
     keycap: gtk::Label,
     desc: gtk::Label,
 }
@@ -381,26 +382,32 @@ impl RadialWheel {
         selection_badge.set_can_target(false);
         content.put(&selection_badge, 0.0, 0.0);
 
-        // Modifier hints above the wheel: one compact row of
-        // "Shift Convert · Ctrl Tools · Alt Actions" pills.
+        // Category switcher above the wheel: one pill-shaped track. Every
+        // category shows its icon; the active one is a raised inner pill that
+        // also shows its name and the modifier key that selects it.
         let category_chip_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(4)
+            .spacing(2)
             .halign(gtk::Align::Center)
             .css_classes(["wheel-category-chips"])
             .build();
-        let chip_data = [("Shift", "Convert"), ("Ctrl", "Tools"), ("Alt", "Actions")];
+        let chip_data = [
+            ("Shift", "Convert", "entropy-convert-symbolic"),
+            ("Ctrl", "Tools", "entropy-advanced-symbolic"),
+            ("Alt", "Actions", "entropy-folder-symbolic"),
+        ];
         let mut category_chips = Vec::new();
-        for (key, desc_text) in chip_data {
+        for (key, desc_text, icon_name) in chip_data {
             let unit = gtk::Box::builder()
                 .orientation(gtk::Orientation::Horizontal)
-                .spacing(5)
+                .spacing(6)
                 .valign(gtk::Align::Center)
                 .css_classes(["wheel-category-unit"])
                 .build();
-            let keycap = gtk::Label::builder()
-                .label(key)
-                .css_classes(["wheel-keycap"])
+            let icon = gtk::Image::builder()
+                .icon_name(icon_name)
+                .pixel_size(16)
+                .css_classes(["wheel-category-icon"])
                 .valign(gtk::Align::Center)
                 .build();
             let desc = gtk::Label::builder()
@@ -408,13 +415,24 @@ impl RadialWheel {
                 .css_classes(["wheel-keycap-desc"])
                 .valign(gtk::Align::Center)
                 .build();
-            unit.append(&keycap);
+            let keycap = gtk::Label::builder()
+                .label(key)
+                .css_classes(["wheel-keycap"])
+                .valign(gtk::Align::Center)
+                .build();
+            unit.append(&icon);
             unit.append(&desc);
+            unit.append(&keycap);
             unit.update_property(&[gtk::accessible::Property::Label(&format!(
                 "Hold {key} for {desc_text}"
             ))]);
             category_chip_box.append(&unit);
-            category_chips.push(CategoryChipWidgets { unit, keycap, desc });
+            category_chips.push(CategoryChipWidgets {
+                unit,
+                icon,
+                keycap,
+                desc,
+            });
         }
         category_chip_box.set_can_target(false);
         content.put(&category_chip_box, 0.0, 0.0);
@@ -1000,18 +1018,8 @@ fn position_static_widgets(inner: &WheelInner) {
     let ring_bottom = cy + outer + SELECTED_EXPAND_PX + 6.0;
     let side_width = size - 12.0;
 
-    // Modifier hints: every hint shows its word when the row fits; otherwise
-    // inactive hints collapse to their key so the row never exceeds the wheel.
-    for chip in &inner.category_chips {
-        chip.desc.set_visible(true);
-    }
-    let (mut cw, mut ch) = natural_size(&inner.category_chip_box);
-    if cw > side_width {
-        for chip in &inner.category_chips {
-            chip.desc.set_visible(chip.unit.has_css_class("active"));
-        }
-        (cw, ch) = natural_size(&inner.category_chip_box);
-    }
+    // Category switcher: only the active pill carries words (set in update_hub).
+    let (cw, ch) = natural_size(&inner.category_chip_box);
     inner.content.move_(
         &inner.category_chip_box,
         (cx - cw / 2.0).max(0.0),
@@ -1307,6 +1315,7 @@ fn update_hub(inner: &WheelInner) {
         let active = index == active_chip;
         for widget in [
             chip.unit.upcast_ref::<gtk::Widget>(),
+            chip.icon.upcast_ref(),
             chip.keycap.upcast_ref(),
             chip.desc.upcast_ref(),
         ] {
@@ -1316,6 +1325,8 @@ fn update_hub(inner: &WheelInner) {
                 widget.remove_css_class("active");
             }
         }
+        chip.desc.set_visible(active);
+        chip.keycap.set_visible(active);
         chip.unit
             .update_state(&[gtk::accessible::State::Selected(Some(active))]);
     }
