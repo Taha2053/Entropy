@@ -67,6 +67,10 @@ jobs:
         with:
           path: ~/.cache/entropy-ci/win-check
           key: win-check-${{ hashFiles('packaging/windows/*.lock.json') }}
+      - name: Prefetch engine mirror
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci/prefetch-mirror.sh "$HOME/.cache/entropy-ci/win-check"
       - name: Fetch llvm-mingw and MSYS2 sysroot
         run: |
           set -euo pipefail
@@ -75,7 +79,12 @@ jobs:
           if [ ! -d "$root/llvm-mingw" ]; then
             url=$(jq -r .url packaging/windows/llvm-mingw.lock.json)
             sha=$(jq -r .sha256 packaging/windows/llvm-mingw.lock.json)
-            curl -fsSL "$url" -o "$root/llvm-mingw.tar.xz"
+            mirror="$root/mirror/$(jq -r .filename packaging/windows/llvm-mingw.lock.json)"
+            if [ -f "$mirror" ] && [ ! -L "$mirror" ] && [ "$(sha256sum "$mirror" | cut -d' ' -f1)" = "$sha" ]; then
+              cp "$mirror" "$root/llvm-mingw.tar.xz"
+            else
+              curl -fsSL "$url" -o "$root/llvm-mingw.tar.xz"
+            fi
             echo "$sha  $root/llvm-mingw.tar.xz" | sha256sum -c -
             mkdir "$root/llvm-mingw.tmp"
             tar -xJf "$root/llvm-mingw.tar.xz" -C "$root/llvm-mingw.tmp" --strip-components=1

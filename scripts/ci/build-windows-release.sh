@@ -42,6 +42,8 @@ outdir="$(realpath -m "$2")"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cache="$(realpath -m "${ENTROPY_CACHE_DIR:-$HOME/.cache/entropy-ci}")"
 installer="Entropy-${version}-x64-setup.exe"
+# A release mirror prefetched by scripts/ci/prefetch-mirror.sh; every download is still SHA-256 verified.
+if [ -z "${ENTROPY_ENGINE_MIRROR:-}" ] && [ -d "$cache/mirror" ]; then export ENTROPY_ENGINE_MIRROR="$cache/mirror"; fi
 
 for f in "$outdir/$installer" "$outdir/$installer.sha256"; do
     [ ! -e "$f" ] && [ ! -L "$f" ] || die "$f exists; refusing to overwrite"
@@ -126,9 +128,16 @@ llvm_file="$cache/downloads/llvm-mingw/$(lock_field "$llvm_lock" filename)"
 llvm_sha="$(lock_field "$llvm_lock" sha256)"
 if [ ! -f "$llvm_file" ] || [ "$(sha256sum "$llvm_file" | cut -d' ' -f1)" != "$llvm_sha" ]; then
     rm -f "$llvm_file.part"
-    curl --fail --location --silent --show-error --retry 3 --output "$llvm_file.part" "$(lock_field "$llvm_lock" url)"
-    [ "$(sha256sum "$llvm_file.part" | cut -d' ' -f1)" = "$llvm_sha" ] \
-        || { rm -f "$llvm_file.part"; die "checksum mismatch for $(lock_field "$llvm_lock" url)"; }
+    mirror_file="${ENTROPY_ENGINE_MIRROR:+$ENTROPY_ENGINE_MIRROR/$(basename "$llvm_file")}"
+    if [ -n "$mirror_file" ] && [ -f "$mirror_file" ] && [ ! -L "$mirror_file" ] \
+        && [ "$(sha256sum "$mirror_file" | cut -d' ' -f1)" = "$llvm_sha" ]; then
+        log "using mirror copy of $(basename "$llvm_file")"
+        cp "$mirror_file" "$llvm_file.part"
+    else
+        curl --fail --location --silent --show-error --retry 3 --output "$llvm_file.part" "$(lock_field "$llvm_lock" url)"
+        [ "$(sha256sum "$llvm_file.part" | cut -d' ' -f1)" = "$llvm_sha" ] \
+            || { rm -f "$llvm_file.part"; die "checksum mismatch for $(lock_field "$llvm_lock" url)"; }
+    fi
     mv -f "$llvm_file.part" "$llvm_file"
 fi
 mkdir -p "$work/toolchain"
