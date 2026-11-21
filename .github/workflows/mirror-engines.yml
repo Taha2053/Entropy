@@ -1,0 +1,21 @@
+name: Mirror engines
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1"
+concurrency:
+  group: mirror-engines
+  cancel-in-progress: false
+permissions:
+  contents: write
+jobs:
+  mirror:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Mirror pinned archives into the engine-mirror release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 scripts/ci/mirror-engines.py

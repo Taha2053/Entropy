@@ -24,6 +24,9 @@ import sys
 import tempfile
 import urllib.request
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import engine_mirror  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_LOCK = ROOT / "packaging" / "windows" / "innosetup.lock.json"
 DEFAULT_CACHE = Path("/tmp/entropy-win/cache")
@@ -51,6 +54,11 @@ def download(lock: dict, cache: Path) -> Path:
         if sha256_file(target) == lock["sha256"]:
             return target
         sys.exit(f"error: cached {target} has wrong checksum; remove it and retry")
+    staged = cache / (".mirror-" + lock["filename"])
+    staged.unlink(missing_ok=True)
+    if engine_mirror.fetch(lock["filename"], lock["sha256"], staged):
+        os.replace(staged, target)
+        return target
     request = urllib.request.Request(lock["url"], headers={"User-Agent": "entropy-build/1"})
     with tempfile.NamedTemporaryFile(dir=cache, prefix=".innosetup-", delete=False) as tmp:
         tmp_path = Path(tmp.name)

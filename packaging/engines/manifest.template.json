@@ -12,19 +12,19 @@
     },
     "ffmpeg": {
       "path": "engines/ffmpeg",
-      "version": "8.1.3-34-ga35157abb9",
+      "version": "8.1.3-39-g660b5aa7db",
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "license": "GPL-3.0-or-later",
-      "source": "https://github.com/BtbN/FFmpeg-Builds/releases/tag/autobuild-2026-11-05-12-48",
+      "source": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-21-12-37",
       "executable": true,
       "libraries": []
     },
     "ffprobe": {
       "path": "engines/ffprobe",
-      "version": "8.1.3-34-ga35157abb9",
+      "version": "8.1.3-39-g660b5aa7db",
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "license": "GPL-3.0-or-later",
-      "source": "https://github.com/BtbN/FFmpeg-Builds/releases/tag/autobuild-2026-11-05-12-48",
+      "source": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-21-12-37",
       "executable": true,
       "libraries": []
     },

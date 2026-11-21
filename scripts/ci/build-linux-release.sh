@@ -64,6 +64,8 @@ host_main() {
   cache=$(realpath -m "${ENTROPY_CACHE_DIR:-$HOME/.cache/entropy-ci}")
   target=$(realpath -m "${CARGO_TARGET_DIR:-$repo/target}")
   mkdir -p "$cache"
+  # A release mirror prefetched by scripts/ci/prefetch-mirror.sh; fetchers verify every SHA-256 anyway.
+  if [ -z "${ENTROPY_ENGINE_MIRROR:-}" ] && [ -d "$cache/mirror" ]; then export ENTROPY_ENGINE_MIRROR="$cache/mirror"; fi
 
   if [ "$refresh" = 1 ]; then
     exec docker run --rm --init -e ENTROPY_CI_INNER=refresh -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
@@ -80,6 +82,12 @@ host_main() {
   local mounts=(-v "$repo:$repo:ro" -v "$cache:$cache" -v "$out:$out" -v "$work:$work")
   mounts+=(-v "$target:$target")   # may be nested inside the read-only repo mount
   local passthrough=()
+  if [ -n "${ENTROPY_ENGINE_MIRROR:-}" ]; then
+    local mirror
+    mirror=$(realpath -m "$ENTROPY_ENGINE_MIRROR")
+    mounts+=(-v "$mirror:$mirror:ro")
+    passthrough+=(-e "ENTROPY_ENGINE_MIRROR=$mirror")
+  fi
   [ -z "${RUSTUP_DIST_SERVER:-}" ] || passthrough+=(-e "RUSTUP_DIST_SERVER=$RUSTUP_DIST_SERVER")
 
   # ENTROPY_KEEP_CONTAINER=1 keeps the stopped container (named entropy-ci-linux-build) so a failed

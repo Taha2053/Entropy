@@ -15,7 +15,7 @@ Versions are pinned in `Cargo.lock`, packaging manifests, and engine checksum fi
 | fast_image_resize | 6.1.0 | MIT | bounded-memory resize |
 | oxipng | 9.1.5 | MIT | PNG optimization |
 | lopdf | 0.36.0 | MIT | structural PDF edits, organizer export, validation, and lossless-compression fallback |
-| FFmpeg / FFprobe | 8.1.3-34-ga35157abb9 | GPL-3.0-or-later (staged artifact metadata) | required private executables (video and audio) |
+| FFmpeg / FFprobe | 8.1.3-39-g660b5aa7db | GPL-3.0-or-later (staged artifact metadata) | required private executables (video and audio) |
 | qpdf | 12.4.0 | Apache-2.0 | optional private executable for lossless PDF optimization; `lopdf` fallback |
 | PDFium | 159.0.8138.0 | BSD-3-Clause and third-party notices | staged because `scripts/stage-engines.py` requires `--libpdfium`; no runtime backend calls it |
 | Ghostscript | 10.05.0 | AGPL-3.0-or-later | required; ROM-resource build from `scripts/fetch-ghostscript.py` (`--disable-fontconfig`, `--with-drivers=pdfwrite,png16m,jpeg`, no X/CUPS/GTK); lossy PDF compression and page/slide rendering |
@@ -83,7 +83,7 @@ Object Push client in `crates/entropy-app/src/obex.rs`.
 ## Reproducibility and updates
 
 - Source URLs, checksums, and observed artifact metadata live under `packaging/engines/`.
-- The pinned FFmpeg/FFprobe artifact is the GPL static BtbN build named in `ffmpeg.lock.json`.
+- The pinned FFmpeg/FFprobe artifact is the GPL static FFmpeg-Builds (formerly BtbN) build named in `ffmpeg.lock.json`. Its autobuild URL expires after about two weeks, so every pinned archive is also kept in the private `engine-mirror` GitHub release (see `packaging/engines/README.md`).
 - Ghostscript packaging preserves AGPL notices; distribution must also satisfy the corresponding-source obligation.
 - `cargo vendor` and locked builds are used for release artifacts.
 - Engine updates require checksum refresh, license-diff review, representative backend tests, malicious-input tests, and clean Ubuntu package verification.

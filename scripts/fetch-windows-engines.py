@@ -37,6 +37,7 @@ import urllib.request
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import engine_mirror  # noqa: E402
 import winpe  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,6 +72,11 @@ def download(url: str, destination: Path, expected: str) -> None:
         print(f"  cached {destination.name}")
         return
     destination.parent.mkdir(parents=True, exist_ok=True)
+    partial = destination.with_name(destination.name + ".part")
+    partial.unlink(missing_ok=True)
+    if engine_mirror.fetch(destination.name, expected, partial):
+        os.replace(partial, destination)
+        return
     partial = destination.with_name(destination.name + ".part")
     print(f"  downloading {url}")
     request = urllib.request.Request(url, headers=USER_AGENT)

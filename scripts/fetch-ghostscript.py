@@ -27,6 +27,9 @@ import tempfile
 import urllib.parse
 import urllib.request
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import engine_mirror  # noqa: E402
+
 MAX_ARCHIVE_BYTES = 128 * 1024 * 1024  # 128 MiB
 MAX_MEMBER_BYTES = 256 * 1024 * 1024  # 256 MiB
 MAX_EXTRACTED_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
@@ -300,7 +303,8 @@ def main() -> int:
         else:
             verify_url(lock["url"])
             archive_path = tmp_path / lock["name"]
-            download(lock["url"], archive_path)
+            if not engine_mirror.fetch(lock["name"], expected_sha256, archive_path):
+                download(lock["url"], archive_path)
 
         actual_sha256 = file_sha256(archive_path)
         if actual_sha256 != expected_sha256:
