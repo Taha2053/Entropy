@@ -9,10 +9,14 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import shutil
+import sys
 import tarfile
 import tempfile
 import urllib.parse
 import urllib.request
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import engine_mirror  # noqa: E402
 
 MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
 MAX_MEMBER_BYTES = 128 * 1024 * 1024
@@ -95,7 +99,8 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="entropy-pdfium-") as temporary:
         temporary_path = Path(temporary)
         archive = temporary_path / lock["name"]
-        download(lock["url"], archive)
+        if not engine_mirror.fetch(lock["name"], expected, archive):
+            download(lock["url"], archive)
         actual = sha256(archive)
         if actual != expected:
             raise RuntimeError(f"PDFium checksum mismatch: expected {expected}, got {actual}")

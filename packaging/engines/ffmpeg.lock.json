@@ -1,10 +1,10 @@
 {
-  "name": "ffmpeg-n8.1.3-34-ga35157abb9-linux64-gpl-8.1.tar.xz",
-  "version": "8.1.3-34-ga35157abb9",
-  "ffmpeg_commit": "a35157abb9",
+  "name": "ffmpeg-n8.1.3-39-g660b5aa7db-linux64-gpl-8.1.tar.xz",
+  "version": "8.1.3-39-g660b5aa7db",
+  "ffmpeg_commit": "660b5aa7db",
   "variant": "linux64-gpl-static",
-  "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-05-12-48/ffmpeg-n8.1.3-34-ga35157abb9-linux64-gpl-8.1.tar.xz",
-  "sha256": "1bbd8ff31a24ecbe0714f21e47cc0c4382cc51340c32d5d35fc6fda44e168ab5",
+  "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-21-12-37/ffmpeg-n8.1.3-39-g660b5aa7db-linux64-gpl-8.1.tar.xz",
+  "sha256": "85d6d2c617fa4e2bee9ea105b5532c66ac866ada0a9a650a088e6fb096c7eeff",
   "license": "GPL-3.0-or-later",
-  "source": "https://github.com/BtbN/FFmpeg-Builds/releases/tag/autobuild-2026-11-05-12-48"
+  "source": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-21-12-37"
 }

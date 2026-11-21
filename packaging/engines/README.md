@@ -157,3 +157,18 @@ non-system import resolves beside its importer.
 Updating a pin: change the URL/version/`sha256` in the lock, rerun `fetch`, then `stage`. `heif-dec`
 on Windows is libheif's own CLI (same name and `--quiet --strict <in> <out.png>` usage as the Linux
 stage; it also accepts the encoder arguments used by `heif.rs`).
+
+## Engine source mirror
+
+Upstream autobuild hosts (FFmpeg-Builds) delete artifacts after about two weeks, so pinned URLs
+go stale. The `engine-mirror` release of this repository holds byte-identical copies of every
+pinned archive from `packaging/engines/*.lock.json` and the Windows `engines`, `llvm-mingw` and
+`innosetup` locks (Ubuntu snapshot, rustup and MSYS2 hosts are durable and not mirrored).
+
+- `.github/workflows/mirror-engines.yml` (manual + weekly) runs `scripts/ci/mirror-engines.py`, which
+  downloads any missing archive, verifies the lock SHA-256, and uploads it. `--dry-run` lists the plan.
+- `scripts/ci/prefetch-mirror.sh <cache-dir>` downloads the release into `<cache-dir>/mirror`; the
+  release build scripts export it as `ENTROPY_ENGINE_MIRROR`.
+- The fetch scripts use `$ENTROPY_ENGINE_MIRROR/<lock filename>` only when its SHA-256 matches the
+  lock, otherwise they fall back to the upstream URL. The pin is always verified.
+- When bumping a pin, run the mirror workflow before the old upstream artifact expires.
