@@ -8,6 +8,7 @@ caller falls back to the upstream URL, which is verified against the same pin.
 
 from __future__ import annotations
 
+import sys
 import hashlib
 import os
 from pathlib import Path
@@ -44,5 +45,6 @@ def fetch(name: str, sha256: str, destination: Path) -> bool:
         return False
     with source.open("rb") as src, destination.open("xb") as out:
         shutil.copyfileobj(src, out, length=1024 * 1024)
-    print(f"  using mirror copy of {name}")
+    # stderr: callers such as fetch-innosetup.py print a result path on stdout.
+    print(f"  using mirror copy of {name}", file=sys.stderr)
     return True
