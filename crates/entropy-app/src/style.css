@@ -185,24 +185,40 @@
     color: alpha(@window_fg_color, 0.6);
 }
 
-/* Modifier hints: one compact row of key + word pills above the wheel. */
+/* Category switcher: a pill track above the wheel holding one icon per
+   category; the active category is a raised inner pill with its name and key.
+   The overlay window is transparent, so every surface stays opaque. */
 .wheel-category-chips {
-    padding: 0;
+    padding: 3px;
+    border-radius: 999px;
+    border: 1px solid alpha(@accent_color, 0.35);
+    background-color: @window_bg_color;
+    background-image: linear-gradient(alpha(@accent_bg_color, 0.22), alpha(@accent_bg_color, 0.22));
+    box-shadow: 0 4px 14px alpha(black, 0.22);
 }
 
 .wheel-category-unit {
-    padding: 2px 8px 2px 3px;
-    border-radius: 6px;
-    border: 1px solid alpha(@window_fg_color, 0.12);
-    background: alpha(@window_bg_color, 0.92);
+    min-height: 26px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    transition: background-color 160ms ease-out, border-color 160ms ease-out, padding 160ms ease-out;
 }
 
-/* The overlay window is transparent: keep the chip's opaque surface and
-   layer the accent tint on top, or the desktop shows through dark. */
 .wheel-category-unit.active {
-    border-color: alpha(@accent_color, 0.55);
-    background-color: alpha(@window_bg_color, 0.92);
-    background-image: linear-gradient(alpha(@accent_bg_color, 0.14), alpha(@accent_bg_color, 0.14));
+    padding: 3px 6px 3px 12px;
+    border-color: alpha(white, 0.55);
+    background-color: alpha(@window_bg_color, 0.96);
+    background-image: linear-gradient(alpha(white, 0.10), alpha(@accent_bg_color, 0.10));
+    box-shadow: 0 1px 3px alpha(black, 0.18), inset 0 1px alpha(white, 0.35);
+}
+
+.wheel-category-icon {
+    color: alpha(@window_fg_color, 0.62);
+}
+
+.wheel-category-icon.active {
+    color: @window_fg_color;
 }
 
 .wheel-keycap {
@@ -220,8 +236,12 @@
     color: @accent_fg_color;
 }
 
+.wheel-category-unit .wheel-keycap {
+    border-radius: 999px;
+}
+
 .wheel-keycap-desc {
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
     color: alpha(@window_fg_color, 0.7);
 }
