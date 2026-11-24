@@ -56,7 +56,7 @@ Compilation and source reuse are not runtime or visual acceptance.
 | X11 threshold-to-show at least as fast as GTK | Unmeasured; the recorded baseline is exec-to-settings-window, not hold latency |
 | No first/subsequent-show flash or box | Unaccepted; human check required |
 | Smooth wheel animation | Unaccepted; human check required |
-| Release selection, rapid motion, category changes and cancellation | Native origin and overflow regressions covered by unit tests; end-to-end gesture scenarios still required |
+| Release selection, rapid motion, category changes and cancellation | Real Dolphin hold/release conversion and short-tap, center-release, Escape and native window-close cancellation passed; same native wheel window reused. Rapid motion, category changes and XDND still need end-to-end checks |
 | Every conversion has identical output | Existing engine tests pass; full bundled-engine migration matrix and independent validators still required |
 | Appearance, accent, fonts and shortcuts | Initial appearance/settings draft UI exists; font customization, shortcuts and complete six-page parity are not implemented |
 | Windows gesture, transparent window and packaging | GNU-target compilation and warnings-denied Clippy pass; native Windows runtime and installer validation absent |
@@ -73,7 +73,7 @@ Compilation and source reuse are not runtime or visual acceptance.
 | Windowless daemon and tray | Pre-created hidden main/wheel windows; private-display tray Open/Quit smoke available |
 | Wheel rendering | Website glass SVG, icons and spring loop reused; native placement and overflow fixes tested |
 | Native hold/drag state machines | Shared `entropy-desktop` extraction; complete end-to-end parity not accepted |
-| Settings General/Wheel/Actions/Output/Shortcuts/Advanced | Partial draft/Save/Cancel/Reset surface only; per-kind action visibility, modifier remapping, hold/sticky configuration, autostart, shortcuts and font customization still missing |
+| Settings General/Wheel/Actions/Output/Shortcuts/Advanced | Draft/Save/Cancel/Reset and close-discard checked through accessibility; per-kind action visibility, modifier remapping and hold/drag timing implemented; sticky configuration, autostart, shortcuts and font customization still missing |
 | Onboarding | Basic modifier instructions and persisted dismissal |
 | Jobs/history/status | Events, progress, cancellation, clear/refresh history; complete GTK job/output-access parity not accepted |
 | Operation dialogs | Not migrated |
@@ -84,7 +84,7 @@ Compilation and source reuse are not runtime or visual acceptance.
 | File actions, clipboard, safe Move/Rename | Not migrated |
 | Notifications and sound | Not migrated |
 | Bluetooth/sharing | Not migrated |
-| Native file/colour dialogs | File picker command exists; complete surface parity not accepted |
+| Native file/colour dialogs | File/output-folder picker commands exist; output-folder cancellation checked; complete surface parity not accepted |
 | Launch flags and file-manager actions | Not migrated to Tauri |
 | Ubuntu/Windows installers and private engine resources | Not accepted; do not install or replace GTK with a raw Tauri artifact |
 
@@ -101,6 +101,10 @@ before Tauri is offered as the application frontend.
 - `cargo check --locked -p entropy-tauri --target x86_64-pc-windows-gnu`: passed.
 - `cargo clippy --locked -p entropy-tauri --target x86_64-pc-windows-gnu -- -D warnings`: passed.
 - Bundled-frontend private-display smoke: native tray registration, Open maps main, Quit exits cleanly.
+- Settings accessibility smoke: Save/Cancel/Reset, per-kind WebP visibility persistence, discard on native window close and native output-folder cancellation passed. Tests used a private display and bus; no pixels were inspected.
+- Real Dolphin Shift-hold/release converted a PNG fixture to WebP. Pillow reopened the output; the source SHA-256 was unchanged. The latest single 458.54 ms press-to-map sample includes the 350 ms hold delay and is not threshold-to-visible acceptance.
+- Nine bundled-engine real-media operations reopened with FFprobe and retained the source digest: WebM, Opus, AIFF, WMA, AAC, MOV, AVI, WMV and trimming.
+- Native cancellation smoke passed for short tap, center release, Escape and window close while Shift remained held. No additional output or source change occurred; subsequent shows reused the native wheel XID. Each case reselects files because Dolphin itself clears selection on Escape.
 
 The native smoke used `--features custom-protocol` and
 `--config 'profile.dev.package.entropy-engine.opt-level=2'`. With the entire engine
@@ -114,3 +118,25 @@ artifacts were not deleted: validation continued with
 `CARGO_TARGET_DIR=/tmp/entropy-tauri-validation.E6R7mN`, debug information disabled
 and incremental compilation disabled. No installed binary, user service or live
 desktop was replaced. No screenshot, recording or pixel inspection was performed.
+
+### Additional wheel and processing checks
+
+- Three native wheel regressions pass: cursor-centered placement at scales 1/2,
+  overflow mapping and displayed slice centers for every supported wedge count.
+- The wheel uses the shared magnetic `Seg`, hides disabled categories, displays
+  saved modifier assignments, and applies saved accent/theme/motion preferences.
+- The opt-in real media suite passed against `/opt/entropy/usr`: WebM, Opus, AIFF,
+  WMA, AAC, MOV, AVI, WMV and trimming. Each output was reopened directly with the
+  verified FFprobe executable and the source BLAKE3 digest
+  remained unchanged. This is representative processing proof, not every-format
+  migration acceptance.
+
+Reproduce the real media check with:
+
+```bash
+ENTROPY_MEDIA_TEST_BUNDLE=/opt/entropy/usr \
+CARGO_TARGET_DIR=/tmp/entropy-tauri-validation.E6R7mN \
+CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+cargo test --locked -p entropy-engine --test media_real \
+  --config 'profile.test.package.entropy-engine.opt-level=2' -- --ignored --nocapture
+```

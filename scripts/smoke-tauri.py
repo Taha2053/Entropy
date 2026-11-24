@@ -18,6 +18,7 @@ import dbus
 import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
+from x11_smoke import request_window_close
 
 WATCHER = "org.kde.StatusNotifierWatcher"
 ITEM = "org.kde.StatusNotifierItem"
@@ -36,10 +37,145 @@ def menu_id(node, wanted: str) -> int:
     return -1
 
 
+def check_settings(xdotool: Path, main_window: str, reopen) -> None:
+    """Exercise real webview controls through accessibility, never pixels."""
+    import gi
+    import tomllib
+
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi
+
+    config = Path(os.environ["XDG_CONFIG_HOME"]) / "entropy" / "settings.toml"
+
+    def wait_for(predicate, description):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            while GLib.MainContext.default().pending():
+                GLib.MainContext.default().iteration(False)
+            try:
+                value = predicate()
+                if value:
+                    return value
+            except GLib.Error:
+                pass
+            time.sleep(0.05)
+        raise RuntimeError(f"settings smoke timed out: {description}")
+
+    def find_control(label, switch=False):
+        queue = [Atspi.get_desktop(0)]
+        visited = 0
+        while queue and visited < 512:
+            node = queue.pop(0)
+            visited += 1
+            try:
+                name = node.get_name() or ""
+                role = node.get_role_name()
+                if (name == label or name.startswith(label + " ")) and (
+                    not switch or role in ("check box", "toggle button", "switch")
+                ):
+                    action = node.get_action_iface()
+                    if action is not None and action.get_n_actions() > 0:
+                        return node
+                for index in range(min(node.get_child_count(), 128)):
+                    child = node.get_child_at_index(index)
+                    if child is not None:
+                        queue.append(child)
+            except GLib.Error:
+                continue
+        return None
+
+    def activate(label, switch=False):
+        node = wait_for(lambda: find_control(label, switch), label)
+        if not node.get_action_iface().do_action(0):
+            raise RuntimeError(f"could not activate {label}")
+
+    def checked(label):
+        node = find_control(label, True)
+        return node is not None and node.get_state_set().contains(Atspi.StateType.CHECKED)
+
+    activate("Settings")
+    wait_for(lambda: checked("Open on modifier hold"), "default hold setting")
+    activate("Open on modifier hold", True)
+    wait_for(lambda: not checked("Open on modifier hold"), "draft hold setting")
+    activate("Save")
+    wait_for(
+        lambda: config.is_file() and tomllib.loads(config.read_text())["select_hold_enabled"] is False,
+        "saved Rust configuration",
+    )
+
+    activate("Open on modifier hold", True)
+    wait_for(lambda: checked("Open on modifier hold"), "unsaved hold change")
+    activate("Cancel")
+    wait_for(lambda: not checked("Open on modifier hold"), "cancel restores saved setting")
+    assert tomllib.loads(config.read_text())["select_hold_enabled"] is False
+
+    wait_for(lambda: checked("WebP"), "Rust action visibility catalog")
+    activate("WebP", True)
+    activate("Save")
+    wait_for(
+        lambda: any(
+            entry["kind"] == "Image" and entry["action"].get("Convert") == "WebP"
+            for entry in tomllib.loads(config.read_text())["hidden_wheel_actions"]
+        ),
+        "saved per-kind action visibility",
+    )
+    activate("WebP", True)
+    activate("Cancel")
+    wait_for(lambda: not checked("WebP"), "cancel restores action visibility")
+
+    activate("Reset All Settings")
+    wait_for(lambda: checked("Open on modifier hold"), "Rust defaults preview")
+    assert tomllib.loads(config.read_text())["select_hold_enabled"] is False, "reset persisted without Save"
+    activate("Cancel")
+    wait_for(lambda: not checked("Open on modifier hold"), "cancel discards reset")
+
+    before = config.read_bytes()
+    activate("Choose folder")
+    chooser = wait_for(
+        lambda: subprocess.run(
+            [str(xdotool), "search", "--onlyvisible", "--name", "^Choose output folder$"],
+            text=True, capture_output=True, check=False,
+        ).stdout.strip(),
+        "native output folder picker",
+    ).splitlines()[0]
+    subprocess.run([str(xdotool), "windowfocus", "--sync", chooser], check=True)
+    subprocess.run([str(xdotool), "key", "Escape"], check=True)
+    wait_for(
+        lambda: subprocess.run(
+            [str(xdotool), "search", "--onlyvisible", "--name", "^Choose output folder$"],
+            text=True, capture_output=True, check=False,
+        ).returncode != 0,
+        "folder picker cancellation",
+    )
+    assert config.read_bytes() == before, "cancelled picker changed settings"
+    activate("Open on modifier hold", True)
+    wait_for(lambda: checked("Open on modifier hold"), "unsaved change before close")
+    request_window_close(main_window)
+    wait_for(
+        lambda: subprocess.run(
+            [str(xdotool), "search", "--onlyvisible", "--name", "^Entropy$"],
+            text=True, capture_output=True, check=False,
+        ).returncode != 0,
+        "main window close-to-tray",
+    )
+    reopen()
+    wait_for(
+        lambda: subprocess.run(
+            [str(xdotool), "search", "--onlyvisible", "--name", "^Entropy$"],
+            text=True, capture_output=True, check=False,
+        ).returncode == 0,
+        "main window reopen",
+    )
+    wait_for(lambda: not checked("Open on modifier hold"), "close discards unsaved draft")
+    assert config.read_bytes() == before, "closing persisted an unsaved draft"
+    print("PASS: settings Save/Cancel/Reset, per-kind visibility, close discard and native folder cancellation")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--xdotool", type=Path, required=True)
+    parser.add_argument("--check-settings", action="store_true")
     args = parser.parse_args()
     if not os.environ.get("DISPLAY") or os.environ["DISPLAY"] == ":0":
         parser.error("a private nonzero X11 display is required")
@@ -49,6 +185,10 @@ def main() -> int:
 
     DBusGMainLoop(set_as_default=True)
     bus = dbus.SessionBus()
+    if args.check_settings:
+        status = dbus.Interface(bus.get_object("org.a11y.Bus", "/org/a11y/bus"), PROPERTIES)
+        status.Set("org.a11y.Status", "IsEnabled", dbus.Boolean(True))
+        status.Set("org.a11y.Status", "ScreenReaderEnabled", dbus.Boolean(True))
     name = dbus.service.BusName(WATCHER, bus)
     items = []
 
@@ -107,6 +247,15 @@ def main() -> int:
                 elif phase == "open":
                     result = subprocess.run([str(args.xdotool), "search", "--onlyvisible", "--name", "^Entropy$"], capture_output=True, text=True, check=False)
                     if result.returncode == 0 and result.stdout.strip():
+                        if args.check_settings:
+                            check_settings(
+                                args.xdotool,
+                                result.stdout.strip().splitlines()[0],
+                                lambda: menu.Event(
+                                    menu_id(menu.GetLayout(0, -1, [])[1], "Open Entropy"),
+                                    "clicked", dbus.Int32(0, variant_level=1), dbus.UInt32(0),
+                                ),
+                            )
                         _, layout = menu.GetLayout(0, -1, [])
                         quit_id = menu_id(layout, "Quit Entropy")
                         if quit_id < 0:
