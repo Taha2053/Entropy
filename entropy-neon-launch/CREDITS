@@ -1,0 +1,9 @@
+Entropy — Night Circuit
+
+Product name and concept: Entropy / Spinor, user project. Product material remains subject to its owner's rights.
+Film direction, geometric tube lettering, facade, camera, rain, original electronic composition and synthesized foley: created for this project. No sampled music, recordings, external images, fonts or footage used.
+
+Style/workflow reference: Lemo-Opuscar, Neon Tubes, https://github.com/lemomo-ai/lemo-opuscar . Used as production guidance only; no demo code or assets incorporated. No third-party assets appear in the film.
+Build dependencies (not embedded assets): Python (PSF), NumPy (BSD-3-Clause), Pillow (MIT-CMU); FFmpeg/libx264 from the host installation, subject to their respective LGPL/GPL build terms.
+
+The user is responsible for ensuring rights to product materials used in publication.

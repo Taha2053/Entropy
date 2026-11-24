@@ -1,0 +1,5 @@
+.venv/
+out/
+*.mp4
+poster.jpg
+__pycache__/
