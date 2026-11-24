@@ -16,6 +16,23 @@ KDE Plasma / X11 supports the signature drag gesture through an active XDND v5 d
 
 Only these three crates are allowed initially. A new crate requires a demonstrated build or ownership boundary.
 
+### Tauri migration branch
+
+GTK remains the supported frontend until all migration acceptance checks pass.
+The in-progress migration adds two concrete ownership boundaries:
+
+- `entropy-desktop`: shared processing bridge, selection detection, private bundle
+  location and native X11/Windows trigger adapters. It may use desktop APIs behind
+  platform guards, but imports no GTK/libadwaita UI.
+- `entropy-tauri`: Tauri v2 windows, tray, scoped commands and React/Tailwind
+  presentation. Its frontend reuses the local website's glass components and
+  bundled assets; see root `DESIGN.md` and `design-tokens.json`.
+
+`entropy-core` and `entropy-engine` remain independent of both frontend toolkits
+and desktop APIs. Native gesture state machines are shared rather than rewritten
+in JavaScript. Migration source presence does not establish feature parity.
+
+
 ## Stable domain interfaces
 
 ```rust

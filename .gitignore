@@ -19,3 +19,7 @@ __pycache__/
 /temp_*/
 /Manual QA Tests/
 .ci-cache/
+/crates/entropy-tauri/ui/node_modules/
+/crates/entropy-tauri/ui/dist/
+/crates/entropy-tauri/dist/
+/crates/entropy-tauri/gen/

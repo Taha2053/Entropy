@@ -1,0 +1,919 @@
+{
+  "$meta": {
+    "source": "../entropy-website/src/styles/tokens.css",
+    "sha256": "f7f6edfb7e7fa927db60100eb13b55e24ad017bd37df5cfca3b6185f0e0c528b",
+    "precedence": "Current CSS declarations override the supplied historical reference. Dark values override light tokens. Component behavior is documented in DESIGN.md."
+  },
+  "themes": {
+    "light": {
+      "--font-display": "\"Instrument Serif\", \"Instrument Serif Fallback\", ui-serif, Georgia, serif",
+      "--font-body": "\"Instrument Sans\", \"Instrument Sans Fallback\", system-ui, sans-serif",
+      "--font-mono": "\"DM Mono\", \"DM Mono Fallback\", ui-monospace, monospace",
+      "--weight-regular": "400",
+      "--weight-medium": "500",
+      "--weight-strong": "500",
+      "--text-xs": "12px",
+      "--text-sm": "13.5px",
+      "--text-md": "15px",
+      "--text-body": "17px",
+      "--text-lede": "clamp(18px, 1.5vw, 21px)",
+      "--text-title": "clamp(32px, 4.8vw, 68px)",
+      "--text-display": "clamp(38px, 7.2vw, 104px)",
+      "--leading-tight": "1",
+      "--leading-snug": "1.25",
+      "--leading-body": "1.55",
+      "--leading-display": "1.04",
+      "--tracking-display": "-0.02em",
+      "--tracking-title": "-0.015em",
+      "--measure": "34ch",
+      "--wordmark-size": "26px",
+      "--wordmark-logo": "28px",
+      "--blue": "oklch(50.7% 0.258 266.4)",
+      "--blue-press": "oklch(45% 0.24 266.4)",
+      "--on-blue": "oklch(100% 0 0)",
+      "--canvas": "oklch(96.4% 0.014 82)",
+      "--surface": "oklch(98.6% 0.008 82)",
+      "--wash": "oklch(93.8% 0.018 80)",
+      "--ink": "oklch(19% 0.012 70)",
+      "--ink-2": "oklch(34% 0.014 70)",
+      "--muted": "oklch(47% 0.018 70)",
+      "--error": "oklch(50% 0.19 27)",
+      "--line": "rgb(60 40 10 / 0.12)",
+      "--line-strong": "rgb(60 40 10 / 0.22)",
+      "--selection": "color-mix(in oklch, var(--blue) 18%, transparent)",
+      "--focus": "var(--blue)",
+      "--tint-images": "oklch(50% 0.12 195)",
+      "--tint-video": "oklch(50% 0.16 300)",
+      "--tint-audio": "oklch(50% 0.16 350)",
+      "--tint-pdf": "oklch(50% 0.19 27)",
+      "--tint-documents": "oklch(50% 0.18 262)",
+      "--tint-slides": "oklch(50% 0.15 58)",
+      "--tint-spreadsheets": "oklch(50% 0.13 150)",
+      "--tint-subtitles": "oklch(50% 0.04 260)",
+      "--tint-archives": "oklch(50% 0.11 85)",
+      "--desk-ink": "oklch(97% 0.01 80)",
+      "--desk-muted": "rgb(255 255 255 / 0.66)",
+      "--desk-line": "rgb(255 255 255 / 0.12)",
+      "--desk-fill": "rgb(255 255 255 / 0.06)",
+      "--desk-hover": "rgb(255 255 255 / 0.1)",
+      "--desk-toast": "rgb(20 18 14 / 0.84)",
+      "--paper-file": "oklch(98% 0.006 80)",
+      "--dwheel-size": "260px",
+      "--s-1": "4px",
+      "--s-2": "8px",
+      "--s-3": "12px",
+      "--s-4": "16px",
+      "--s-5": "20px",
+      "--s-6": "24px",
+      "--s-8": "32px",
+      "--s-10": "40px",
+      "--s-14": "56px",
+      "--s-16": "64px",
+      "--gutter": "clamp(16px, 4.5vw, 72px)",
+      "--header-h": "72px",
+      "--content-max": "600px",
+      "--wheel-r": "min(62dvh, 34vw)",
+      "--wheel-cx": "0.46",
+      "--r-xs": "4px",
+      "--r-sm": "6px",
+      "--r-md": "10px",
+      "--r-lg": "20px",
+      "--r-pill": "999px",
+      "--shadow-soft": "0 30px 60px -30px rgb(60 40 10 / 0.35)",
+      "--shadow-desk": "0 0 0 1px rgb(0 0 0 / 0.08), 0 30px 60px -36px rgb(40 30 10 / 0.55)",
+      "--shadow-wheel": "0 26px 60px -14px rgb(0 0 0 / 0.65)",
+      "--shadow-file": "0 4px 8px rgb(0 0 0 / 0.4)",
+      "--shadow-text-on-photo": "0 1px 2px rgb(0 0 0 / 0.6)",
+      "--highlight-inset": "inset 0 1px 0 rgb(255 255 255 / 0.9)",
+      "--kbd-shadow": "inset 0 -1px 0 var(--line)",
+      "--glow": "color-mix(in oklch, var(--blue) 22%, transparent)",
+      "--glow-soft": "color-mix(in oklch, var(--blue) 9%, transparent)",
+      "--glow-sky": "color-mix(in oklch, oklch(82% 0.08 250) 55%, transparent)",
+      "--glow-peach": "color-mix(in oklch, oklch(84% 0.08 60) 50%, transparent)",
+      "--glow-slice": "oklch(60% 0.24 266 / 0.55)",
+      "--glow-result": "oklch(70% 0.2 266 / 0.55)",
+      "--rings-opacity": "0.07",
+      "--glass-track": "linear-gradient(180deg in oklch, rgb(255 255 255 / 0.72), rgb(255 255 255 / 0.42))",
+      "--glass-track-border": "rgb(255 255 255 / 0.85)",
+      "--glass-track-shadow": "var(--highlight-inset), 0 10px 30px -14px color-mix(in oklch, var(--blue) 35%, transparent), 0 1px 2px rgb(60 40 10 / 0.08)",
+      "--glass-blur": "blur(14px) saturate(1.4)",
+      "--glass-selector": "linear-gradient(180deg in oklch, rgb(255 255 255 / 0.96), rgb(255 255 255 / 0.7))",
+      "--glass-selector-rim": "inset 0 0 0 1px rgb(255 255 255 / 0.95), 0 2px 8px -2px color-mix(in oklch, var(--blue) 30%, transparent)",
+      "--glass-label": "var(--muted)",
+      "--glass-label-active": "var(--ink)",
+      "--glass-accent": "#3157d5",
+      "--glass-pad": "4px",
+      "--glass-slot-h": "36px",
+      "--ease-out": "cubic-bezier(0.2, 0.8, 0.2, 1)",
+      "--ease-pop": "cubic-bezier(0.2, 0.9, 0.3, 1.15)",
+      "--dur-fast": "0.16s",
+      "--dur-mid": "0.3s",
+      "--dur-fade": "0.45s",
+      "--dur-pulse": "9s",
+      "--spring-wheel": "11",
+      "--spring-glass": "15",
+      "--glass-stretch": "0.06",
+      "--press-scale": "0.97",
+      "--glass-font": "var(--font-body)",
+      "--glass-ink": "#0f1530",
+      "--seg-response": "0.28",
+      "--seg-zeta": "0.82",
+      "--seg-stretch": "5",
+      "--seg-stretch-y": "0.45",
+      "--seg-stretch-speed": "2200",
+      "--seg-press": "1.06",
+      "--seg-press-response": "0.15",
+      "--seg-glow": "0.6",
+      "--seg-clear": "0.35",
+      "--seg-rubber": "0.55",
+      "--seg-lookahead": "0.15",
+      "--seg-drag-threshold": "4",
+      "--seg-velocity-window": "90",
+      "--seg-release-stale": "80",
+      "--seg-pad": "4px",
+      "--seg-width": "560px",
+      "--seg-width-small": "420px",
+      "--seg-radius-multi": "26px",
+      "--seg-radius": "999px",
+      "--seg-track": "linear-gradient(180deg, rgba(255, 255, 255, 0.3), rgba(255, 255, 255, 0) 46%), linear-gradient(180deg, rgba(104, 140, 242, 0.78), rgba(66, 104, 226, 0.66))",
+      "--seg-track-border": "1px solid rgba(70, 106, 226, 0.55)",
+      "--seg-track-shadow": "inset 0 1px 0 rgba(196, 214, 255, 0.65), inset 0 -8px 14px -8px rgba(160, 186, 255, 0.3), 0 1px 2px rgba(20, 30, 80, 0.08), 0 16px 34px -12px rgba(49, 87, 213, 0.45)",
+      "--seg-track-blur": "blur(14px) saturate(1.4)",
+      "--seg-sel-shadow": "inset 0 1px 0 rgba(176, 198, 255, 0.9), inset 0 0 0 1px rgba(120, 152, 246, 0.55), 0 6px 16px -4px rgba(49, 87, 213, 0.38), 0 1px 2px rgba(20, 30, 80, 0.14)",
+      "--seg-sel-fill": "linear-gradient(180deg, rgba(255, 255, 255, 0.97), rgba(226, 235, 255, 0.78))",
+      "--seg-sel-specular": "radial-gradient(120% 150% at 14% 0%, rgba(255, 255, 255, 0.95), rgba(255, 255, 255, 0) 52%)",
+      "--seg-sel-inner-glow": "120 155 255",
+      "--seg-sel-tint": "linear-gradient(135deg, rgba(255, 255, 255, 0) 55%, rgba(49, 87, 213, 0.1))",
+      "--seg-halo": "radial-gradient(closest-side, rgba(255, 255, 255, 0.95), rgba(214, 226, 255, 0.5) 52%, rgba(214, 226, 255, 0) 100%)",
+      "--seg-halo-inset": "-16px -20px",
+      "--seg-label": "rgba(255, 255, 255, 0.86)",
+      "--seg-label-shadow": "0 1px 1px rgba(20, 40, 130, 0.25)",
+      "--seg-label-on": "var(--glass-ink)",
+      "--seg-label-size": "14px",
+      "--seg-label-weight": "500",
+      "--seg-label-dur": "120ms",
+      "--seg-button-pad": "11px 6px",
+      "--seg-button-gap": "7px",
+      "--seg-icon-size": "16px",
+      "--seg-icon-stroke": "1.9",
+      "--seg-badge-size": "10.5px",
+      "--seg-badge-pad": "4px 6px",
+      "--seg-badge-bg-on": "var(--glass-accent)",
+      "--seg-badge-fg-on": "#fff",
+      "--seg-badge-bg": "rgba(255, 255, 255, 0.22)",
+      "--seg-badge-fg": "rgba(255, 255, 255, 0.9)",
+      "--seg-focus": "2px solid var(--glass-accent)",
+      "--wheel-response": "0.16",
+      "--wheel-zeta": "1",
+      "--wheel-press-response": "0.12",
+      "--wheel-open-response": "0.18",
+      "--wheel-open-scale": "0.94",
+      "--wheel-r-in": "58",
+      "--wheel-r-out": "152",
+      "--wheel-label-r": "109",
+      "--wheel-hub-r": "50",
+      "--wheel-lift": "3",
+      "--wheel-press-lift": "2",
+      "--wheel-inset": "4",
+      "--wheel-gap": "5",
+      "--wheel-round": "8",
+      "--wheel-wedge-top": "#9db8ff",
+      "--wheel-wedge-bottom": "#5f84ec",
+      "--wheel-wedges-opacity": "0.8",
+      "--wheel-hub-top": "#8aa9fb",
+      "--wheel-hub-bottom": "#5a80e8",
+      "--wheel-hub-opacity": "0.7",
+      "--glow-color": "#2447f5",
+      "--wheel-light-r": "152",
+      "--wheel-light-stops": "\"0.36 1, 0.47 0.92, 0.6 0.62, 0.76 0.26, 0.92 0\"",
+      "--wheel-label": "rgba(255, 255, 255, 0.92)",
+      "--wheel-label-on": "#ffffff",
+      "--wheel-label-font": "500 12.5px var(--glass-font)",
+      "--wheel-icon-stroke": "2.2",
+      "--wheel-icon-scale": "0.75",
+      "--wheel-hub-title-font": "500 14px var(--glass-font)",
+      "--wheel-hub-sub-font": "500 11px var(--font-mono)",
+      "--wheel-hub-sub": "rgba(255, 255, 255, 0.8)",
+      "--wheel-focus": "2px solid var(--glass-accent)",
+      "--btn-accent": "#3157d5",
+      "--btn-row-gap": "18px 22px",
+      "--btn-min-width": "300px",
+      "--btn-height": "72px",
+      "--btn-pad-x": "44px",
+      "--btn-radius": "999px",
+      "--btn-font": "500 27px/1.2 var(--font-body)",
+      "--btn-tracking": "-0.02em",
+      "--btn-bg": "linear-gradient(180deg, #fcfcfd 0%, #ebebee 100%)",
+      "--btn-shadow": "inset 0 2px 1px rgba(255, 255, 255, 0.95), inset 0 -12px 20px -8px rgba(30, 34, 60, 0.09), inset 0 0 0 1px rgba(255, 255, 255, 0.55), 0 1px 2px rgba(20, 24, 40, 0.1), 0 20px 30px -16px rgba(20, 24, 40, 0.38)",
+      "--btn-tp-rest": "0.72",
+      "--btn-tp-dur": "520ms",
+      "--btn-tp-ease": "cubic-bezier(0.2, 0.8, 0.2, 1)",
+      "--btn-lift-dur": "180ms",
+      "--btn-lift-ease": "cubic-bezier(0.2, 0.9, 0.3, 1.25)",
+      "--btn-hover-lift": "-1px",
+      "--btn-press-scale": "0.985",
+      "--btn-focus-offset": "4px",
+      "--btn-blob-inset": "-34% -14% -34% 34%",
+      "--btn-blob-travel": "120px",
+      "--btn-blob": "radial-gradient(42% 46% at 52% 40%, #4b92f4 0%, rgba(75, 146, 244, 0.85) 38%, rgba(75, 146, 244, 0) 74%), radial-gradient(46% 34% at 46% 88%, #f07c8e 0%, rgba(240, 124, 142, 0.8) 40%, rgba(240, 124, 142, 0) 76%), radial-gradient(34% 40% at 86% 46%, #f6cfa4 0%, rgba(246, 207, 164, 0.8) 40%, rgba(246, 207, 164, 0) 74%), radial-gradient(32% 36% at 26% 58%, rgba(150, 124, 240, 0.9) 0%, rgba(150, 124, 240, 0) 74%)",
+      "--btn-blob-drift": "7s",
+      "--btn-label-1": "#cbb9df",
+      "--btn-label-2": "#6c7190",
+      "--btn-label-3": "#3a3e5c",
+      "--btn-label-4": "#ffffff",
+      "--btn-tp-min": "0.3",
+      "--btn-tp-span": "0.7",
+      "--btn-sec-height": "56px",
+      "--btn-sec-pad-x": "30px",
+      "--btn-sec-font-size": "18px",
+      "--btn-sec-label": "#3a3e5c",
+      "--tgl-w": "232px",
+      "--tgl-h": "116px",
+      "--tgl-kw": "98px",
+      "--tgl-inset": "14px",
+      "--tgl-knob-inset": "22px",
+      "--tgl-bg": "linear-gradient(180deg, #d6d9e4, #b5bacb)",
+      "--tgl-shadow": "inset 0 3px 2px rgba(255, 255, 255, 0.75), inset 0 -5px 8px rgba(60, 70, 110, 0.28), 0 28px 46px -18px rgba(60, 90, 210, 0.5), 0 2px 4px rgba(20, 30, 70, 0.18)",
+      "--tgl-surface-dur": "300ms",
+      "--tgl-focus-offset": "5px",
+      "--tgl-well-bg": "linear-gradient(180deg, #a6acc1, #bcc1d1)",
+      "--tgl-well-shadow": "inset 0 5px 9px rgba(40, 50, 90, 0.3), inset 0 -1px 0 rgba(255, 255, 255, 0.55)",
+      "--tgl-ghost-size": "30px",
+      "--tgl-ghost-x": "36px",
+      "--tgl-ghost-color": "rgba(70, 84, 140, 0.55)",
+      "--tgl-ghost-dur": "250ms",
+      "--tgl-knob-bg": "radial-gradient(120% 150% at 50% 112%, #62a8ff 0%, #2250f2 46%, #0a24c4 100%)",
+      "--tgl-knob-shadow": "inset 0 -9px 15px rgba(130, 196, 255, 0.85), inset 0 3px 7px rgba(0, 8, 110, 0.55), inset 0 0 0 1px rgba(150, 190, 255, 0.25), 0 0 26px 5px rgba(50, 112, 255, 0.55), 0 0 64px 16px rgba(62, 122, 255, 0.28)",
+      "--tgl-knob-press": "1.06",
+      "--tgl-knob-press-dur": "160ms",
+      "--tgl-knob-press-ease": "cubic-bezier(0.2, 0.9, 0.3, 1.2)",
+      "--tgl-icon-size": "38px",
+      "--tgl-icon-color": "#fff",
+      "--tgl-icon-glow": "drop-shadow(0 0 7px rgba(255, 255, 255, 0.85))",
+      "--tgl-icon-fade": "220ms",
+      "--tgl-icon-turn": "320ms cubic-bezier(0.2, 0.8, 0.2, 1)",
+      "--tgl-header-scale": "0.4828",
+      "--tgl-response": "0.28",
+      "--tgl-zeta": "0.82",
+      "--tgl-stretch": "0.05",
+      "--tgl-stretch-y": "0.45",
+      "--btn-page-bg": "#f1f1f3"
+    },
+    "dark": {
+      "--btn-bg": "linear-gradient(180deg, #2b2f46 0%, #1d2034 100%)",
+      "--btn-shadow": "inset 0 2px 1px rgba(255, 255, 255, 0.16), inset 0 -12px 20px -8px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(255, 255, 255, 0.07), 0 1px 2px rgba(0, 0, 0, 0.5), 0 20px 30px -16px rgba(0, 0, 0, 0.8)",
+      "--btn-label-1": "#c4b5e8",
+      "--btn-label-2": "#aab0cf",
+      "--btn-label-3": "#d8dcf0",
+      "--btn-sec-label": "#d8dcf0",
+      "--tgl-bg": "linear-gradient(180deg, #343a55, #20243a)",
+      "--tgl-shadow": "inset 0 3px 2px rgba(255, 255, 255, 0.14), inset 0 -5px 8px rgba(0, 0, 0, 0.5), 0 28px 46px -18px rgba(40, 80, 230, 0.55), 0 2px 4px rgba(0, 0, 0, 0.6)",
+      "--tgl-well-bg": "linear-gradient(180deg, #14172a, #1e2238)",
+      "--tgl-well-shadow": "inset 0 5px 10px rgba(0, 0, 0, 0.6), inset 0 -1px 0 rgba(255, 255, 255, 0.08)",
+      "--tgl-ghost-color": "rgba(150, 170, 240, 0.5)",
+      "--btn-page-bg": "#14172a",
+      "--canvas": "#14172a",
+      "--surface": "#1d2034",
+      "--wash": "#24283f",
+      "--ink": "#eceef8",
+      "--ink-2": "#c9cde2",
+      "--muted": "#9aa0bd",
+      "--line": "rgb(255 255 255 / 0.1)",
+      "--line-strong": "rgb(255 255 255 / 0.2)",
+      "--selection": "color-mix(in oklch, var(--blue) 40%, transparent)",
+      "--glow-sky": "color-mix(in oklch, oklch(55% 0.12 262) 40%, transparent)",
+      "--glow-peach": "color-mix(in oklch, oklch(45% 0.08 40) 30%, transparent)"
+    }
+  },
+  "fontFaces": [
+    {
+      "font-family": "\"Instrument Serif\"",
+      "src": "url(\"/fonts/instrument-serif-latin-400-normal.woff2\") format(\"woff2\")",
+      "font-weight": "400",
+      "font-style": "normal",
+      "font-display": "swap"
+    },
+    {
+      "font-family": "\"Instrument Serif\"",
+      "src": "url(\"/fonts/instrument-serif-latin-400-italic.woff2\") format(\"woff2\")",
+      "font-weight": "400",
+      "font-style": "italic",
+      "font-display": "swap"
+    },
+    {
+      "font-family": "\"Instrument Sans\"",
+      "src": "url(\"/fonts/instrument-sans-latin-400-normal.woff2\") format(\"woff2\")",
+      "font-weight": "400",
+      "font-style": "normal",
+      "font-display": "swap"
+    },
+    {
+      "font-family": "\"Instrument Sans\"",
+      "src": "url(\"/fonts/instrument-sans-latin-500-normal.woff2\") format(\"woff2\")",
+      "font-weight": "500",
+      "font-style": "normal",
+      "font-display": "swap"
+    },
+    {
+      "font-family": "\"DM Mono\"",
+      "src": "url(\"/fonts/dm-mono-latin-400-normal.woff2\") format(\"woff2\")",
+      "font-weight": "400",
+      "font-style": "normal",
+      "font-display": "swap"
+    },
+    {
+      "font-family": "\"DM Mono\"",
+      "src": "url(\"/fonts/dm-mono-latin-500-normal.woff2\") format(\"woff2\")",
+      "font-weight": "500",
+      "font-style": "normal",
+      "font-display": "swap"
+    },
+    {
+      "font-family": "\"Instrument Sans Fallback\"",
+      "src": "local(\"Arial\"), local(\"Liberation Sans\"), local(\"Helvetica\")",
+      "size-adjust": "103.24%",
+      "ascent-override": "93.96%",
+      "descent-override": "24.22%",
+      "line-gap-override": "0%"
+    },
+    {
+      "font-family": "\"Instrument Serif Fallback\"",
+      "src": "local(\"Times New Roman\"), local(\"Liberation Serif\"), local(\"Times\")",
+      "font-style": "normal",
+      "size-adjust": "84.64%",
+      "ascent-override": "116.96%",
+      "descent-override": "36.63%",
+      "line-gap-override": "0%"
+    },
+    {
+      "font-family": "\"Instrument Serif Fallback\"",
+      "src": "local(\"Times New Roman Italic\"), local(\"Liberation Serif Italic\"), local(\"Times New Roman\"), local(\"Liberation Serif\")",
+      "font-style": "italic",
+      "size-adjust": "89.39%",
+      "ascent-override": "110.75%",
+      "descent-override": "34.68%",
+      "line-gap-override": "0%"
+    },
+    {
+      "font-family": "\"DM Mono Fallback\"",
+      "src": "local(\"Courier New\"), local(\"Liberation Mono\"), local(\"Courier\")",
+      "size-adjust": "99.98%",
+      "ascent-override": "99.22%",
+      "descent-override": "31.01%",
+      "line-gap-override": "0%"
+    }
+  ],
+  "suppliedReference": {
+    "$meta": {
+      "name": "Entropy website visual identity",
+      "source": "entropy-website/src/styles/tokens.css (+ component CSS: styles.css, components/glass/glass.css, components/controls/controls.css, components/TryIt.css)",
+      "commit": "a3ba5b8",
+      "notes": [
+        "Hex values for OKLCH tokens are sRGB conversions; the site itself declares them in OKLCH.",
+        "Numbers without units are read by JavaScript (springs, wheel geometry).",
+        "Light is the default theme; dark is applied with [data-theme=\"dark\"] on <html>, initially from prefers-color-scheme."
+      ]
+    },
+    "color": {
+      "accent": {
+        "royalBlue": {
+          "hex": "#2447F5",
+          "oklch": "oklch(50.7% 0.258 266.4)",
+          "token": "--blue",
+          "use": "primary accent, active wheel slice light, focus rings, badges"
+        },
+        "royalBluePress": {
+          "hex": "#1B37D7",
+          "oklch": "oklch(45% 0.24 266.4)",
+          "token": "--blue-press"
+        },
+        "onBlue": {
+          "hex": "#FFFFFF",
+          "token": "--on-blue"
+        },
+        "glassAccent": {
+          "hex": "#3157D5",
+          "token": "--glass-accent / --btn-accent",
+          "use": "glass bar badge, focus outlines on bar, wheel, buttons and switch"
+        },
+        "glassInk": {
+          "hex": "#0F1530",
+          "token": "--glass-ink",
+          "use": "selected label inside the glass bar"
+        }
+      },
+      "surfaces": {
+        "light": {
+          "canvas": {
+            "hex": "#F8F2E9",
+            "oklch": "oklch(96.4% 0.014 82)",
+            "token": "--canvas",
+            "use": "page background (soft warm beige)"
+          },
+          "surface": {
+            "hex": "#FDFAF5",
+            "oklch": "oklch(98.6% 0.008 82)",
+            "token": "--surface",
+            "use": "inputs, kbd keys"
+          },
+          "wash": {
+            "hex": "#F1E9DD",
+            "oklch": "oklch(93.8% 0.018 80)",
+            "token": "--wash"
+          }
+        },
+        "dark": {
+          "canvas": {
+            "hex": "#14172A",
+            "token": "--canvas"
+          },
+          "surface": {
+            "hex": "#1D2034",
+            "token": "--surface"
+          },
+          "wash": {
+            "hex": "#24283F",
+            "token": "--wash"
+          }
+        }
+      },
+      "text": {
+        "light": {
+          "ink": {
+            "hex": "#17130E",
+            "oklch": "oklch(19% 0.012 70)",
+            "token": "--ink"
+          },
+          "ink2": {
+            "hex": "#3D3730",
+            "oklch": "oklch(34% 0.014 70)",
+            "token": "--ink-2",
+            "use": "lede, secondary text"
+          },
+          "muted": {
+            "hex": "#625950",
+            "oklch": "oklch(47% 0.018 70)",
+            "token": "--muted",
+            "use": "captions, pillar numbers, hints"
+          },
+          "error": {
+            "hex": "#B7191C",
+            "oklch": "oklch(50% 0.19 27)",
+            "token": "--error"
+          }
+        },
+        "dark": {
+          "ink": {
+            "hex": "#ECEEF8",
+            "token": "--ink"
+          },
+          "ink2": {
+            "hex": "#C9CDE2",
+            "token": "--ink-2"
+          },
+          "muted": {
+            "hex": "#9AA0BD",
+            "token": "--muted"
+          }
+        }
+      },
+      "lines": {
+        "light": {
+          "line": "rgb(60 40 10 / 0.12)",
+          "lineStrong": "rgb(60 40 10 / 0.22)"
+        },
+        "dark": {
+          "line": "rgb(255 255 255 / 0.10)",
+          "lineStrong": "rgb(255 255 255 / 0.20)"
+        }
+      },
+      "selection": {
+        "light": "color-mix(in oklch, #2447F5 18%, transparent)",
+        "dark": "color-mix(in oklch, #2447F5 40%, transparent)"
+      },
+      "fileTints": {
+        "note": "Try-it file icon bands; lightness 50% keeps white labels at AA.",
+        "images": "#007778",
+        "video": "#7347AF",
+        "audio": "#A13170",
+        "pdf": "#B7191C",
+        "documents": "#235BC8",
+        "slides": "#9F4600",
+        "spreadsheets": "#137738",
+        "subtitles": "#56647A",
+        "archives": "#805D00"
+      },
+      "demoDesktop": {
+        "deskInk": "#F9F4EE",
+        "deskMuted": "rgb(255 255 255 / 0.66)",
+        "deskLine": "rgb(255 255 255 / 0.12)",
+        "deskFill": "rgb(255 255 255 / 0.06)",
+        "deskHover": "rgb(255 255 255 / 0.10)",
+        "toast": "rgb(20 18 14 / 0.84)",
+        "paperFile": "#FBF8F4"
+      },
+      "wheel": {
+        "wedgeTop": "#9DB8FF",
+        "wedgeBottom": "#5F84EC",
+        "wedgesGroupOpacity": 0.8,
+        "hubTop": "#8AA9FB",
+        "hubBottom": "#5A80E8",
+        "hubOpacity": 0.7,
+        "label": "rgba(255, 255, 255, 0.92)",
+        "labelSelected": "#FFFFFF",
+        "hubSubtext": "rgba(255, 255, 255, 0.80)"
+      },
+      "buttons": {
+        "light": {
+          "primaryBg": "linear-gradient(180deg, #FCFCFD 0%, #EBEBEE 100%)",
+          "labelStops": [
+            "#CBB9DF",
+            "#6C7190",
+            "#3A3E5C",
+            "#FFFFFF"
+          ],
+          "secondaryLabel": "#3A3E5C",
+          "blobColors": [
+            "#4B92F4",
+            "#F07C8E",
+            "#F6CFA4",
+            "rgba(150, 124, 240, 0.9)"
+          ]
+        },
+        "dark": {
+          "primaryBg": "linear-gradient(180deg, #2B2F46 0%, #1D2034 100%)",
+          "labelStops": [
+            "#9D8CC0",
+            "#AAB0CF",
+            "#D8DCF0",
+            "#FFFFFF"
+          ],
+          "secondaryLabel": "#D8DCF0"
+        }
+      },
+      "themeSwitch": {
+        "light": {
+          "track": "linear-gradient(180deg, #D6D9E4, #B5BACB)",
+          "well": "linear-gradient(180deg, #A6ACC1, #BCC1D1)",
+          "ghostIcon": "rgba(70, 84, 140, 0.55)"
+        },
+        "dark": {
+          "track": "linear-gradient(180deg, #343A55, #20243A)",
+          "well": "linear-gradient(180deg, #14172A, #1E2238)",
+          "ghostIcon": "rgba(150, 170, 240, 0.5)"
+        },
+        "knob": "radial-gradient(120% 150% at 50% 112%, #62A8FF 0%, #2250F2 46%, #0A24C4 100%)",
+        "knobIcon": "#FFFFFF"
+      }
+    },
+    "glow": {
+      "rule": "All glows are pre-rendered gradients. No blur filters on glows.",
+      "wheelHalo": {
+        "strong": "color-mix(in oklch, #2447F5 22%, transparent)",
+        "soft": "color-mix(in oklch, #2447F5 9%, transparent)",
+        "layers": [
+          "radial-gradient(circle at 84% 50% in oklch, strong 0%, transparent 34%)",
+          "radial-gradient(circle at 80% 50% in oklch, soft 0%, transparent 62%)"
+        ]
+      },
+      "selectedSliceLight": {
+        "color": "#2447F5",
+        "token": "--glow-color",
+        "history": "spec value was #3674B5 (steel blue); changed to royal blue on request",
+        "type": "radial gradient centred on the wheel centre, clipped to the slice with an SVG mask",
+        "radius": 152,
+        "stops": [
+          {
+            "offset": 0.36,
+            "opacity": 1
+          },
+          {
+            "offset": 0.47,
+            "opacity": 0.92
+          },
+          {
+            "offset": 0.6,
+            "opacity": 0.62
+          },
+          {
+            "offset": 0.76,
+            "opacity": 0.26
+          },
+          {
+            "offset": 0.92,
+            "opacity": 0
+          }
+        ]
+      },
+      "pageAura": {
+        "light": {
+          "sky": "color-mix(in oklch, #9DC9F7 55%, transparent)",
+          "peach": "color-mix(in oklch, #F2BF96 50%, transparent)"
+        },
+        "dark": {
+          "sky": "color-mix(in oklch, #4A70B7 40%, transparent)",
+          "peach": "color-mix(in oklch, #7B4532 30%, transparent)"
+        },
+        "shape": "radial-gradient(closest-side in oklch, color, transparent); sky 70vw x 80vh top-right, peach 60vw x 70vh bottom-right; static"
+      },
+      "demoSlice": "oklch(60% 0.24 266 / 0.55) = #3C6DFF @ 55%",
+      "demoResultHalo": "oklch(70% 0.2 266 / 0.55) = #6395FF @ 55%",
+      "glassSelectorHalo": "radial-gradient(closest-side, rgba(255,255,255,0.95), rgba(214,226,255,0.50) 52%, rgba(214,226,255,0) 100%)",
+      "glassSelectorInnerGlow": "radial-gradient(90% 130% at 50% 120%, rgba(120,155,255, glow*0.5), rgba(120,155,255,0) 62%)",
+      "themeKnobGlow": "0 0 26px 5px rgba(50,112,255,0.55), 0 0 64px 16px rgba(62,122,255,0.28)",
+      "decorativeRings": {
+        "opacity": 0.07,
+        "stroke": "ink",
+        "pulse": "one 1px royal-blue ring, scale 0.75 -> 1.5, opacity 0 -> 0.6 -> 0, 9s"
+      }
+    },
+    "gradient": {
+      "glassTrack": [
+        "linear-gradient(180deg, rgba(255,255,255,0.30), rgba(255,255,255,0) 46%)",
+        "linear-gradient(180deg, rgba(104,140,242,0.78), rgba(66,104,226,0.66))"
+      ],
+      "glassSelectorFill": "linear-gradient(180deg, rgba(255,255,255,0.97), rgba(226,235,255,0.78))",
+      "glassSelectorSpecular": "radial-gradient(120% 150% at 14% 0%, rgba(255,255,255,0.95), rgba(255,255,255,0) 52%)",
+      "glassSelectorTint": "linear-gradient(135deg, rgba(255,255,255,0) 55%, rgba(49,87,213,0.10))",
+      "wheelWedge": "linear-gradient (userSpace, y -152 -> 152) #9DB8FF -> #5F84EC",
+      "wheelHub": "linear-gradient(180deg, #8AA9FB, #5A80E8) @ 70%",
+      "primaryButtonLabel": "linear-gradient(90deg, l1 0%, l2 tp*30%, l3 tp*66%, l4 tp*96%, l4 100%) clipped to text; tp rests at 0.72, follows pointer 0.30-1.00",
+      "primaryButtonBlob": [
+        "radial-gradient(42% 46% at 52% 40%, #4B92F4 0%, rgba(75,146,244,0.85) 38%, rgba(75,146,244,0) 74%)",
+        "radial-gradient(46% 34% at 46% 88%, #F07C8E 0%, rgba(240,124,142,0.8) 40%, rgba(240,124,142,0) 76%)",
+        "radial-gradient(34% 40% at 86% 46%, #F6CFA4 0%, rgba(246,207,164,0.8) 40%, rgba(246,207,164,0) 74%)",
+        "radial-gradient(32% 36% at 26% 58%, rgba(150,124,240,0.9) 0%, rgba(150,124,240,0) 74%)"
+      ]
+    },
+    "radius": {
+      "xs": "4px",
+      "sm": "6px",
+      "md": "10px",
+      "lg": "20px",
+      "pill": "999px",
+      "glassBar": "999px",
+      "glassBarTwoLine": "26px",
+      "button": "999px",
+      "input": "999px",
+      "demoDesk": "20px",
+      "demoResultsPanel": "4px (desk radius minus desk padding)"
+    },
+    "shadow": {
+      "soft": "0 30px 60px -30px rgb(60 40 10 / 0.35)",
+      "desk": "0 0 0 1px rgb(0 0 0 / 0.08), 0 30px 60px -36px rgb(40 30 10 / 0.55)",
+      "file": "0 4px 8px rgb(0 0 0 / 0.4)",
+      "textOnPhoto": "0 1px 2px rgb(0 0 0 / 0.6)",
+      "kbd": "inset 0 -1px 0 var(--line)",
+      "glassTrack": "inset 0 1px 0 rgba(196,214,255,0.65), inset 0 -8px 14px -8px rgba(160,186,255,0.30), 0 1px 2px rgba(20,30,80,0.08), 0 16px 34px -12px rgba(49,87,213,0.45)",
+      "glassTrackBorder": "1px solid rgba(70,106,226,0.55)",
+      "glassSelector": "inset 0 1px 0 rgba(176,198,255,0.9), inset 0 0 0 1px rgba(120,152,246,0.55), 0 6px 16px -4px rgba(49,87,213,0.38), 0 1px 2px rgba(20,30,80,0.14)",
+      "glassLabel": "0 1px 1px rgba(20,40,130,0.25)",
+      "primaryButton": {
+        "light": "inset 0 2px 1px rgba(255,255,255,0.95), inset 0 -12px 20px -8px rgba(30,34,60,0.09), inset 0 0 0 1px rgba(255,255,255,0.55), 0 1px 2px rgba(20,24,40,0.10), 0 20px 30px -16px rgba(20,24,40,0.38)",
+        "dark": "inset 0 2px 1px rgba(255,255,255,0.16), inset 0 -12px 20px -8px rgba(0,0,0,0.45), inset 0 0 0 1px rgba(255,255,255,0.07), 0 1px 2px rgba(0,0,0,0.5), 0 20px 30px -16px rgba(0,0,0,0.8)"
+      },
+      "themeSwitchTrack": {
+        "light": "inset 0 3px 2px rgba(255,255,255,0.75), inset 0 -5px 8px rgba(60,70,110,0.28), 0 28px 46px -18px rgba(60,90,210,0.5), 0 2px 4px rgba(20,30,70,0.18)",
+        "dark": "inset 0 3px 2px rgba(255,255,255,0.14), inset 0 -5px 8px rgba(0,0,0,0.5), 0 28px 46px -18px rgba(40,80,230,0.55), 0 2px 4px rgba(0,0,0,0.6)"
+      },
+      "themeSwitchWell": {
+        "light": "inset 0 5px 9px rgba(40,50,90,0.30), inset 0 -1px 0 rgba(255,255,255,0.55)",
+        "dark": "inset 0 5px 10px rgba(0,0,0,0.6), inset 0 -1px 0 rgba(255,255,255,0.08)"
+      },
+      "themeSwitchKnob": "inset 0 -9px 15px rgba(130,196,255,0.85), inset 0 3px 7px rgba(0,8,110,0.55), inset 0 0 0 1px rgba(150,190,255,0.25), 0 0 26px 5px rgba(50,112,255,0.55), 0 0 64px 16px rgba(62,122,255,0.28)",
+      "themeSwitchIcon": "drop-shadow(0 0 7px rgba(255,255,255,0.85))"
+    },
+    "blur": {
+      "glassBarTrack": "blur(14px) saturate(1.4)",
+      "rule": "At most one backdrop-filter per region (the bar track). Never on the wheel, the selector, or glows."
+    },
+    "spacing": {
+      "scale": {
+        "s1": "4px",
+        "s2": "8px",
+        "s3": "12px",
+        "s4": "16px",
+        "s5": "20px",
+        "s6": "24px",
+        "s8": "32px",
+        "s10": "40px",
+        "s14": "56px",
+        "s16": "64px"
+      },
+      "gutter": "clamp(20px, 5vw, 72px)",
+      "headerHeight": "72px",
+      "contentMax": "600px",
+      "measure": "34ch",
+      "buttonRowGap": "18px 22px",
+      "glassBarPadding": "4px",
+      "glassButtonPadding": "11px 6px",
+      "glassButtonGap": "7px"
+    },
+    "typography": {
+      "families": {
+        "display": {
+          "family": "Instrument Serif",
+          "weights": [
+            400
+          ],
+          "styles": [
+            "normal",
+            "italic"
+          ],
+          "use": "headlines, pillar titles, wordmark"
+        },
+        "body": {
+          "family": "Instrument Sans",
+          "weights": [
+            400,
+            500
+          ],
+          "use": "body, UI, glass bar, wheel labels, buttons"
+        },
+        "mono": {
+          "family": "DM Mono",
+          "weights": [
+            400,
+            500
+          ],
+          "use": "badges, keys, versions, pillar numbers"
+        },
+        "hosting": "self-hosted woff2 from @fontsource, latin subset, font-display: swap; Instrument Serif 400 and Instrument Sans 400 preloaded; metric-matched fallbacks (size-adjust) to avoid layout shift",
+        "rule": "No serif inside the bar, the wheel, or buttons. Max two weights per family."
+      },
+      "sizes": {
+        "xs": "12px",
+        "sm": "13.5px",
+        "md": "15px",
+        "body": "17px",
+        "lede": "clamp(18px, 1.5vw, 21px)",
+        "title": "clamp(40px, 4.8vw, 68px)",
+        "display": "clamp(52px, 7.2vw, 104px)",
+        "wordmark": "26px",
+        "glassBarLabel": "14px / 500",
+        "glassBadge": "10.5px mono",
+        "wheelLabel": "12.5px / 500",
+        "wheelHubTitle": "14px / 500",
+        "wheelHubSub": "11px / 500 mono",
+        "primaryButton": "27px / 600 (spec; Instrument Sans has no 600 file loaded, so the browser synthesises it)",
+        "secondaryButton": "18px"
+      },
+      "lineHeight": {
+        "tight": 1,
+        "snug": 1.25,
+        "body": 1.55,
+        "display": 1.04
+      },
+      "letterSpacing": {
+        "display": "-0.02em",
+        "title": "-0.015em",
+        "primaryButton": "-0.02em"
+      },
+      "headlineAccent": "one italic word per headline in Instrument Serif italic"
+    },
+    "motion": {
+      "easing": {
+        "out": "cubic-bezier(0.2, 0.8, 0.2, 1)",
+        "pop": "cubic-bezier(0.2, 0.9, 0.3, 1.15)",
+        "buttonLift": "cubic-bezier(0.2, 0.9, 0.3, 1.25)",
+        "buttonLabelTrack": "cubic-bezier(0.2, 0.8, 0.2, 1)",
+        "switchKnobPress": "cubic-bezier(0.2, 0.9, 0.3, 1.2)",
+        "switchIconTurn": "cubic-bezier(0.2, 0.8, 0.2, 1)"
+      },
+      "duration": {
+        "fast": "160ms",
+        "mid": "300ms",
+        "fade": "450ms (pillar cross-fade)",
+        "glassLabelColor": "120ms",
+        "buttonLift": "180ms",
+        "buttonLabelTrack": "520ms",
+        "buttonBlobDrift": "7s, ease-in-out, infinite alternate",
+        "switchSurface": "300ms",
+        "switchGhostIcons": "250ms",
+        "switchIconFade": "220ms",
+        "switchIconTurn": "320ms",
+        "switchKnobPress": "160ms",
+        "ringPulse": "9s",
+        "demoProgress": "800ms",
+        "demoDropIn": "450ms (pop)",
+        "demoResultHalo": "1.4s"
+      },
+      "springs": {
+        "model": "mass 1; response (s) and damping ratio; stiffness = (2pi/response)^2, damping = 2*zeta*(2pi/response); semi-implicit Euler at 1/240 s sub-steps; one shared rAF loop that stops at rest",
+        "glassSelector": {
+          "response": 0.28,
+          "dampingRatio": 0.82,
+          "stiffness": 504,
+          "damping": 36.8,
+          "settleMs": 217,
+          "maxStretchX": "5%",
+          "stretchYShare": 0.45,
+          "fullStretchSpeed": "2200 px/s",
+          "press": 1.06,
+          "pressResponse": 0.15,
+          "glow": 0.6,
+          "clear": 0.35,
+          "rubberBand": 0.55,
+          "releaseLookahead": "0.15 s",
+          "dragThreshold": "4 px",
+          "velocityWindow": "90 ms",
+          "releaseStale": "80 ms"
+        },
+        "wheelHighlight": {
+          "response": 0.16,
+          "dampingRatio": 1,
+          "stiffness": 1542,
+          "stretch": 0,
+          "pressResponse": 0.12,
+          "openResponse": 0.18,
+          "openScale": 0.94,
+          "liftAtRest": "3 px",
+          "pressLift": "+2 px"
+        },
+        "pillarWheelRotation": {
+          "type": "closed-form critically damped",
+          "omega": 11,
+          "restDistance": "0.01 deg",
+          "restVelocity": "0.05 deg/s"
+        },
+        "themeKnob": {
+          "response": 0.28,
+          "dampingRatio": 0.82,
+          "maxStretchX": "5%",
+          "stretchYShare": 0.45,
+          "sampling": "1/480 s, every 8th step kept, played with WAAPI (linear)"
+        }
+      },
+      "pressScales": {
+        "default": 0.97,
+        "glassSelector": 1.06,
+        "primaryButton": 0.985,
+        "themeKnob": 1.06
+      },
+      "reducedMotion": "springs jump to target, blob drift and ring pulse off, all CSS transitions and animations 0s"
+    },
+    "geometry": {
+      "wheel": {
+        "viewBox": "-170 -170 340 340",
+        "innerRadius": 58,
+        "outerRadius": 152,
+        "labelRadius": 109,
+        "hubRadius": 50,
+        "sliceInset": 4,
+        "sliceGap": 5,
+        "cornerRound": 8,
+        "rule": "no outer ring, no backdrop disc, no seams; gaps are fully transparent"
+      },
+      "pinnedWheel": {
+        "radius": "min(62dvh, 34vw)",
+        "hubXAsFractionOfRadius": 0.46
+      },
+      "demoWheelSize": "260px",
+      "glassBar": {
+        "width": "min(100%, 560px)",
+        "smallWidth": "min(100%, 420px)"
+      },
+      "primaryButton": {
+        "minWidth": "300px",
+        "height": "72px",
+        "paddingX": "44px"
+      },
+      "secondaryButton": {
+        "height": "56px",
+        "paddingX": "30px",
+        "large": "same as primary"
+      },
+      "input": {
+        "height": "72px (waitlist, matches the button)",
+        "paddingX": "30px",
+        "fontSize": "18px"
+      },
+      "themeSwitch": {
+        "width": "232px",
+        "height": "116px",
+        "knobWidth": "98px",
+        "wellInset": "14px",
+        "knobInset": "22px",
+        "headerScale": 0.4828
+      }
+    },
+    "unused": {
+      "note": "Declared in tokens.css but no longer referenced by components (left from the replaced GlassTabs control).",
+      "tokens": [
+        "--glass-track",
+        "--glass-track-border",
+        "--glass-track-shadow",
+        "--glass-blur",
+        "--glass-selector",
+        "--glass-selector-rim",
+        "--glass-label",
+        "--glass-label-active",
+        "--glass-pad",
+        "--glass-slot-h",
+        "--spring-glass",
+        "--glass-stretch",
+        "--btn-page-bg (test page only)"
+      ]
+    }
+  }
+}

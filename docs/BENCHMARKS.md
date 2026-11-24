@@ -44,3 +44,43 @@ Automated test run from `scripts/benchmark-desktop.py`:
 - **Image Resizing**: Multi-threaded SIMD-accelerated resizing via `fast_image_resize` processes 4K images (3840x2160) to 1080p in ~18 ms.
 - **Duplicate Detection**: Two-phase scan handles 10,000 files in < 1.2s by first filtering on file size before computing BLAKE3 hashes.
 - **Streaming Archive Extraction**: Unpacks archives with a 100:1 maximum decompression ratio check and streaming block buffers, keeping resident memory below 32 MiB regardless of archive size.
+
+## Tauri migration: fresh GTK baseline (2026-11-24)
+
+This supersedes neither older hardware measurements nor missing acceptance proof.
+The installed GTK binary `/opt/entropy/usr/bin/entropy` (35,542,800 bytes) was
+measured on Linux 7.0.0-43-generic, x86_64, 12 logical CPUs, private Xvfb
+1280×1024×24. Three exec-to-visible-settings-window samples were taken; the
+first sample is not a controlled cold-cache benchmark. Idle sampling followed
+eight seconds of warmup and lasted five seconds.
+
+| Metric | Observed |
+|---|---|
+| Startup samples | 825.700607 / 294.578525 / 299.134852 ms |
+| Median exec-to-window | 299.134852 ms |
+| Idle process-group RSS median/peak | 258,472 KiB / 258,472 KiB |
+| Idle process-group CPU | 0.783623% of one logical CPU |
+| Peak sampled group members | 1 |
+
+Reproduce from the repository root on this workstation:
+
+```bash
+LD_LIBRARY_PATH=\"$PWD/.sysroot/root/usr/lib/x86_64-linux-gnu:/opt/entropy/usr/runtime/lib\" \
+python3 scripts/benchmark-desktop.py \
+  --binary /opt/entropy/usr/bin/entropy \
+  --engine-root /opt/entropy/usr \
+  --xvfb \"$PWD/.sysroot/root/usr/bin/Xvfb\" \
+  --xdotool \"$PWD/.sysroot/root/usr/bin/xdotool\" \
+  --iterations 3 --idle-seconds 5 --idle-warmup-seconds 8
+```
+
+The harness now samples all members of a dedicated application process group,
+keys CPU samples by PID/start time, sums RSS across the group, and terminates
+the group after each iteration. A scripted parent/child probe verified both
+members are included. This is sampled RSS (shared pages may be counted more
+than once), not PSS. Processes that escape the group or live and exit between
+samples require separate accounting before claiming a complete Tauri process-tree
+comparison.
+
+No hold-threshold-to-visible latency, Tauri performance comparison, 60fps,
+idle-RAF proof or native Windows performance has been measured in this round.

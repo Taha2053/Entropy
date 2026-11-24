@@ -132,10 +132,10 @@ sudo apt install -y build-essential pkg-config libgtk-4-dev libadwaita-1-dev
 ### 2. Compile Workspace
 ```bash
 # Debug build
-cargo build --workspace
+cargo build --locked -p entropy-app
 
 # Optimized release binary
-cargo build --release --workspace
+cargo build --locked --release -p entropy-app
 ```
 The compiled release executable is generated at `target/release/entropy`.
 
@@ -151,6 +151,58 @@ python3 scripts/test-install-user.py
 # Nested Xvfb XDND drag-and-drop integration tests:
 python3 scripts/test-xdnd-drag-nested.py
 ```
+
+### Experimental Tauri migration
+
+GTK remains the supported frontend. The `tauri-migration` branch is incomplete;
+do not replace an installed GTK application with this build. Both crates name
+their executable `entropy`, so build them separately into distinct target directories.
+The application version remains 0.2.0.
+
+Ubuntu build prerequisites additionally include WebKitGTK 4.1, GTK 3 and the tray runtime:
+
+```bash
+sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+npm --prefix crates/entropy-tauri/ui ci --ignore-scripts
+npm --prefix crates/entropy-tauri/ui run build
+CARGO_TARGET_DIR=/tmp/entropy-tauri-build cargo build --locked -p entropy-tauri --features custom-protocol
+ENTROPY_INSTALL_ROOT=/absolute/path/to/verified/bundle/usr /tmp/entropy-tauri-build/debug/entropy
+```
+
+The daemon starts with its main window hidden; open it from the tray.
+`custom-protocol` embeds the built local frontend instead of requiring a dev server.
+No engine resolution falls back to system PATH. The target directory above is
+temporary; choose a persistent directory for a retained build.
+
+On a **native Windows** developer machine with the Rust MSVC toolchain, Visual
+Studio C++ build tools, Node/npm and an already installed WebView2 runtime:
+
+```powershell
+npm --prefix crates/entropy-tauri/ui ci --ignore-scripts
+npm --prefix crates/entropy-tauri/ui run build
+$env:CARGO_TARGET_DIR = \"$env:TEMP\\entropy-tauri-build\"
+cargo build --locked -p entropy-tauri --features custom-protocol
+$env:ENTROPY_INSTALL_ROOT = \"C:\\absolute\\path\\to\\verified\\bundle\\usr\"
+& \"$env:CARGO_TARGET_DIR\\debug\\entropy.exe\"
+```
+
+These Windows commands are build instructions, not a claim of native validation.
+NSIS/MSI engine-resource packaging, clean offline Windows provisioning and clean
+Ubuntu package installation remain unaccepted. The Tauri Windows config disables
+WebView2 bootstrapper downloads and requires the runtime to be installed beforehand.
+No Tauri install/replacement command is provided until packaging and feature parity pass.
+
+Nonvisual GUI checks must use a private display and session bus:
+
+```bash
+python3 scripts/with-private-display.py --xvfb /absolute/path/to/Xvfb -- cargo test --locked --workspace
+python3 scripts/with-private-display.py --xvfb /absolute/path/to/Xvfb -- \
+  python3 scripts/smoke-tauri.py --binary /absolute/path/to/entropy --xdotool /absolute/path/to/xdotool
+```
+
+The tray smoke checks registration, Open and Quit without screenshots or pixel inspection.
+Human visual approval, hold-to-visible latency and native Windows runtime checks are separate gates.
+
 
 ### 4. Build Standalone AppImage & Package
 ```bash

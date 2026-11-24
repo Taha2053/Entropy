@@ -2,6 +2,22 @@
 
 Versions are pinned in `Cargo.lock`, packaging manifests, and engine checksum files. Updates are reviewed independently; no runtime downloads are allowed.
 
+## Experimental Tauri frontend
+
+The `tauri-migration` branch additionally locks Tauri v2, its dialog plugin and
+the platform WebView integration in `Cargo.lock`; frontend versions are locked
+in `crates/entropy-tauri/ui/package-lock.json`. React, Tailwind and website-derived
+controls render local bundled assets only. No Electron or bundled Chromium is
+introduced. GTK remains available pending full acceptance.
+
+Ubuntu Tauri requires WebKitGTK 4.1 and GTK 3 runtime infrastructure in addition
+to the retained GTK4 application's dependencies. Windows requires an already
+installed WebView2 runtime: the installer uses `webviewInstallMode: skip`, never
+a downloading bootstrapper. A clean offline Windows machine without WebView2
+is not yet a supported package target; offline runtime provisioning and native
+installer validation remain acceptance work.
+
+
 ## Selected components
 
 | Component | Selected line | License | Distribution decision |

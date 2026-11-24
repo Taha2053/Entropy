@@ -1,0 +1,42 @@
+# Entropy Tauri design system
+
+## Authority
+
+The current `../entropy-website/src/styles/tokens.css` is copied into `crates/entropy-tauri/ui/src/styles/tokens.css`. `design-tokens.json` exports its 252 effective light declarations, 23 dark overrides and ten font-face declarations verbatim, with a source SHA-256. Dark values override the light map. The supplied `../design-tokens.json` is retained under `suppliedReference` as historical context, not a second runtime theme.
+
+`website-reference/` is absent. The available source is `../entropy-website/`; no replacement website or guessed design has been introduced. The supplied `../DESIGN.md` and `../ENTROPY_GLASS_SPEC.md` describe the approved components. Current website tokens explicitly override the historical steel-blue glow with royal blue and use Instrument Sans/DM Mono rather than the older lab's Geist. Preserve those source values; do not reinterpret them.
+
+`docs/DESIGN.md` describes the retained GTK frontend. It is not the Tauri visual source of truth.
+
+## Palette and material
+
+Light canvas, surface, ink, lines, royal-blue accent, error colours, gradients and every shadow are exported as CSS expressions, not approximate sRGB conversions. `[data-theme="dark"]` changes surfaces, text and button/switch materials without recolouring the blue glass. Runtime appearance must preserve light/dark/system settings and explicitly apply saved accent and text customization.
+
+Glass is painted: tinted gradients, an inner top highlight, blue rim and contact/drop shadows. No backdrop filter on the wheel. The category track alone uses the approved backdrop filter. Transparent wedge gaps have no disc, outer ring or seam. The selected light is drawn once through an SVG mask, never overlapping translucent fill and stroke.
+
+## Typography and assets
+
+Display: Instrument Serif 400 normal/italic. Body and controls: Instrument Sans 400/500. Keys and metadata: DM Mono 400/500. No serif inside the selector or wheel. Font sizes, line heights, tracking and fallback metrics are in the token export. All six woff2 files and their licences are bundled in `ui/public/fonts`; no runtime font requests to a CDN.
+
+The main frontend reuses the website's `Seg`, `GlowButton`, `PlainButton`, `ThemeSwitch` and shadcn-style `Input`. The wheel reuses `GlassWheel`, its SVG icons, geometry and glass stylesheet. All assets are local. Main-window content is settings, history and onboarding, not a conversion drop workspace.
+
+## Geometry and motion
+
+The website wheel has a −170…170 viewBox, inner/outer radii 58/152, label radius 109, hub radius 50, inset 4, tangential gap 5 and rounded stroke width 8. The highlight uses response 0.16 s, damping ratio 1 and no stretch. Opening uses response 0.18 s and scale 0.94 to 1. Selected lift is 3, plus 2 while pressed.
+
+The selector uses response 0.28 s, damping ratio 0.82, maximum 5% stretch, vertical share 0.45, press scale 1.06, glow 0.6, transparency 0.35, rubber-band factor 0.55 and release lookahead 0.15 s. Retargeting retains position and velocity. The shared spring/RAF implementation is reused from the website; the frame loop must stop at rest. Reduced motion jumps to targets.
+
+Native release selection remains immediate and independent of animated highlight position. Native and rendered geometry must be checked together before acceptance; copying the web SVG alone does not prove hit-zone equivalence.
+
+## Interaction states
+
+Exact component recipes live in `ui/src/styles/glass.css` and `ui/src/components/controls/controls.css`, referencing the shared tokens:
+
+- Selector: white unselected label; dark selected label; approved blue modifier badge; keyboard roving tabs; visible focus ring; press/drag/release spring.
+- Buttons: approved rest material and inset rim; hover lift; press scale; instant focus outline. Disabled controls cannot dispatch.
+- Inputs: surface/line tokens, normal ink, visible focus ring; validation errors use the error token and accessible messages.
+- Wheel: one moving selected light, selected label/icon state, press lift and reduced-motion fallback. The native window is created once, initially hidden and transparent.
+
+## Acceptance still required
+
+Source reuse is not visual approval. No screenshots, recordings, frame captures or agent visual verification are allowed. Human approval must cover website match, no first-show flash/box, contrast and smoothness. Native Windows runtime testing and X11 hold-to-visible measurements remain separate gates. GTK remains available until every migration acceptance check passes.

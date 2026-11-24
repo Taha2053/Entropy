@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure Entropy process startup, idle RSS/CPU, and binary size under Xvfb."""
+"""Measure Entropy startup and complete process-group idle RSS/CPU under private Xvfb."""
 
 from __future__ import annotations
 
@@ -14,16 +14,26 @@ import tempfile
 import time
 
 
-def proc_rss_kib(pid: int) -> int:
-    for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines():
-        if line.startswith("VmRSS:"):
-            return int(line.split()[1])
-    raise RuntimeError(f"VmRSS unavailable for process {pid}")
-
-
-def proc_cpu_ticks(pid: int) -> int:
-    fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").split()
-    return int(fields[13]) + int(fields[14])
+def process_group_snapshot(group: int) -> dict[tuple[int, int], tuple[int, int]]:
+    """Return CPU ticks and RSS KiB keyed by PID and start time, excluding zombies."""
+    snapshot = {}
+    page_kib = os.sysconf("SC_PAGE_SIZE") // 1024
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            # comm may contain spaces and parentheses; fields below start at state.
+            fields = (entry / "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+            if int(fields[2]) != group or fields[0] == "Z":
+                continue
+            snapshot[(int(entry.name), int(fields[19]))] = (
+                int(fields[11]) + int(fields[12]),
+                int(fields[21]) * page_kib,
+            )
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            # A process can exit between directory enumeration and the stat read.
+            continue
+    return snapshot
 
 
 def command(args: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -54,11 +64,11 @@ def wait_for_window(xdotool: Path, environment: dict[str, str], process: subproc
 def terminate(process: subprocess.Popen[bytes]) -> None:
     if process.poll() is not None:
         return
-    process.send_signal(signal.SIGTERM)
+    os.killpg(process.pid, signal.SIGTERM)
     try:
         process.wait(timeout=3)
     except subprocess.TimeoutExpired:
-        process.kill()
+        os.killpg(process.pid, signal.SIGKILL)
         process.wait(timeout=3)
 
 
@@ -135,12 +145,14 @@ def main() -> int:
             env=xvfb_environment,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
         try:
             time.sleep(0.5)
             startup_ms: list[float] = []
             idle_rss_kib: list[int] = []
             idle_cpu_percent: list[float] = []
+            idle_process_count: list[int] = []
             clock_ticks = os.sysconf("SC_CLK_TCK")
             for iteration in range(args.iterations):
                 environment = base_environment.copy()
@@ -152,6 +164,7 @@ def main() -> int:
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    start_new_session=True,
                 )
                 try:
                     wait_for_window(args.xdotool, environment, app)
@@ -159,17 +172,29 @@ def main() -> int:
                     if iteration == args.iterations - 1:
                         time.sleep(args.idle_warmup_seconds)
                         rss_samples = []
-                        ticks_before = proc_cpu_ticks(app.pid)
+                        previous = process_group_snapshot(app.pid)
+                        cpu_ticks = 0
                         idle_started = time.monotonic()
                         sample_deadline = idle_started + args.idle_seconds
                         while time.monotonic() < sample_deadline:
-                            rss_samples.append(proc_rss_kib(app.pid))
+                            current = process_group_snapshot(app.pid)
+                            rss_samples.append(sum(rss for _, rss in current.values()))
+                            idle_process_count.append(len(current))
+                            cpu_ticks += sum(
+                                ticks - previous.get(identity, (0, 0))[0]
+                                for identity, (ticks, _) in current.items()
+                            )
+                            previous = current
                             time.sleep(0.1)
                         elapsed = time.monotonic() - idle_started
-                        ticks_after = proc_cpu_ticks(app.pid)
+                        current = process_group_snapshot(app.pid)
+                        cpu_ticks += sum(
+                            ticks - previous.get(identity, (0, 0))[0]
+                            for identity, (ticks, _) in current.items()
+                        )
                         idle_rss_kib.extend(rss_samples)
                         idle_cpu_percent.append(
-                            (ticks_after - ticks_before) / clock_ticks / elapsed * 100.0
+                            cpu_ticks / clock_ticks / elapsed * 100.0
                         )
                 finally:
                     terminate(app)
@@ -197,6 +222,8 @@ def main() -> int:
             "rss_kib_median": statistics.median(idle_rss_kib),
             "rss_kib_peak": max(idle_rss_kib),
             "cpu_percent": idle_cpu_percent[0],
+            "scope": "complete application process group, including webview children",
+            "process_count_peak": max(idle_process_count),
         },
         "release_binary_bytes": args.binary.stat().st_size,
     }

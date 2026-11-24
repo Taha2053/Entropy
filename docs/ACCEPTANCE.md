@@ -45,3 +45,72 @@
 ## Gates
 
 Each phase ends with formatting, `cargo check --locked --workspace --all-targets`, Clippy with warnings denied, workspace tests, targeted processing smoke scenarios, and actual-surface verification. Release packaging additionally runs license inventory, dependency audit, package-content audit, and clean-environment smoke tests. No benchmark or feature claim is made without captured output.
+
+## Tauri migration acceptance ledger
+
+The migration is incomplete. The installed GTK application is not replaced.
+Compilation and source reuse are not runtime or visual acceptance.
+
+| Gate | Current evidence / remaining requirement |
+|---|---|
+| X11 threshold-to-show at least as fast as GTK | Unmeasured; the recorded baseline is exec-to-settings-window, not hold latency |
+| No first/subsequent-show flash or box | Unaccepted; human check required |
+| Smooth wheel animation | Unaccepted; human check required |
+| Release selection, rapid motion, category changes and cancellation | Native origin and overflow regressions covered by unit tests; end-to-end gesture scenarios still required |
+| Every conversion has identical output | Existing engine tests pass; full bundled-engine migration matrix and independent validators still required |
+| Appearance, accent, fonts and shortcuts | Initial appearance/settings draft UI exists; font customization, shortcuts and complete six-page parity are not implemented |
+| Windows gesture, transparent window and packaging | GNU-target compilation and warnings-denied Clippy pass; native Windows runtime and installer validation absent |
+| Website match | Components and assets reused; no human approval yet |
+| Every non-wheel feature migrated | Not met; inventory below |
+| Reproducible startup/CPU/full-process memory | GTK process-group baseline recorded; no accepted Tauri before/after comparison |
+| Frame scheduling stops at idle | Shared website loop reused; runtime idle scheduling proof still required |
+| Retain GTK until all gates pass | GTK source and installed application retained |
+
+### Surface inventory
+
+| Surface | Tauri state |
+|---|---|
+| Windowless daemon and tray | Pre-created hidden main/wheel windows; private-display tray Open/Quit smoke available |
+| Wheel rendering | Website glass SVG, icons and spring loop reused; native placement and overflow fixes tested |
+| Native hold/drag state machines | Shared `entropy-desktop` extraction; complete end-to-end parity not accepted |
+| Settings General/Wheel/Actions/Output/Shortcuts/Advanced | Partial draft/Save/Cancel/Reset surface only; per-kind action visibility, modifier remapping, hold/sticky configuration, autostart, shortcuts and font customization still missing |
+| Onboarding | Basic modifier instructions and persisted dismissal |
+| Jobs/history/status | Events, progress, cancellation, clear/refresh history; complete GTK job/output-access parity not accepted |
+| Operation dialogs | Not migrated |
+| Image editor | Not migrated |
+| PDF organizer and isolated parser UI | Not migrated |
+| Metadata editor | Not migrated |
+| Float Shelf | Not migrated |
+| File actions, clipboard, safe Move/Rename | Not migrated |
+| Notifications and sound | Not migrated |
+| Bluetooth/sharing | Not migrated |
+| Native file/colour dialogs | File picker command exists; complete surface parity not accepted |
+| Launch flags and file-manager actions | Not migrated to Tauri |
+| Ubuntu/Windows installers and private engine resources | Not accepted; do not install or replace GTK with a raw Tauri artifact |
+
+No unsupported Tauri action is considered a migrated feature merely because its
+Rust dispatch branch reports an error. These missing surfaces must be implemented
+before Tauri is offered as the application frontend.
+
+### Captured checks in this round
+
+- `npm --prefix crates/entropy-tauri/ui run build`: TypeScript 7 check and Vite production build passed.
+- `cargo check --locked --workspace --all-targets`: passed.
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`: passed.
+- Workspace tests under private Xvfb/session bus: 632 passed, 18 ignored, zero failures.
+- `cargo check --locked -p entropy-tauri --target x86_64-pc-windows-gnu`: passed.
+- `cargo clippy --locked -p entropy-tauri --target x86_64-pc-windows-gnu -- -D warnings`: passed.
+- Bundled-frontend private-display smoke: native tray registration, Open maps main, Quit exits cleanly.
+
+The native smoke used `--features custom-protocol` and
+`--config 'profile.dev.package.entropy-engine.opt-level=2'`. With the entire engine
+unoptimized, the 30-second smoke deadline was exceeded while Quit waited for
+bundle validation. A debugger showed the worker still hashing bundle entries,
+not deadlocked. Verification logic was not weakened. Shutdown now drains workers
+off the main thread, keeping its event loop available.
+
+The repository filesystem filled during the first workspace-test build. Existing
+artifacts were not deleted: validation continued with
+`CARGO_TARGET_DIR=/tmp/entropy-tauri-validation.E6R7mN`, debug information disabled
+and incremental compilation disabled. No installed binary, user service or live
+desktop was replaced. No screenshot, recording or pixel inspection was performed.
