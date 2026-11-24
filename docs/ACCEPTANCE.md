@@ -56,10 +56,10 @@ Compilation and source reuse are not runtime or visual acceptance.
 | X11 threshold-to-show at least as fast as GTK | Unmeasured; the recorded baseline is exec-to-settings-window, not hold latency |
 | No first/subsequent-show flash or box | Unaccepted; human check required |
 | Smooth wheel animation | Unaccepted; human check required |
-| Release selection, rapid motion, category changes and cancellation | Real Dolphin hold/release conversion, rapid-motion-to-center cancellation, multiple-modifier cancellation, short tap, center release, Escape and native window close passed; same native wheel reused. Category changes and XDND still need end-to-end checks |
+| Release selection, rapid motion, category changes and cancellation | Real Dolphin hold/release and XDND conversions, rapid-motion-to-center and multiple-modifier cancellation, short tap, center release, Escape and native window close passed; same wheel reused. Category changes and negative XDND payload scenarios still need end-to-end checks |
 | Every conversion has identical output | Existing engine tests pass; full bundled-engine migration matrix and independent validators still required |
 | Appearance, accent, fonts and shortcuts | Initial appearance/settings draft UI exists; font customization, shortcuts and complete six-page parity are not implemented |
-| Windows gesture, transparent window and packaging | GNU-target compilation and warnings-denied Clippy pass; native Windows runtime and installer validation absent |
+| Windows gesture, transparent window and packaging | GNU-target warnings-denied Clippy passes with native WebView2 drop routing and physical-coordinate bounds tests; native Windows runtime and installer validation absent |
 | Website match | Components and assets reused; no human approval yet |
 | Every non-wheel feature migrated | Not met; inventory below |
 | Reproducible startup/CPU/full-process memory | Isolated GTK/Tauri daemon samples and escaped-child accounting captured in `BENCHMARKS.md`; current Tauri development build uses more resources. Matched release comparison and non-regression acceptance remain open |
@@ -106,6 +106,9 @@ before Tauri is offered as the application frontend.
 - Nine bundled-engine real-media operations reopened with FFprobe and retained the source digest: WebM, Opus, AIFF, WMA, AAC, MOV, AVI, WMV and trimming.
 - Native cancellation smoke passed for short tap, center release, Escape and window close while Shift remained held. No additional output or source change occurred; subsequent shows reused the native wheel XID. Each case reselects files because Dolphin itself clears selection on Escape.
 - Frontend readiness handshake passed the real Dolphin smoke and Windows GNU-target warnings-denied Clippy. Rapid motion across wedges/outside/to-center and a second modifier cancelled without output or source changes. This does not establish visual rendering, frame rate or native Windows runtime acceptance.
+- After shared fractional-DPI mapping changes: workspace check/Clippy passed, 634 workspace tests passed with 18 ignored, and Windows GNU-target warnings-denied Clippy passed. Placement/hit-testing covers scales 1, 1.25, 1.5, 1.75 and 2, including negative monitor origins.
+- Real Dolphin XDND converted both selected image fixtures. Pillow decoded both outputs; both input SHA-256 digests remained unchanged; the existing wheel XID was reused. The private harness explicitly enables accessibility before launching Dolphin and moves again after native ownership/target mapping; no gesture-state-machine changes were made.
+- Retained GTK runtime smoke: `wheel::tests::wheel_gtk_pointer_matches_rendered_wedges` passed with `GDK_SCALE=2` on a private Xvfb display without a window manager. This drove real pointer events; no captures or visual inspection were performed.
 
 The native smoke used `--features custom-protocol` and
 `--config 'profile.dev.package.entropy-engine.opt-level=2'`. With the entire engine

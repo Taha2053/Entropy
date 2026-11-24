@@ -28,10 +28,30 @@ The selector uses response 0.28 s, damping ratio 0.82, maximum 5% stretch, verti
 
 Native release selection remains immediate and independent of animated highlight position. Native and rendered geometry must be checked together before acceptance; copying the web SVG alone does not prove hit-zone equivalence.
 
+Native placement and release mapping retain the WebView's fractional surface scale;
+125%, 150% and 175% DPI are not rounded to integer multiples. Physical window
+dimensions and origins are rounded only at the OS boundary. GTK supplies its
+existing integer scale as a float, preserving the retained frontend's geometry.
+
+On Windows, WebView2's native Copy-only file drop is forwarded to the armed Rust
+session. Its client coordinates are converted using the actual physical window
+origin, with non-finite/overflowing points rejected. The same bounded local-path
+validation and exact armed-selection match used for XDND apply before dispatch.
+Native Windows runtime acceptance is still required.
+
 ## Interaction states
 
 Exact component recipes live in `ui/src/styles/glass.css` and `ui/src/components/controls/controls.css`, referencing the shared tokens:
 
+
+The desktop wheel supplies a half-slice angular offset to the reused SVG component:
+the retained native hit-test starts each clockwise interval at twelve o'clock,
+whereas the website centers its first slice there. Labels, icons, slice paths
+and the moving light all receive the same offset. Native hit-testing is unchanged;
+this is an orientation adapter, not a change to the approved geometry or springs.
+The wheel category bar now uses the shared `Seg` component, with enabled categories
+and modifier badges from saved settings. Saved accent and motion settings apply
+to both webviews; disabling animations also disables the shared spring loop's motion.
 - Selector: white unselected label; dark selected label; approved blue modifier badge; keyboard roving tabs; visible focus ring; press/drag/release spring.
 - Buttons: approved rest material and inset rim; hover lift; press scale; instant focus outline. Disabled controls cannot dispatch.
 - Inputs: surface/line tokens, normal ink, visible focus ring; validation errors use the error token and accessible messages.

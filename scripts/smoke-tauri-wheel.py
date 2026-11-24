@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import signal
@@ -16,6 +17,7 @@ import tempfile
 import time
 
 from PIL import Image
+import dbus
 from x11_smoke import request_window_close
 
 
@@ -24,12 +26,24 @@ def main() -> int:
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--xdotool", type=Path, required=True)
     parser.add_argument("--window-manager", type=Path, required=True)
+    parser.add_argument("--drag-drop", action="store_true", help="Also exercise real Dolphin XDND copy/drop")
     args = parser.parse_args()
-    if not os.environ.get("DISPLAY") or os.environ["DISPLAY"] == ":0":
-        parser.error("a private nonzero display is required")
+    display = os.environ.get("DISPLAY", "")
+    number = display[1:].split(".")[0] if display.startswith(":") else ""
+    if not number.isdecimal() or int(number) == 0:
+        parser.error("a private nonzero local display is required")
+    if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        parser.error("a private session bus is required")
     environment = os.environ.copy()
     environment.update(QT_ACCESSIBILITY="1", QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1", NO_AT_BRIDGE="0", XDG_SESSION_TYPE="x11", GDK_SCALE="1", GDK_DPI_SCALE="1", QT_SCALE_FACTOR="1")
     environment.update(KWIN_COMPOSE="N", QT_XCB_GL_INTEGRATION="none")
+    bus = dbus.SessionBus()
+    status = dbus.Interface(
+        bus.get_object("org.a11y.Bus", "/org/a11y/bus"), "org.freedesktop.DBus.Properties",
+    )
+    status.Set("org.a11y.Status", "IsEnabled", dbus.Boolean(True))
+    status.Set("org.a11y.Status", "ScreenReaderEnabled", dbus.Boolean(True))
+    bus.close()
 
     def xdo(*arguments: str) -> str:
         result = subprocess.run([str(args.xdotool), *arguments], env=environment, text=True, capture_output=True, check=False)
@@ -147,6 +161,58 @@ def main() -> int:
                 assert set(Path(temporary).iterdir()) == expected_files, f"{cancellation} created output"
                 assert hashlib.sha256(fixture.read_bytes()).digest() == original, f"{cancellation} changed source"
                 print(f"PASS: {cancellation} cancels without output or source changes; one wheel window reused")
+
+            if args.drag_drop:
+                xdo("windowfocus", "--sync", window)
+                xdo("key", "ctrl+a")
+                probe = subprocess.run(
+                    ["python3", str(Path(__file__).with_name("probe-atspi-dolphin.py")), "--json"],
+                    env=environment, text=True, capture_output=True, timeout=5, check=True,
+                )
+                selection = json.loads(probe.stdout)
+                assert set(selection["paths"]) == {str(path) for path in expected_files}, selection
+                extents = selection["anchor_extents"]
+                assert extents and extents["width"] > 0 and extents["height"] > 0, selection
+                source_x = extents["x"] + extents["width"] // 2
+                source_y = extents["y"] + extents["height"] // 2
+                before = {path: hashlib.sha256(path.read_bytes()).digest() for path in expected_files}
+                xdo("mousemove", str(source_x), str(source_y))
+                xdo("mousedown", "1")
+                xdo("mousemove", str(source_x + 48), str(source_y + 48))
+                # The native threshold starts at XDND ownership, not mouse-down.
+                time.sleep(0.35)
+                xdo("mousemove", str(source_x + 96), str(source_y + 80))
+                # Qt discovers the newly mapped XDND destination on the next motion.
+                time.sleep(0.08)
+                xdo("mousemove", str(source_x + 120), str(source_y + 104))
+                drag_wheel = wait_for(
+                    lambda: xdo("search", "--onlyvisible", "--name", "^Entropy Wheel$"),
+                    "XDND wheel", 5,
+                ).splitlines()
+                assert drag_wheel == precreated, "drag recreated the wheel"
+                geometry = dict(
+                    line.split("=", 1) for line in xdo("getwindowgeometry", "--shell", wheel).splitlines()
+                    if "=" in line
+                )
+                center_x = int(geometry["X"]) + int(geometry["WIDTH"]) // 2
+                center_y = int(geometry["Y"]) + 62 + int(geometry["WIDTH"]) // 2
+                xdo("mousemove", str(center_x + 20), str(center_y - 80))
+                time.sleep(0.08)
+                xdo("mouseup", "1")
+                created = wait_for(
+                    lambda: (
+                        paths if len(paths := set(Path(temporary).iterdir()) - expected_files) == len(before)
+                        and all(path.is_file() for path in paths) else None
+                    ),
+                    "XDND converted outputs", 15,
+                )
+                for path in created:
+                    with Image.open(path) as decoded:
+                        decoded.load()
+                        assert decoded.size == (64, 64), f"invalid drop output: {path}"
+                for path, digest in before.items():
+                    assert hashlib.sha256(path.read_bytes()).digest() == digest, f"drop moved or changed {path}"
+                print("PASS: real Dolphin XDND produced decoded outputs, preserved every source and reused the wheel")
         except Exception:
             log.seek(0)
             print(log.read())
@@ -159,6 +225,8 @@ def main() -> int:
             raise
         finally:
             xdo("keyup", "Shift_L")
+            xdo("keyup", "Control_L")
+            xdo("mouseup", "1")
             for process in (dolphin, app, manager):
                 if process is not None and process.poll() is None:
                     os.killpg(process.pid, signal.SIGTERM)
