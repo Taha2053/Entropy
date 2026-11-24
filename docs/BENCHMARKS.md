@@ -1,6 +1,6 @@
 # Performance Benchmarks
 
-All measurements documented below are actual, reproducible values recorded from the compiled release binary and bundled engines under automated harnesses (`scripts/benchmark-desktop.py` and cargo benchmarks).
+Sections 1–4 are historical reports, not fresh migration acceptance evidence. The migration sections below identify the actual binaries, harness, sampling scope and limitations of newly captured measurements.
 
 ---
 
@@ -45,14 +45,14 @@ Automated test run from `scripts/benchmark-desktop.py`:
 - **Duplicate Detection**: Two-phase scan handles 10,000 files in < 1.2s by first filtering on file size before computing BLAKE3 hashes.
 - **Streaming Archive Extraction**: Unpacks archives with a 100:1 maximum decompression ratio check and streaming block buffers, keeping resident memory below 32 MiB regardless of archive size.
 
-## Tauri migration: fresh GTK baseline (2026-11-24)
+## Tauri migration: initial GTK window-map baseline (2026-11-24)
 
 This supersedes neither older hardware measurements nor missing acceptance proof.
 The installed GTK binary `/opt/entropy/usr/bin/entropy` (35,542,800 bytes) was
 measured on Linux 7.0.0-43-generic, x86_64, 12 logical CPUs, private Xvfb
-1280×1024×24. Three exec-to-visible-settings-window samples were taken; the
-first sample is not a controlled cold-cache benchmark. Idle sampling followed
-eight seconds of warmup and lasted five seconds.
+1280×1024×24. Three exec-to-visible-window samples were taken without an explicit
+`--settings` flag; the window type and cold-cache state are not acceptance proof.
+Idle sampling followed eight seconds of warmup and lasted five seconds.
 
 | Metric | Observed |
 |---|---|
@@ -62,15 +62,15 @@ eight seconds of warmup and lasted five seconds.
 | Idle process-group CPU | 0.783623% of one logical CPU |
 | Peak sampled group members | 1 |
 
-Reproduce from the repository root on this workstation:
+Current explicit-settings sampler command (isolation has since been strengthened):
 
 ```bash
-LD_LIBRARY_PATH=\"$PWD/.sysroot/root/usr/lib/x86_64-linux-gnu:/opt/entropy/usr/runtime/lib\" \
+LD_LIBRARY_PATH="$PWD/.sysroot/root/usr/lib/x86_64-linux-gnu:/opt/entropy/usr/runtime/lib" \
 python3 scripts/benchmark-desktop.py \
   --binary /opt/entropy/usr/bin/entropy \
   --engine-root /opt/entropy/usr \
-  --xvfb \"$PWD/.sysroot/root/usr/bin/Xvfb\" \
-  --xdotool \"$PWD/.sysroot/root/usr/bin/xdotool\" \
+  --xvfb "$PWD/.sysroot/root/usr/bin/Xvfb" \
+  --xdotool "$PWD/.sysroot/root/usr/bin/xdotool" \
   --iterations 3 --idle-seconds 5 --idle-warmup-seconds 8
 ```
 
@@ -82,5 +82,69 @@ than once), not PSS. Processes that escape the group or live and exit between
 samples require separate accounting before claiming a complete Tauri process-tree
 comparison.
 
-No hold-threshold-to-visible latency, Tauri performance comparison, 60fps,
-idle-RAF proof or native Windows performance has been measured in this round.
+At this initial capture, hold-threshold-to-visible latency, a Tauri comparison,
+60fps, idle-RAF proof and native Windows performance had not been measured.
+
+## Tauri migration: isolated daemon process trees (2026-11-24)
+
+The current harness creates a private Xvfb display and session bus, provides a
+test StatusNotifier host, and samples the application group plus descendants.
+Previously observed PID/start identities remain tracked when a child calls
+`setsid` or is reparented. A parent/escaped-child probe passed. Shared pages are
+counted once per process in summed RSS; this is not PSS, and processes that live
+and exit between samples are not fully accounted for.
+
+Three exec-to-native-tray samples were captured per binary, with eight seconds
+of warmup and five seconds of idle sampling. Tray export is not frontend
+readiness or hold-threshold-to-visible latency.
+
+| Metric | GTK installed release | Tauri development build |
+|---|---:|---:|
+| Median exec-to-tray | 169.72 ms | 303.29 ms |
+| Idle summed RSS median | 152.5 MiB | 596.8 MiB |
+| Idle summed RSS peak | 152.5 MiB | 596.9 MiB |
+| Idle CPU, one logical core | 0.60% | 1.38% |
+| Sampled processes, peak | 1 | 4 |
+| Binary bytes | 35,542,800 | 120,490,544 |
+
+The sampled Tauri tree contains `entropy`, two `WebKitWebProcess` instances and
+one `WebKitNetworkProcess`. Tracking starts during startup and continues through
+warmup; fixture D-Bus requests are serviced rather than left pending.
+
+A separate explicit-settings smoke measurement used one startup sample per
+binary, with the same warmup and idle durations:
+
+| Metric | GTK installed release | Tauri development build |
+|---|---:|---:|
+| Exec-to-settings-window map, one sample | 1424.38 ms | 556.88 ms |
+| Idle summed RSS median | 328.7 MiB | 611.8 MiB |
+| Idle CPU, one logical core | 0.79% | 1.59% |
+
+These single samples establish that both harness paths run; they do not establish
+a startup speed improvement or comparable cold-cache performance.
+
+The Tauri binary is `/tmp/entropy-tauri-validation.E6R7mN/debug/entropy`, built
+with embedded frontend assets, development debug info disabled, and only
+`entropy-engine` optimized at level 2. GTK is `/opt/entropy/usr/bin/entropy`.
+This is **not a matched release comparison**. The observed resource cost is
+higher; no startup, CPU or memory non-regression is accepted. A release build
+comparison and runtime idle-frame-scheduling proof remain required.
+
+Reproduce either daemon measurement from the repository root:
+
+```bash
+LD_LIBRARY_PATH="$PWD/.sysroot/root/usr/lib/x86_64-linux-gnu:/opt/entropy/usr/runtime/lib" \
+python3 scripts/benchmark-desktop.py \
+  --binary /tmp/entropy-tauri-validation.E6R7mN/debug/entropy \
+  --engine-root /opt/entropy/usr \
+  --xvfb "$PWD/.sysroot/root/usr/bin/Xvfb" \
+  --xdotool "$PWD/.sysroot/root/usr/bin/xdotool" \
+  --frontend tauri --surface daemon \
+  --iterations 3 --idle-seconds 5 --idle-warmup-seconds 8
+```
+
+For GTK, replace the binary with `/opt/entropy/usr/bin/entropy` and select
+`--frontend gtk`. `--surface settings` measures a mapped settings window;
+Tauri opens it through its native tray, while GTK uses `--settings`. Neither
+mode measures first paint. Diagnostics go to stderr; stdout contains JSON.
+The shared tray fixture also passed the settings persistence and Open/Quit smoke.

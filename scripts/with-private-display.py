@@ -9,6 +9,7 @@ from pathlib import Path
 import signal
 import subprocess
 import tempfile
+import sys
 
 
 def main() -> int:
@@ -52,7 +53,7 @@ def main() -> int:
             if not number.isdecimal() or number == "0":
                 raise RuntimeError("Xvfb did not allocate a private nonzero display")
             environment["DISPLAY"] = f":{number}"
-            print(f"Private display {environment['DISPLAY']}; isolated session bus", flush=True)
+            print(f"Private display {environment['DISPLAY']}; isolated session bus", file=sys.stderr, flush=True)
             return subprocess.run(["dbus-run-session", "--", *command], env=environment, check=False).returncode
         finally:
             os.close(read_fd)

@@ -98,7 +98,10 @@ def main() -> int:
             print(f"PASS: Dolphin hold/release converted {output.suffix}, output decoded, source SHA-256 unchanged; press-to-map {hold_to_mapped_ms:.2f} ms (includes hold delay)")
 
             expected_files = set(Path(temporary).iterdir())
-            for cancellation in ("short tap", "center release", "Escape", "window close"):
+            for cancellation in (
+                "short tap", "center release", "rapid motion to center",
+                "multiple modifiers", "Escape", "window close",
+            ):
                 xdo("windowfocus", "--sync", window)
                 # Escape also clears Dolphin's selection; start each case selected.
                 xdo("key", "ctrl+a")
@@ -112,6 +115,17 @@ def main() -> int:
                         "reused hold wheel", 5,
                     ).splitlines()
                     assert reopened == precreated, "wheel surface was recreated"
+                    if cancellation == "rapid motion to center":
+                        for x, y in ((420, 220), (480, 300), (400, 380), (320, 300), (50, 50), (400, 300)):
+                            xdo("mousemove", str(x), str(y))
+                    if cancellation == "multiple modifiers":
+                        xdo("mousemove", "420", "220")
+                        xdo("keydown", "Control_L")
+                        wait_for(
+                            lambda: not xdo("search", "--onlyvisible", "--name", "^Entropy Wheel$"),
+                            "multiple-modifier cancellation", 5,
+                        )
+                        xdo("keyup", "Control_L")
                     if cancellation == "Escape":
                         xdo("mousemove", "420", "220")
                         xdo("keydown", "Escape")

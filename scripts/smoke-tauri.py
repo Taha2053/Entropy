@@ -15,12 +15,11 @@ import tempfile
 import time
 
 import dbus
-import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 from x11_smoke import request_window_close
+from status_notifier_smoke import StatusNotifierWatcher
 
-WATCHER = "org.kde.StatusNotifierWatcher"
 ITEM = "org.kde.StatusNotifierItem"
 PROPERTIES = "org.freedesktop.DBus.Properties"
 MENU = "com.canonical.dbusmenu"
@@ -189,27 +188,8 @@ def main() -> int:
         status = dbus.Interface(bus.get_object("org.a11y.Bus", "/org/a11y/bus"), PROPERTIES)
         status.Set("org.a11y.Status", "IsEnabled", dbus.Boolean(True))
         status.Set("org.a11y.Status", "ScreenReaderEnabled", dbus.Boolean(True))
-    name = dbus.service.BusName(WATCHER, bus)
-    items = []
-
-    class Watcher(dbus.service.Object):
-        @dbus.service.method(WATCHER, in_signature="s", out_signature="", sender_keyword="sender")
-        def RegisterStatusNotifierItem(self, service, sender=None):
-            items.append((str(sender) if service.startswith("/") else str(service), str(service) if service.startswith("/") else "/StatusNotifierItem"))
-
-        @dbus.service.method(WATCHER, in_signature="s", out_signature="")
-        def RegisterStatusNotifierHost(self, service):
-            pass
-
-        @dbus.service.method(PROPERTIES, in_signature="ss", out_signature="v")
-        def Get(self, interface, prop):
-            return self.GetAll(interface)[prop]
-
-        @dbus.service.method(PROPERTIES, in_signature="s", out_signature="a{sv}")
-        def GetAll(self, interface):
-            return {"IsStatusNotifierHostRegistered": dbus.Boolean(True), "ProtocolVersion": dbus.Int32(0), "RegisteredStatusNotifierItems": dbus.Array([], signature="s")}
-
-    watcher = Watcher(name, "/StatusNotifierWatcher")
+    watcher = StatusNotifierWatcher(bus)
+    items = watcher.items
     loop = GLib.MainLoop()
     started = time.monotonic()
     phase = "register"
