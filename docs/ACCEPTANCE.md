@@ -76,10 +76,10 @@ Compilation and source reuse are not runtime or visual acceptance.
 | Settings General/Wheel/Actions/Output/Shortcuts/Advanced | Draft/Save/Cancel/Reset and close-discard checked through accessibility, including bundled heading/body fonts; retained GTK preserves both font fields. Per-kind visibility, modifier remapping and hold/drag timing implemented; sticky configuration, autostart and shortcuts still missing |
 | Onboarding | Basic modifier instructions and persisted dismissal |
 | Jobs/history/status | Events, progress, cancellation, clear/refresh history; complete GTK job/output-access parity not accepted |
-| Operation dialogs | Not migrated |
+| Operation dialogs | Typed generic forms and opaque native sessions implemented; batch Resize Cancel/Run passed with decoded dimensions and unchanged sources. Direct wheel operations retain their no-dialog behavior. Complete per-operation runtime matrix remains open |
 | Image editor | Not migrated |
 | PDF organizer and isolated parser UI | Not migrated |
-| Metadata editor | Not migrated |
+| Metadata editor | Dedicated native session/window implemented; real PNG EXIF prefill, Escape discard, changed/unchanged/cleared fields, pixel preservation and original SHA-256 checked with Pillow. Other supported kinds and native Windows runtime still need end-to-end coverage |
 | Float Shelf | Not migrated |
 | File actions, clipboard, safe Move/Rename | Native Copy/Copy Path adapters implemented. Real Alt-release Copy pasted byte-identical files through Dolphin without moving sources; Copy Path matched the active selection, including a directory, with the same wheel reused. Independent X11 consumer also verifies non-UTF8/newline paths and Copy-only formats. Native Windows clipboard runtime proof remains open; Move/Rename not migrated |
 | Notifications and sound | Not migrated |
@@ -100,6 +100,9 @@ before Tauri is offered as the application frontend.
 - Frontend production build, Linux workspace all-target check and Windows GNU warnings-denied Clippy passed after integrating fonts and clipboard adapters. These are not native Windows runtime acceptance.
 - Integrated workspace warnings-denied Clippy and private-display tests passed: 635 tests, 18 ignored, zero failures.
 - Real private-display Alt-hold/release Copy → Dolphin paste passed with byte-identical outputs and unchanged originals. Copy Path matched the reactivated source window's selection, including a directory. The same native wheel was reused.
+- Metadata dialogs were reopened and focused under private KWin without changing gesture state machines. Normal application activation was refused (`DEMANDS_ATTENTION`); explicit-user EWMH activation is now confined to settings/dialog presentation, never the wheel.
+- Operation dialog startup no longer waits for RAF while hidden: the committed themed form acknowledges readiness directly. Real batch Resize Cancel/Run passed; both outputs reopened at the requested dimensions and original hashes were unchanged.
+- After dialog integration: workspace check, warnings-denied workspace Clippy, Windows GNU-target warnings-denied Clippy, and 644 workspace tests passed (18 ignored). Native tray/settings/font smoke also passed with the new activation path.
 
 ### Captured checks in this round
 

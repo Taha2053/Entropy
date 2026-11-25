@@ -28,6 +28,7 @@ def main() -> int:
     parser.add_argument("--window-manager", type=Path, required=True)
     parser.add_argument("--drag-drop", action="store_true", help="Also exercise real Dolphin XDND copy/drop")
     parser.add_argument("--clipboard", action="store_true", help="Also exercise native Copy, Dolphin paste and Copy Path")
+    parser.add_argument("--dialogs", action="store_true", help="Also exercise metadata editing and typed batch Resize")
     args = parser.parse_args()
     display = os.environ.get("DISPLAY", "")
     number = display[1:].split(".")[0] if display.startswith(":") else ""
@@ -292,6 +293,10 @@ def main() -> int:
                 copied_paths = wait_for(lambda: clipboard("text/plain"), "native path clipboard", 5)
                 assert set(copied_paths.splitlines()) == expected_paths, copied_paths
                 print("PASS: Alt-release Copy pasted byte-identical files in Dolphin without moving sources; Copy Path matched selection; wheel reused")
+
+            if args.dialogs:
+                from tauri_dialog_smoke import check_dialogs
+                check_dialogs(xdo, wait_for, environment, window, wheel, app.pid, temporary)
         except Exception:
             log.seek(0)
             print(log.read())
