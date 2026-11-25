@@ -62,7 +62,7 @@ Compilation and source reuse are not runtime or visual acceptance.
 | Windows gesture, transparent window and packaging | GNU-target warnings-denied Clippy passes with native WebView2 drop routing and physical-coordinate bounds tests; native Windows runtime and installer validation absent |
 | Website match | Components and assets reused; no human approval yet |
 | Every non-wheel feature migrated | Not met; inventory below |
-| Reproducible startup/CPU/full-process memory | Isolated GTK/Tauri daemon samples and escaped-child accounting captured in `BENCHMARKS.md`; current Tauri development build uses more resources. Matched release comparison and non-regression acceptance remain open |
+| Reproducible startup/CPU/full-process memory | Optimized GTK/Tauri daemon comparison captured in `BENCHMARKS.md`, including deferred-main results. Tauri summed RSS remains higher; memory non-regression is unmet |
 | Frame scheduling stops at idle | Shared website loop reused; runtime idle scheduling proof still required |
 | Retain GTK until all gates pass | GTK source and installed application retained |
 
@@ -70,7 +70,7 @@ Compilation and source reuse are not runtime or visual acceptance.
 
 | Surface | Tauri state |
 |---|---|
-| Windowless daemon and tray | Wheel pre-created hidden; main WebView deferred until tray Open, with single-flight creation and reuse. Private-display rapid Open, close/reopen and Quit checks pass; release resource measurements pending |
+| Windowless daemon and tray | Wheel pre-created hidden; main WebView deferred until tray Open, with single-flight creation and reuse. Private-display rapid Open, close/reopen and Quit checks pass; optimized daemon sampling confirms one fewer WebKit process |
 | Wheel rendering | Website glass SVG, icons and spring loop reused; native placement and overflow fixes tested. Native show waits for frontend listener/settings readiness; navigation revokes readiness and hides the session |
 | Native hold/drag state machines | Shared `entropy-desktop` extraction; complete end-to-end parity not accepted |
 | Settings General/Wheel/Actions/Output/Shortcuts/Advanced | Draft/Save/Cancel/Reset and close-discard checked through accessibility, including bundled heading/body fonts; retained GTK preserves both font fields. Per-kind visibility, modifier remapping and hold/drag timing implemented; sticky configuration, autostart and shortcuts still missing |
@@ -98,6 +98,7 @@ before Tauri is offered as the application frontend.
 - Private-display keyboard/accessibility smoke passed heading/body font Save, Cancel, Reset preview and close-discard, alongside rapid tray Open and native main-window reuse.
 - A temporary native clipboard producer and independent `xclip` consumer passed byte-exact non-UTF8/newline path publication and Copy-only file MIME formats. Original fixture SHA-256 digests were unchanged. The temporary Rust producer was removed after verification.
 - Frontend production build, Linux workspace all-target check and Windows GNU warnings-denied Clippy passed after integrating fonts and clipboard adapters. These are not native Windows runtime acceptance.
+- Integrated workspace warnings-denied Clippy and private-display tests passed: 635 tests, 18 ignored, zero failures.
 
 ### Captured checks in this round
 

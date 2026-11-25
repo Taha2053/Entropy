@@ -148,3 +148,38 @@ For GTK, replace the binary with `/opt/entropy/usr/bin/entropy` and select
 Tauri opens it through its native tray, while GTK uses `--settings`. Neither
 mode measures first paint. Diagnostics go to stderr; stdout contains JSON.
 The shared tray fixture also passed the settings persistence and Open/Quit smoke.
+
+## Tauri migration: optimized daemon and deferred settings WebView
+
+The installed GTK release and embedded-frontend Tauri release were sampled with
+the isolated harness above: three exec-to-native-tray runs, eight seconds warmup,
+five seconds idle. Tauri uses the workspace release profile (thin LTO, one
+codegen unit, stripped binary). Cold-cache state was not controlled.
+
+| Metric | GTK installed release | Tauri release, eager main | Tauri release, deferred main |
+|---|---:|---:|---:|
+| Median exec-to-tray | 172.84 ms | 280.23 ms | 250.34 ms |
+| First exec-to-tray sample | 498.71 ms | 1032.96 ms | 462.66 ms |
+| Idle summed RSS median | 164.8 MiB | 607.5 MiB | 422.6 MiB |
+| Idle CPU, one logical core | 0.98% | 1.18% | 0.98% |
+| Sampled processes, peak | 1 | 4 | 3 |
+| Binary bytes | 35,542,800 | 39,081,272 | 39,127,640 |
+
+Deferred main creation removes one idle `WebKitWebProcess`; the wheel remains
+pre-created and hidden. The remaining Tauri tree contains the application,
+one `WebKitWebProcess` and one `WebKitNetworkProcess`. Rapid tray Open and
+close/reopen checks exercise single-flight creation and reuse.
+
+**Memory non-regression remains unmet.** Summed RSS counts shared pages per
+process, not PSS. CPU differences over five seconds are coarse; these samples
+do not prove an improvement. Tray export is neither frontend readiness nor
+hold-threshold-to-visible latency. Idle RAF scheduling and native Windows
+performance remain unaccepted.
+
+Build the measured candidate, then use the command above with
+`--binary /tmp/entropy-tauri-validation.E6R7mN/release/entropy`:
+
+```bash
+CARGO_TARGET_DIR=/tmp/entropy-tauri-validation.E6R7mN CARGO_INCREMENTAL=0 \
+  cargo build --locked --release -p entropy-tauri --features custom-protocol --bin entropy
+```
