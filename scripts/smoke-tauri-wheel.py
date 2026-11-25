@@ -27,6 +27,7 @@ def main() -> int:
     parser.add_argument("--xdotool", type=Path, required=True)
     parser.add_argument("--window-manager", type=Path, required=True)
     parser.add_argument("--drag-drop", action="store_true", help="Also exercise real Dolphin XDND copy/drop")
+    parser.add_argument("--clipboard", action="store_true", help="Also exercise native Copy, Dolphin paste and Copy Path")
     args = parser.parse_args()
     display = os.environ.get("DISPLAY", "")
     number = display[1:].split(".")[0] if display.startswith(":") else ""
@@ -68,6 +69,7 @@ def main() -> int:
         )
         app = None
         dolphin = None
+        paste_dolphin = None
         try:
             wait_for(
                 lambda: "window id #" in subprocess.run(
@@ -213,6 +215,83 @@ def main() -> int:
                 for path, digest in before.items():
                     assert hashlib.sha256(path.read_bytes()).digest() == digest, f"drop moved or changed {path}"
                 print("PASS: real Dolphin XDND produced decoded outputs, preserved every source and reused the wheel")
+
+            if args.clipboard:
+                import urllib.parse
+                import math
+
+                def choose_action(label):
+                    # Activate/raise through the WM, not just XSetInputFocus:
+                    # native selection follows the focused file-manager frame.
+                    xdo("windowactivate", "--sync", window)
+                    xdo("key", "Escape")
+                    xdo("key", "ctrl+a")
+                    xdo("mousemove", "400", "300")
+                    xdo("keydown", "Alt_L")
+                    shown = wait_for(
+                        lambda: xdo("search", "--onlyvisible", "--name", "^Entropy Wheel$"),
+                        "file actions wheel", 5,
+                    ).splitlines()
+                    assert shown == precreated, "clipboard action recreated the wheel"
+                    geometry = dict(
+                        line.split("=", 1) for line in xdo("getwindowgeometry", "--shell", wheel).splitlines()
+                        if "=" in line
+                    )
+                    center_x = int(geometry["X"]) + int(geometry["WIDTH"]) // 2
+                    center_y = int(geometry["Y"]) + 62 + int(geometry["WIDTH"]) // 2
+                    # The current File Actions catalog has nine wedges:
+                    # Copy at index three and Copy Path at index five.
+                    index = {"Copy": 3, "Copy Path": 5}[label]
+                    angle = (index + 0.5) * math.tau / 9
+                    x = center_x + round(80 * math.sin(angle))
+                    y = center_y - round(80 * math.cos(angle))
+                    xdo("mousemove", str(x), str(y))
+                    time.sleep(0.08)
+                    xdo("keyup", "Alt_L")
+                    wait_for(lambda: not xdo("search", "--onlyvisible", "--name", "^Entropy Wheel$"), "clipboard wheel hide", 5)
+
+                def clipboard(target):
+                    result = subprocess.run(
+                        ["/usr/bin/xclip", "-selection", "clipboard", "-out", "-target", target],
+                        env=environment, capture_output=True, timeout=3, check=False,
+                    )
+                    return result.stdout if result.returncode == 0 else None
+
+                sources = {path: hashlib.sha256(path.read_bytes()).digest() for path in Path(temporary).iterdir()}
+                choose_action("Copy")
+                uri_data = wait_for(lambda: clipboard("text/uri-list"), "native file clipboard", 5)
+                uris = uri_data.splitlines()
+                assert {urllib.parse.unquote_to_bytes(urllib.parse.urlsplit(uri).path) for uri in uris} == {os.fsencode(path) for path in sources}
+                assert clipboard("x-special/gnome-copied-files") == b"copy\n" + b"\n".join(uris)
+                assert clipboard("application/x-kde-cutselection") == b"0"
+                destination = Path(temporary) / "paste-target"
+                destination.mkdir()
+                paste_dolphin = subprocess.Popen(
+                    ["/usr/bin/dolphin", "--new-window", str(destination)],
+                    env=environment, stdout=log, stderr=log, start_new_session=True,
+                )
+                def focused_destination():
+                    candidate = xdo("getwindowfocus")
+                    return candidate if candidate and xdo("getwindowname", candidate).startswith("paste-target") else ""
+
+                pasted_window = wait_for(focused_destination, "focused Dolphin paste destination", 5)
+                xdo("windowfocus", "--sync", pasted_window)
+                # Mapping precedes Dolphin's view/action initialization.
+                # Match the initial file-manager fixture's settling interval.
+                time.sleep(1)
+                xdo("key", "Escape")
+                xdo("key", "ctrl+v")
+                wait_for(
+                    lambda: all((destination / path.name).is_file() and hashlib.sha256((destination / path.name).read_bytes()).digest() == digest for path, digest in sources.items()),
+                    "independent Dolphin Copy paste", 10,
+                )
+                for path, digest in sources.items():
+                    assert hashlib.sha256(path.read_bytes()).digest() == digest, f"clipboard paste moved or changed {path}"
+                expected_paths = {os.fsencode(path) for path in Path(temporary).iterdir()}
+                choose_action("Copy Path")
+                copied_paths = wait_for(lambda: clipboard("text/plain"), "native path clipboard", 5)
+                assert set(copied_paths.splitlines()) == expected_paths, copied_paths
+                print("PASS: Alt-release Copy pasted byte-identical files in Dolphin without moving sources; Copy Path matched selection; wheel reused")
         except Exception:
             log.seek(0)
             print(log.read())
@@ -226,8 +305,9 @@ def main() -> int:
         finally:
             xdo("keyup", "Shift_L")
             xdo("keyup", "Control_L")
+            xdo("keyup", "Alt_L")
             xdo("mouseup", "1")
-            for process in (dolphin, app, manager):
+            for process in (paste_dolphin, dolphin, app, manager):
                 if process is not None and process.poll() is None:
                     os.killpg(process.pid, signal.SIGTERM)
                     try:

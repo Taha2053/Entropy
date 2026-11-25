@@ -81,7 +81,7 @@ Compilation and source reuse are not runtime or visual acceptance.
 | PDF organizer and isolated parser UI | Not migrated |
 | Metadata editor | Not migrated |
 | Float Shelf | Not migrated |
-| File actions, clipboard, safe Move/Rename | Native Copy/Copy Path adapters implemented. Independent X11 consumer verifies raw non-UTF8/newline paths, URI escaping, GNOME Copy, KDE non-cut and unchanged sources after publication with the wheel hidden. Actual wheel-to-paste integration and native Windows clipboard runtime proof remain open; Move/Rename not migrated |
+| File actions, clipboard, safe Move/Rename | Native Copy/Copy Path adapters implemented. Real Alt-release Copy pasted byte-identical files through Dolphin without moving sources; Copy Path matched the active selection, including a directory, with the same wheel reused. Independent X11 consumer also verifies non-UTF8/newline paths and Copy-only formats. Native Windows clipboard runtime proof remains open; Move/Rename not migrated |
 | Notifications and sound | Not migrated |
 | Bluetooth/sharing | Not migrated |
 | Native file/colour dialogs | File/output-folder picker commands exist; output-folder cancellation checked; complete surface parity not accepted |
@@ -99,6 +99,7 @@ before Tauri is offered as the application frontend.
 - A temporary native clipboard producer and independent `xclip` consumer passed byte-exact non-UTF8/newline path publication and Copy-only file MIME formats. Original fixture SHA-256 digests were unchanged. The temporary Rust producer was removed after verification.
 - Frontend production build, Linux workspace all-target check and Windows GNU warnings-denied Clippy passed after integrating fonts and clipboard adapters. These are not native Windows runtime acceptance.
 - Integrated workspace warnings-denied Clippy and private-display tests passed: 635 tests, 18 ignored, zero failures.
+- Real private-display Alt-hold/release Copy → Dolphin paste passed with byte-identical outputs and unchanged originals. Copy Path matched the reactivated source window's selection, including a directory. The same native wheel was reused.
 
 ### Captured checks in this round
 
