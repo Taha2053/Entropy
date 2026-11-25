@@ -8,6 +8,12 @@ GTK and libadwaita are normal desktop runtime requirements. Every file-processin
 
 KDE Plasma / X11 supports the signature drag gesture through an active XDND v5 destination, not passive payload observation. XFixes reports `XdndSelection` owner changes; button-1 state and pointer motion establish a drag; an override-redirect `XdndAware` window maps under the cursor before Dolphin resolves its target. The destination accepts only `text/uri-list`, negotiates Copy exclusively, validates every local filesystem object, and unmaps on every terminal state. Shift, Ctrl, and Alt state selects the wheel category without reading key content. Wayland intentionally disables this global trigger because its compositor security model does not expose equivalent positioning or cross-client drag targeting; KIO ServiceMenu and Nautilus actions launch the preselected overlay there.
 
+On XRes 1.2 servers, the XDND adapter identifies the source's local process and
+ignores drags owned by Entropy before mapping the destination. Internal page
+reordering must not be intercepted by the global wheel. This is source
+eligibility, not a change to the hold/release state machines or Copy-only drop
+negotiation; Windows already limits drag-origin probing to Explorer surfaces.
+
 ## Workspace
 
 - `entropy-core`: platform-independent file detection, capability registry, operation values, configuration, and organizer document model.
@@ -31,6 +37,25 @@ The in-progress migration adds two concrete ownership boundaries:
 `entropy-core` and `entropy-engine` remain independent of both frontend toolkits
 and desktop APIs. Native gesture state machines are shared rather than rewritten
 in JavaScript. Migration source presence does not establish feature parity.
+
+The GTK and Tauri file-action adapters call the same bounded
+`entropy-desktop::file_ops` routines and native terminal launcher. Extraction
+does not change Copy/Duplicate/Move algorithms, collision handling, budgets or
+cross-device Move behavior.
+
+Tauri editors keep input paths in native sessions. Their commands require the
+dedicated window label and session ID; renderers receive display metadata,
+opaque page IDs and bounded preview bytes. Image edits reuse typed engine
+options. The PDF organizer reuses `OrganizerDocument`, structural exports and
+the isolated parser. The Tauri binary handles PDF-worker mode before starting
+any GUI, just like the retained GTK entrypoint.
+
+Image previews are EXIF-oriented RGBA with a maximum edge of 1400 pixels. PDF
+previews retain the GTK 160×208/32 MiB per-PNG bounds; native and browser encoded
+caches each cap at 128 MiB. The browser rejects a preview when its active set
+fills the budget rather than repeatedly evicting and requesting visible pages.
+Only image CSP sources gain `blob:` for these previews; no renderer filesystem
+or shell permission is introduced.
 
 
 ## Stable domain interfaces

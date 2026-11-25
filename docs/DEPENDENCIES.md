@@ -23,6 +23,19 @@ the existing workspace `x11rb` protocol library; these are native presentation
 adapters, not processing-engine dependencies. No new runtime engine lookup is
 introduced. GTK4 presentation remains only in the retained frontend.
 
+Linux file dialogs select the dialog plugin's XDG portal backend. The `rfd`
+GTK backend starts its own GTK initialization/event-loop thread, which conflicts
+with Tauri's existing GTK loop; native folder confirmation produced GTK event
+errors during integration checks. Ubuntu needs `xdg-desktop-portal` and its
+installed desktop provider (KDE or GNOME). Windows keeps native Win32 dialogs.
+Native Linux alerts and the Move chooser stay on Tauri's GTK main thread and
+explicitly destroy their widgets on completion.
+
+The existing `x11rb` dependency also enables the XRes protocol. Where the X11
+server supports XRes 1.2, XDND checks the selection owner's local process ID
+before mapping its destination, excluding internal application drags without
+reading their payload. This adds no native library or processing engine.
+
 
 ## Selected components
 

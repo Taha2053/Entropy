@@ -30,6 +30,8 @@ def main() -> int:
     parser.add_argument("--clipboard", action="store_true", help="Also exercise native Copy, Dolphin paste and Copy Path")
     parser.add_argument("--dialogs", action="store_true", help="Also exercise metadata editing and typed batch Resize")
     parser.add_argument("--file-actions", action="store_true", help="Exercise native Duplicate, Terminal and Move; alone, run only that focused scenario")
+    parser.add_argument("--image-editor", action="store_true", help="Exercise only native single-image Crop, Resize and Rotate after initial conversion")
+    parser.add_argument("--pdf-organizer", action="store_true", help="Exercise only native PDF organizer actions after initial conversion")
     args = parser.parse_args()
     display = os.environ.get("DISPLAY", "")
     number = display[1:].split(".")[0] if display.startswith(":") else ""
@@ -114,6 +116,14 @@ def main() -> int:
                 assert image.size == (64, 64), image.size
             assert hashlib.sha256(fixture.read_bytes()).digest() == original, "source was changed"
             print(f"PASS: Dolphin hold/release converted {output.suffix}, output decoded, source SHA-256 unchanged; press-to-map {hold_to_mapped_ms:.2f} ms (includes hold delay)")
+            if args.pdf_organizer:
+                from tauri_pdf_organizer_smoke import check_pdf_organizer
+                check_pdf_organizer(xdo, wait_for, environment, window, wheel, app.pid, temporary)
+                return 0
+            if args.image_editor:
+                from tauri_image_editor_smoke import check_image_editor
+                check_image_editor(xdo, wait_for, environment, window, wheel, app.pid, temporary)
+                return 0
             if args.file_actions and not (args.drag_drop or args.clipboard or args.dialogs):
                 from tauri_file_actions_smoke import check_file_actions
                 check_file_actions(xdo, wait_for, environment, window, wheel, temporary)

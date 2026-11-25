@@ -75,6 +75,7 @@ def check_file_actions(xdo, wait_for, environment, source_window, wheel, scratch
     wait_for(lambda: xdo("getwindowfocus") == picker, "move picker focus", 5)
     xdo("key", "Escape")
     wait_for(lambda: not xdo("search", "--onlyvisible", "--name", "^Choose move destination$"), "move cancellation", 5)
+    wait_for(lambda: not xdo("getwindowgeometry", "--shell", picker), "cancelled move picker destruction", 5)
     assert list(root.iterdir()) == [source]
     assert hashlib.sha256(source.read_bytes()).digest() == digest
 
