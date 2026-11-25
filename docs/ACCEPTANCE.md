@@ -81,7 +81,7 @@ Compilation and source reuse are not runtime or visual acceptance.
 | PDF organizer and isolated parser UI | Not migrated |
 | Metadata editor | Dedicated native session/window implemented; real PNG EXIF prefill, Escape discard, changed/unchanged/cleared fields, pixel preservation and original SHA-256 checked with Pillow. Other supported kinds and native Windows runtime still need end-to-end coverage |
 | Float Shelf | Not migrated |
-| File actions, clipboard, safe Move/Rename | Native Copy/Copy Path adapters implemented. Real Alt-release Copy pasted byte-identical files through Dolphin without moving sources; Copy Path matched the active selection, including a directory, with the same wheel reused. Independent X11 consumer also verifies non-UTF8/newline paths and Copy-only formats. Native Windows clipboard runtime proof remains open; Move/Rename not migrated |
+| File actions, clipboard, safe Move/Rename | Native Copy/Copy Path adapters and shared bounded Duplicate/Move are wired. Real Dolphin Copy/paste and Copy Path pass; optimized native Duplicate preserves its source, Terminal opens the correct containing directory, Move Cancel changes nothing and Move Run preserves bytes without replacing an existing destination. Generic Rename form is implemented but still needs its operation-specific runtime check. Native Windows clipboard/file-action runtime proof remains open |
 | Notifications and sound | Not migrated |
 | Bluetooth/sharing | Not migrated |
 | Native file/colour dialogs | File/output-folder picker commands exist; output-folder cancellation checked; complete surface parity not accepted |
@@ -103,6 +103,10 @@ before Tauri is offered as the application frontend.
 - Metadata dialogs were reopened and focused under private KWin without changing gesture state machines. Normal application activation was refused (`DEMANDS_ATTENTION`); explicit-user EWMH activation is now confined to settings/dialog presentation, never the wheel.
 - Operation dialog startup no longer waits for RAF while hidden: the committed themed form acknowledges readiness directly. Real batch Resize Cancel/Run passed; both outputs reopened at the requested dimensions and original hashes were unchanged.
 - After dialog integration: workspace check, warnings-denied workspace Clippy, Windows GNU-target warnings-denied Clippy, and 644 workspace tests passed (18 ignored). Native tray/settings/font smoke also passed with the new activation path.
+- After shared filesystem/terminal extraction: 655 workspace tests passed (18 ignored), workspace check/Clippy and Windows GNU-target warnings-denied Clippy passed. GTK and Tauri now call the same bounded file-operation algorithms and native terminal launcher.
+- Optimized private-display file-action smoke passed native Duplicate, Konsole child working directory, Move Cancel and Move Run with an existing-name collision. The second unparented system folder picker initially failed to activate under KWin; its exact native window now uses explicit-user activation without showing/focusing the wheel or creating the main WebView.
+- Some unoptimized private-display runs exceeded the existing 150 ms accessibility-selection deadline and safely showed no wheel. The deadline and gesture state machines were not weakened; complete latency/reliability acceptance remains open. The optimized file-action scenario passed; this is not a GTK/Tauri threshold-to-visible comparison.
+- Unported Share/Bluetooth/Float/PDF-organizer and single-image visual-editor actions are withheld from Tauri catalogs rather than offered as error-only controls; retained GTK still supplies those surfaces.
 
 ### Captured checks in this round
 

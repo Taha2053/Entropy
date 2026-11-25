@@ -74,7 +74,7 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
         time.sleep(1)
         xdo("key", "Escape")
 
-    def open_tool(index):
+    def open_tool(index, count=6):
         xdo("windowactivate", "--sync", source_window)
         xdo("key", "Escape")
         xdo("key", "ctrl+a")
@@ -85,8 +85,9 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
         geometry = dict(line.split("=", 1) for line in xdo("getwindowgeometry", "--shell", wheel).splitlines() if "=" in line)
         center_x = int(geometry["X"]) + int(geometry["WIDTH"]) // 2
         center_y = int(geometry["Y"]) + 62 + int(geometry["WIDTH"]) // 2
-        # PNG tools: Compress, Resize, Crop, Rotate, Strip Metadata, Edit Metadata.
-        angle = (index + 0.5) * math.tau / 6
+        # Batch PNG tools have six entries; single-image editor actions are
+        # withheld until that surface is ported (three implemented entries).
+        angle = (index + 0.5) * math.tau / count
         xdo("mousemove", str(center_x + round(80 * math.sin(angle))), str(center_y - round(80 * math.cos(angle))))
         time.sleep(0.08)
         xdo("keyup", "Control_L")
@@ -119,7 +120,7 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
     Image.new("RGB", (64, 64), "#3157D5").save(source, exif=exif)
     original = digest(source)
     navigate(metadata_dir)
-    dialog = open_tool(5)
+    dialog = open_tool(2, 3)
     assert text("Description") == "Original description"
     assert text("Author") == "Original author"
     fill("Description", "Must be discarded")
@@ -127,7 +128,7 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
     closed(dialog)
     assert set(metadata_dir.iterdir()) == {source}
     assert digest(source) == original
-    dialog = open_tool(5)
+    dialog = open_tool(2, 3)
     assert text("Description") == "Original description"
     fill("Description", "Local edited description")
     activate("Save")
@@ -145,7 +146,7 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
     clearing_source.write_bytes(edited.read_bytes())
     before_clear = digest(clearing_source)
     navigate(clearing_dir)
-    dialog = open_tool(5)
+    dialog = open_tool(2, 3)
     assert text("Author") == "Original author"
     fill("Author", "")
     activate("Save")

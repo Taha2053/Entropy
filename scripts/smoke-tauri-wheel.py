@@ -29,6 +29,7 @@ def main() -> int:
     parser.add_argument("--drag-drop", action="store_true", help="Also exercise real Dolphin XDND copy/drop")
     parser.add_argument("--clipboard", action="store_true", help="Also exercise native Copy, Dolphin paste and Copy Path")
     parser.add_argument("--dialogs", action="store_true", help="Also exercise metadata editing and typed batch Resize")
+    parser.add_argument("--file-actions", action="store_true", help="Exercise native Duplicate, Terminal and Move; alone, run only that focused scenario")
     args = parser.parse_args()
     display = os.environ.get("DISPLAY", "")
     number = display[1:].split(".")[0] if display.startswith(":") else ""
@@ -113,6 +114,10 @@ def main() -> int:
                 assert image.size == (64, 64), image.size
             assert hashlib.sha256(fixture.read_bytes()).digest() == original, "source was changed"
             print(f"PASS: Dolphin hold/release converted {output.suffix}, output decoded, source SHA-256 unchanged; press-to-map {hold_to_mapped_ms:.2f} ms (includes hold delay)")
+            if args.file_actions and not (args.drag_drop or args.clipboard or args.dialogs):
+                from tauri_file_actions_smoke import check_file_actions
+                check_file_actions(xdo, wait_for, environment, window, wheel, temporary)
+                return 0
 
             expected_files = set(Path(temporary).iterdir())
             for cancellation in (
@@ -240,10 +245,10 @@ def main() -> int:
                     )
                     center_x = int(geometry["X"]) + int(geometry["WIDTH"]) // 2
                     center_y = int(geometry["Y"]) + 62 + int(geometry["WIDTH"]) // 2
-                    # The current File Actions catalog has nine wedges:
-                    # Copy at index three and Copy Path at index five.
-                    index = {"Copy": 3, "Copy Path": 5}[label]
-                    angle = (index + 0.5) * math.tau / 9
+                    # Implemented file actions: Copy, Move, Copy Path,
+                    # Terminal, Rename, Duplicate (Konsole is installed here).
+                    index = {"Copy": 0, "Copy Path": 2}[label]
+                    angle = (index + 0.5) * math.tau / 6
                     x = center_x + round(80 * math.sin(angle))
                     y = center_y - round(80 * math.cos(angle))
                     xdo("mousemove", str(x), str(y))
@@ -297,6 +302,9 @@ def main() -> int:
             if args.dialogs:
                 from tauri_dialog_smoke import check_dialogs
                 check_dialogs(xdo, wait_for, environment, window, wheel, app.pid, temporary)
+            if args.file_actions:
+                from tauri_file_actions_smoke import check_file_actions
+                check_file_actions(xdo, wait_for, environment, window, wheel, temporary)
         except Exception:
             log.seek(0)
             print(log.read())

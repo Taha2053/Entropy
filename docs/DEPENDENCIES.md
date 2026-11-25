@@ -17,10 +17,11 @@ a downloading bootstrapper. A clean offline Windows machine without WebView2
 is not yet a supported package target; offline runtime provisioning and native
 installer validation remain acceptance work.
 
-The native clipboard uses the GTK 3 adapter already linked by Wry. Explicit
-settings/dialog activation on X11 uses its GDK X11 bindings and the existing
-workspace `x11rb` protocol library; these are presentation adapters, not
-processing-engine dependencies. No new runtime engine lookup is introduced.
+The native clipboard and Linux system folder chooser use GTK 3 already linked
+by Wry. Explicit settings/dialog activation on X11 uses its GDK X11 bindings and
+the existing workspace `x11rb` protocol library; these are native presentation
+adapters, not processing-engine dependencies. No new runtime engine lookup is
+introduced. GTK4 presentation remains only in the retained frontend.
 
 
 ## Selected components
