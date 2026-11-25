@@ -60,8 +60,8 @@ def check_settings(xdotool: Path, main_window: str, reopen) -> None:
             time.sleep(0.05)
         raise RuntimeError(f"settings smoke timed out: {description}")
 
-    def find_control(label, switch=False):
-        queue = [Atspi.get_desktop(0)]
+    def find_control(label, switch=False, root=None, group=False):
+        queue = [root if root is not None else Atspi.get_desktop(0)]
         visited = 0
         while queue and visited < 512:
             node = queue.pop(0)
@@ -72,9 +72,13 @@ def check_settings(xdotool: Path, main_window: str, reopen) -> None:
                 if (name == label or name.startswith(label + " ")) and (
                     not switch or role in ("check box", "toggle button", "switch")
                 ):
-                    action = node.get_action_iface()
-                    if action is not None and action.get_n_actions() > 0:
-                        return node
+                    if group:
+                        if node.get_role() == Atspi.Role.PAGE_TAB_LIST:
+                            return node
+                    else:
+                        action = node.get_action_iface()
+                        if action is not None and action.get_n_actions() > 0:
+                            return node
                 for index in range(min(node.get_child_count(), 128)):
                     child = node.get_child_at_index(index)
                     if child is not None:
@@ -92,6 +96,20 @@ def check_settings(xdotool: Path, main_window: str, reopen) -> None:
         node = find_control(label, True)
         return node is not None and node.get_state_set().contains(Atspi.StateType.CHECKED)
 
+    def font_choice(group_name, choice):
+        group = find_control(group_name, group=True)
+        return find_control(choice, root=group) if group is not None else None
+
+    def choose_font(group_name, choice):
+        node = wait_for(lambda: font_choice(group_name, choice), f"{group_name}: {choice}")
+        if not node.get_component_iface().grab_focus():
+            raise RuntimeError(f"could not focus {group_name}: {choice}")
+        subprocess.run([str(xdotool), "key", "space"], check=True)
+
+    def font_selected(group_name, choice):
+        node = font_choice(group_name, choice)
+        return node is not None and node.get_state_set().contains(Atspi.StateType.SELECTED)
+
     activate("Settings")
     wait_for(lambda: checked("Open on modifier hold"), "default hold setting")
     activate("Open on modifier hold", True)
@@ -107,6 +125,20 @@ def check_settings(xdotool: Path, main_window: str, reopen) -> None:
     activate("Cancel")
     wait_for(lambda: not checked("Open on modifier hold"), "cancel restores saved setting")
     assert tomllib.loads(config.read_text())["select_hold_enabled"] is False
+
+    choose_font("Heading font", "Sans")
+    choose_font("Body font", "Mono")
+    activate("Save")
+    wait_for(
+        lambda: (
+            (saved := tomllib.loads(config.read_text()))["heading_font"] == "sans"
+            and saved["body_font"] == "mono"
+        ),
+        "saved independent font choices",
+    )
+    choose_font("Body font", "Sans")
+    activate("Cancel")
+    wait_for(lambda: font_selected("Body font", "Mono"), "font Cancel restores saved choice")
 
     wait_for(lambda: checked("WebP"), "Rust action visibility catalog")
     activate("WebP", True)
@@ -124,9 +156,14 @@ def check_settings(xdotool: Path, main_window: str, reopen) -> None:
 
     activate("Reset All Settings")
     wait_for(lambda: checked("Open on modifier hold"), "Rust defaults preview")
+    wait_for(
+        lambda: font_selected("Heading font", "Serif") and font_selected("Body font", "Sans"),
+        "Rust default font preview",
+    )
     assert tomllib.loads(config.read_text())["select_hold_enabled"] is False, "reset persisted without Save"
     activate("Cancel")
     wait_for(lambda: not checked("Open on modifier hold"), "cancel discards reset")
+    wait_for(lambda: font_selected("Body font", "Mono"), "Reset Cancel restores saved font")
 
     before = config.read_bytes()
     activate("Choose folder")
@@ -148,6 +185,7 @@ def check_settings(xdotool: Path, main_window: str, reopen) -> None:
     )
     assert config.read_bytes() == before, "cancelled picker changed settings"
     activate("Open on modifier hold", True)
+    choose_font("Body font", "Sans")
     wait_for(lambda: checked("Open on modifier hold"), "unsaved change before close")
     request_window_close(main_window)
     wait_for(
@@ -162,12 +200,13 @@ def check_settings(xdotool: Path, main_window: str, reopen) -> None:
         lambda: subprocess.run(
             [str(xdotool), "search", "--onlyvisible", "--name", "^Entropy$"],
             text=True, capture_output=True, check=False,
-        ).returncode == 0,
-        "main window reopen",
+        ).stdout.strip().splitlines() == [main_window],
+        "same main window reopening",
     )
     wait_for(lambda: not checked("Open on modifier hold"), "close discards unsaved draft")
+    wait_for(lambda: font_selected("Body font", "Mono"), "close discards unsaved font")
     assert config.read_bytes() == before, "closing persisted an unsaved draft"
-    print("PASS: settings Save/Cancel/Reset, per-kind visibility, close discard and native folder cancellation")
+    print("PASS: settings and font Save/Cancel/Reset, per-kind visibility, close discard and native folder cancellation")
 
 
 def main() -> int:
@@ -222,11 +261,13 @@ def main() -> int:
                     open_id = menu_id(layout, "Open Entropy")
                     if open_id < 0:
                         raise RuntimeError("Open Entropy tray action is absent")
-                    menu.Event(open_id, "clicked", dbus.Int32(0, variant_level=1), dbus.UInt32(0))
+                    for _ in range(3):
+                        menu.Event(open_id, "clicked", dbus.Int32(0, variant_level=1), dbus.UInt32(0))
                     phase = "open"
                 elif phase == "open":
                     result = subprocess.run([str(args.xdotool), "search", "--onlyvisible", "--name", "^Entropy$"], capture_output=True, text=True, check=False)
                     if result.returncode == 0 and result.stdout.strip():
+                        assert len(result.stdout.strip().splitlines()) == 1, "rapid Open created multiple main windows"
                         if args.check_settings:
                             check_settings(
                                 args.xdotool,

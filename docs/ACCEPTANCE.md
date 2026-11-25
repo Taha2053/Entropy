@@ -58,7 +58,7 @@ Compilation and source reuse are not runtime or visual acceptance.
 | Smooth wheel animation | Unaccepted; human check required |
 | Release selection, rapid motion, category changes and cancellation | Real Dolphin hold/release and XDND conversions, rapid-motion-to-center and multiple-modifier cancellation, short tap, center release, Escape and native window close passed; same wheel reused. Category changes and negative XDND payload scenarios still need end-to-end checks |
 | Every conversion has identical output | Existing engine tests pass; full bundled-engine migration matrix and independent validators still required |
-| Appearance, accent, fonts and shortcuts | Initial appearance/settings draft UI exists; font customization, shortcuts and complete six-page parity are not implemented |
+| Appearance, accent, fonts and shortcuts | Bundled heading/body font choices persist; native Save/Cancel/Reset/close-discard and retained GTK round-trip checks pass. Shortcuts and complete six-page parity remain open |
 | Windows gesture, transparent window and packaging | GNU-target warnings-denied Clippy passes with native WebView2 drop routing and physical-coordinate bounds tests; native Windows runtime and installer validation absent |
 | Website match | Components and assets reused; no human approval yet |
 | Every non-wheel feature migrated | Not met; inventory below |
@@ -70,10 +70,10 @@ Compilation and source reuse are not runtime or visual acceptance.
 
 | Surface | Tauri state |
 |---|---|
-| Windowless daemon and tray | Pre-created hidden main/wheel windows; private-display tray Open/Quit smoke available |
+| Windowless daemon and tray | Wheel pre-created hidden; main WebView deferred until tray Open, with single-flight creation and reuse. Private-display rapid Open, close/reopen and Quit checks pass; release resource measurements pending |
 | Wheel rendering | Website glass SVG, icons and spring loop reused; native placement and overflow fixes tested. Native show waits for frontend listener/settings readiness; navigation revokes readiness and hides the session |
 | Native hold/drag state machines | Shared `entropy-desktop` extraction; complete end-to-end parity not accepted |
-| Settings General/Wheel/Actions/Output/Shortcuts/Advanced | Draft/Save/Cancel/Reset and close-discard checked through accessibility; per-kind action visibility, modifier remapping and hold/drag timing implemented; sticky configuration, autostart, shortcuts and font customization still missing |
+| Settings General/Wheel/Actions/Output/Shortcuts/Advanced | Draft/Save/Cancel/Reset and close-discard checked through accessibility, including bundled heading/body fonts; retained GTK preserves both font fields. Per-kind visibility, modifier remapping and hold/drag timing implemented; sticky configuration, autostart and shortcuts still missing |
 | Onboarding | Basic modifier instructions and persisted dismissal |
 | Jobs/history/status | Events, progress, cancellation, clear/refresh history; complete GTK job/output-access parity not accepted |
 | Operation dialogs | Not migrated |
@@ -81,7 +81,7 @@ Compilation and source reuse are not runtime or visual acceptance.
 | PDF organizer and isolated parser UI | Not migrated |
 | Metadata editor | Not migrated |
 | Float Shelf | Not migrated |
-| File actions, clipboard, safe Move/Rename | Not migrated |
+| File actions, clipboard, safe Move/Rename | Native Copy/Copy Path adapters implemented. Independent X11 consumer verifies raw non-UTF8/newline paths, URI escaping, GNOME Copy, KDE non-cut and unchanged sources after publication with the wheel hidden. Actual wheel-to-paste integration and native Windows clipboard runtime proof remain open; Move/Rename not migrated |
 | Notifications and sound | Not migrated |
 | Bluetooth/sharing | Not migrated |
 | Native file/colour dialogs | File/output-folder picker commands exist; output-folder cancellation checked; complete surface parity not accepted |
@@ -91,6 +91,13 @@ Compilation and source reuse are not runtime or visual acceptance.
 No unsupported Tauri action is considered a migrated feature merely because its
 Rust dispatch branch reports an error. These missing surfaces must be implemented
 before Tauri is offered as the application frontend.
+
+### Font and clipboard integration checks
+
+- Core font defaults/serialization and retained GTK settings round-trip tests passed.
+- Private-display keyboard/accessibility smoke passed heading/body font Save, Cancel, Reset preview and close-discard, alongside rapid tray Open and native main-window reuse.
+- A temporary native clipboard producer and independent `xclip` consumer passed byte-exact non-UTF8/newline path publication and Copy-only file MIME formats. Original fixture SHA-256 digests were unchanged. The temporary Rust producer was removed after verification.
+- Frontend production build, Linux workspace all-target check and Windows GNU warnings-denied Clippy passed after integrating fonts and clipboard adapters. These are not native Windows runtime acceptance.
 
 ### Captured checks in this round
 

@@ -18,6 +18,8 @@ Glass is painted: tinted gradients, an inner top highlight, blue rim and contact
 
 Display: Instrument Serif 400 normal/italic. Body and controls: Instrument Sans 400/500. Keys and metadata: DM Mono 400/500. No serif inside the selector or wheel. Font sizes, line heights, tracking and fallback metrics are in the token export. All six woff2 files and their licences are bundled in `ui/public/fonts`; no runtime font requests to a CDN.
 
+Typeface customization is the one deliberate extension of the copied `tokens.css`: it adds stable aliases `--font-stack-serif/-sans/-mono` (the website's exact stacks) and `:root[data-heading-font]` / `:root[data-body-font]` selectors that retarget `--font-display` / `--font-body`. Defaults are unchanged (serif headings, sans body). Settings fields `heading_font` (`serif|sans|mono`) and `body_font` (`sans|mono`) are applied by `useAppearance`; serif is not offered for body so the selector, wheel and buttons never use it. Only the bundled fonts are selectable.
+
 The main frontend reuses the website's `Seg`, `GlowButton`, `PlainButton`, `ThemeSwitch` and shadcn-style `Input`. The wheel reuses `GlassWheel`, its SVG icons, geometry and glass stylesheet. All assets are local. Main-window content is settings, history and onboarding, not a conversion drop workspace.
 
 ## Geometry and motion
