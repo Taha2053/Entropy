@@ -33,6 +33,7 @@ def main() -> int:
     parser.add_argument("--file-actions", action="store_true", help="Exercise native Duplicate, Terminal and Move; alone, run only that focused scenario")
     parser.add_argument("--image-editor", action="store_true", help="Exercise only native single-image Crop, Resize and Rotate after initial conversion")
     parser.add_argument("--pdf-organizer", action="store_true", help="Exercise only native PDF organizer actions after initial conversion")
+    parser.add_argument("--shelf", action="store_true", help="Exercise only native Float Shelf controls and Copy-only drag after initial conversion")
     notifications = parser.add_mutually_exclusive_group()
     notifications.add_argument("--notifications", action="store_true", help="Verify native job notification delivery on the private bus")
     notifications.add_argument("--notifications-disabled", action="store_true", help="Verify disabled job notifications stay silent")
@@ -59,8 +60,8 @@ def main() -> int:
     status.Set("org.a11y.Status", "ScreenReaderEnabled", dbus.Boolean(True))
     bus.close()
 
-    def xdo(*arguments: str) -> str:
-        result = subprocess.run([str(args.xdotool), *arguments], env=environment, text=True, capture_output=True, check=False)
+    def xdo(*arguments: str | int) -> str:
+        result = subprocess.run([str(args.xdotool), *map(str, arguments)], env=environment, text=True, capture_output=True, check=False)
         return result.stdout.strip() if result.returncode == 0 else ""
 
     def wait_for(predicate, description: str, seconds: float = 15):
@@ -149,6 +150,10 @@ def main() -> int:
                     )
                     assert len(messages) == 1, messages
                     print("PASS: native OS notification delivered the real validated output path")
+                return 0
+            if args.shelf:
+                from tauri_shelf_smoke import check_shelf
+                check_shelf(xdo, wait_for, environment, window, wheel, temporary)
                 return 0
             if args.pdf_organizer:
                 from tauri_pdf_organizer_smoke import check_pdf_organizer
@@ -283,19 +288,9 @@ def main() -> int:
                         "file actions wheel", 5,
                     ).splitlines()
                     assert shown == precreated, "clipboard action recreated the wheel"
-                    geometry = dict(
-                        line.split("=", 1) for line in xdo("getwindowgeometry", "--shell", wheel).splitlines()
-                        if "=" in line
-                    )
-                    center_x = int(geometry["X"]) + int(geometry["WIDTH"]) // 2
-                    center_y = int(geometry["Y"]) + 62 + int(geometry["WIDTH"]) // 2
-                    # Implemented file actions: Copy, Move, Copy Path,
-                    # Terminal, Rename, Duplicate (Konsole is installed here).
-                    index = {"Copy": 0, "Copy Path": 2}[label]
-                    angle = (index + 0.5) * math.tau / 6
-                    x = center_x + round(80 * math.sin(angle))
-                    y = center_y - round(80 * math.cos(angle))
-                    xdo("mousemove", str(x), str(y))
+                    from wheel_accessibility_smoke import action_points
+                    point = wait_for(lambda: action_points().get(label), f"accessible {label} wedge", 5)
+                    xdo("mousemove", *point)
                     time.sleep(0.08)
                     xdo("keyup", "Alt_L")
                     wait_for(lambda: not xdo("search", "--onlyvisible", "--name", "^Entropy Wheel$"), "clipboard wheel hide", 5)

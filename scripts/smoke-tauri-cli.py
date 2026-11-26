@@ -11,6 +11,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import zipfile
 
 import dbus
 import gi
@@ -21,12 +22,15 @@ from gi.repository import Atspi, GLib
 from notification_smoke import NotificationProbe
 from status_notifier_smoke import StatusNotifierWatcher
 from x11_smoke import request_window_close
+from wheel_accessibility_smoke import action_points
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--xdotool", type=Path, required=True)
+    parser.add_argument("--share-picker", action="store_true", help="Open and cancel the real KDE Bluetooth recipient picker; never send")
+    parser.add_argument("--idle-events", action="store_true", help="Measure the idle native event-forwarding thread")
     parser.add_argument("--window-manager", type=Path, required=True)
     args = parser.parse_args()
     display = os.environ.get("DISPLAY", "")
@@ -97,6 +101,13 @@ def main():
         home = root / "home"
         home.mkdir()
         environment["HOME"] = str(home)
+        config_home = home / ".config"
+        environment["XDG_CONFIG_HOME"] = str(config_home)
+        if args.share_picker:
+            environment["XDG_CURRENT_DESKTOP"] = "KDE"
+        config = config_home / "entropy" / "settings.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text("notifications_enabled = false\n")
         source = root / "source.png"
         Image.new("RGB", (64, 48), "red").save(source)
         original = hashlib.sha256(source.read_bytes()).digest()
@@ -187,16 +198,67 @@ def main():
             root_files = {path for path in root.iterdir() if path.is_file()}
             cli("--overlay", "--wheel=actions", "--", raw.name, cwd=client)
             wheel_shown()
-            # This fixture requires Konsole, as does the native file-action smoke:
-            # Copy, Move, Copy Path, Terminal, Rename, Duplicate.
-            assert Path("/usr/bin/konsole").is_file()
-            xdo("key", "6")
+            point = wait_for(lambda: action_points().get("Duplicate"), "accessible Duplicate wedge")
+            xdo("mousemove", *point)
+            xdo("click", "1")
             wheel_hidden()
             duplicate = wait_for(lambda: next(iter(set(client.iterdir()) - before), None), "byte-exact CLI duplicate")
             assert hashlib.sha256(duplicate.read_bytes()).digest() == originals[raw], "wrong native path duplicated"
             assert {path for path in root.iterdir() if path.is_file()} == root_files, "used the daemon's working directory"
             for path, digest in originals.items():
                 assert hashlib.sha256(path.read_bytes()).digest() == digest, path
+
+            # A vanished input must be visible to the windowless daemon user
+            # even with optional job-result notifications disabled.
+            assert not probe.messages, "disabled job notifications were delivered"
+            vanished = root / "vanishing.png"
+            Image.new("RGB", (9, 7), "red").save(vanished)
+            cli("--overlay", "--", vanished.name)
+            wheel_shown()
+            vanished.unlink()
+            xdo("key", "1")
+            wheel_hidden()
+            wait_for(lambda: probe.messages, "native action failure notification")
+            assert probe.messages[-1]["summary"] == "Entropy action failed"
+            assert probe.messages[-1]["body"]
+            assert not list(root.glob("vanishing_converted_*")), "missing input produced output"
+
+            if args.share_picker:
+                folder = root / "share folder"
+                folder.mkdir()
+                payload = folder / "preserved.txt"
+                payload.write_bytes(b"Private share fixture\x00\xff")
+                digest = hashlib.sha256(payload.read_bytes()).digest()
+                cli("--overlay", "--wheel=actions", "--", str(folder))
+                wheel_shown()
+                point = wait_for(lambda: action_points().get("Share"), "accessible Share wedge")
+                xdo("mousemove", *point)
+                xdo("click", "1")
+                wheel_hidden()
+
+                def picker_process():
+                    for children in (Path("/proc") / str(app.pid) / "task").glob("*/children"):
+                        try:
+                            for pid in children.read_text().split():
+                                argv = (Path("/proc") / pid / "cmdline").read_bytes().split(b"\0")
+                                if argv and argv[0] == b"/usr/bin/bluedevil-sendfile":
+                                    return pid, argv
+                        except (FileNotFoundError, ProcessLookupError):
+                            continue
+                    return None
+
+                pid, argv = wait_for(picker_process, "native Bluetooth sender")
+                picker = wait_for(lambda: xdo("search", "--onlyvisible", "--pid", pid), "native Bluetooth picker window").splitlines()[0]
+                archive = next(Path(os.fsdecode(arg)) for arg in argv if arg.endswith(b".zip"))
+                assert archive.is_file() and archive.parent.stat().st_mode & 0o777 == 0o700
+                with zipfile.ZipFile(archive) as prepared:
+                    names = [entry for entry in prepared.namelist() if entry.endswith("preserved.txt")]
+                    assert len(names) == 1
+                    assert hashlib.sha256(prepared.read(names[0])).digest() == digest
+                request_window_close(picker)
+                wait_for(lambda: not picker_process(), "cancelled Bluetooth picker exit")
+                assert hashlib.sha256(payload.read_bytes()).digest() == digest
+                print("PASS: real native Bluetooth recipient UI launched with a private validated ZIP; cancelled without sending")
 
             cli("--settings")
             main_window = wait_for(lambda: xdo("search", "--onlyvisible", "--name", "^Entropy$"), "CLI settings").splitlines()[0]
@@ -206,11 +268,55 @@ def main():
             assert xdo("search", "--onlyvisible", "--name", "^Entropy$").splitlines() == [main_window]
             request_window_close(main_window)
             wait_for(lambda: not xdo("search", "--onlyvisible", "--name", "^Entropy$"), "main close-to-tray")
+
+            if args.idle_events:
+                def idle_forwarder():
+                    for task in (Path("/proc") / str(app.pid) / "task").iterdir():
+                        try:
+                            if task.joinpath("comm").read_text().strip() == "entropy-tauri-e":
+                                if "futex" in task.joinpath("wchan").read_text():
+                                    return task
+                        except (FileNotFoundError, ProcessLookupError):
+                            continue
+                    return None
+
+                task = wait_for(idle_forwarder, "blocking idle event forwarder")
+
+                def switches():
+                    fields = dict(line.split(":", 1) for line in task.joinpath("status").read_text().splitlines() if ":" in line)
+                    return int(fields["voluntary_ctxt_switches"])
+
+                before_switches = switches()
+                started = time.monotonic()
+                while time.monotonic() - started < 3:
+                    probe.pump()
+                    time.sleep(0.05)
+                assert switches() == before_switches, "idle event forwarding still wakes periodically"
+                print("PASS: native event forwarder stayed blocked with zero voluntary wakeups over three idle seconds")
             rejected = cli("--daemon", source.name, expected=1)
             assert rejected.stderr
             wait_for(lambda: len(watcher.items) == 1, "one daemon tray registration")
             assert app.poll() is None
             assert cli("--version").stdout.strip() == b"entropy 0.2.0"
+            if args.share_picker:
+                cli("--overlay", "--wheel=actions", "--", str(folder))
+                wheel_shown()
+                target = wait_for(lambda: action_points().get("Share"), "reopened Share wedge")
+                xdo("mousemove", *target)
+                xdo("click", "1")
+                wheel_hidden()
+                picker_pid, _ = wait_for(picker_process, "second native Bluetooth sender")
+                wait_for(lambda: xdo("search", "--onlyvisible", "--pid", picker_pid), "second native recipient UI")
+                service, item_path = watcher.items[0]
+                item = bus.get_object(service, item_path)
+                menu_path = dbus.Interface(item, "org.freedesktop.DBus.Properties").Get("org.kde.StatusNotifierItem", "Menu")
+                menu = dbus.Interface(bus.get_object(service, menu_path), "com.canonical.dbusmenu")
+                _, layout = menu.GetLayout(0, -1, [])
+                quit_id = next(int(child[0]) for child in layout[2] if child[1].get("label") == "Quit Entropy")
+                menu.Event(quit_id, "clicked", dbus.Int32(0, variant_level=1), dbus.UInt32(0))
+                wait_for(lambda: app.poll() is not None, "native daemon Quit")
+                wait_for(lambda: not xdo("search", "--onlyvisible", "--pid", picker_pid), "recipient picker killed on shutdown")
+                print("PASS: native tray Quit terminates the active recipient picker without sending")
             print("PASS: cold explicit CLI wheel, arrow/Enter JPEG, Escape/outside cancellation, generated ServiceMenu click/WebP, byte-exact forwarding and caller cwd, settings/onboarding reuse, one daemon and unchanged originals")
         except Exception:
             log.seek(0)

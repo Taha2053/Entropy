@@ -42,6 +42,12 @@ toasts on Windows, without shell commands or runtime downloads. Delivery is
 backend-only; frontend notification permissions are not enabled. Windows toast
 identity/delivery still requires installed-app validation on native Windows.
 
+Native single-instance forwarding uses `interprocess` 2.4.10 local sockets/named
+pipes, not TCP or a shell. Its framed argv/working-directory protocol preserves
+Unix bytes and Windows UTF-16; the SDK single-instance plugin's string-only
+callback cannot preserve every native filename. Windows security descriptors
+use `widestring` and the existing Windows SDK bindings.
+
 
 ## Selected components
 
@@ -107,7 +113,8 @@ The implemented artifact is a standalone AppDir/AppImage built by `scripts/packa
 The application relies on documented Ubuntu 24.04 desktop infrastructure: glibc, GTK 4.14, libadwaita 1.5, and D-Bus. It does not search host `PATH` for processing utilities.
 
 File actions use local desktop services, not processing-engine fallbacks:
-Bluetooth sharing invokes `/usr/bin/bluetooth-sendto`, and Terminal selects an
+Bluetooth sharing invokes `/usr/bin/bluedevil-sendfile` on KDE or
+`/usr/bin/bluetooth-sendto` on GNOME, and Terminal selects an
 installed Konsole, GNOME Terminal, Xfce Terminal, or xterm from explicit absolute
 paths. These applications and Bluetooth hardware are optional host integrations;
 the corresponding wheel entries are omitted when their application is absent.
@@ -119,7 +126,7 @@ Bluetooth transfer has not been verified end to end: it needs paired Bluetooth
 hardware, which no recorded test exercised.
 On Windows the equivalent is built in: Send via Bluetooth uses the WinRT device
 picker and RFCOMM `StreamSocket` (no external helper) plus the in-process OBEX
-Object Push client in `crates/entropy-app/src/obex.rs`.
+Object Push client in `crates/entropy-desktop/src/obex.rs`, shared by both frontends.
 
 ## Reproducibility and updates
 

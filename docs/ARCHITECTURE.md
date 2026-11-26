@@ -49,11 +49,44 @@ Tauri reuse that implementation. Settings read the native startup state at
 startup. Only a changed login preference edits its OS entry, so unrelated saves
 do not replace an existing installed launcher.
 
+Explicit launches share `entropy-desktop::launch` with GTK. The Tauri daemon
+forwards native argv and the caller's working directory through a bounded local
+socket/named pipe, without UTF-8 conversion. Frames cap at 4 MiB with a three-second
+I/O budget. Linux authenticates both peers by effective UID; Windows namespaces
+by SID/session, restricts the pipe DACL and verifies the server owner. Explorer
+batching reuses the original coalescer and quiet period.
+
+Explicit wheel sessions use an opaque token and native selection/hit testing.
+Only these sessions take focus; modifier/drag sessions remain passive. The
+committed renderer acknowledges readiness before an explicit window is shown.
+Paths never round-trip through the renderer to choose an action.
+
 GTK and Tauri share the job-notification message policy. Tauri delivers finished
 job notifications through its native SDK from the backend event bridge, honoring
 the saved enable flag. Notification preparation failures use the existing status
 channel; actual delivery is asynchronous. No notification IPC permission is
 granted to frontend windows.
+Essential action-error notifications remain enabled independently of optional
+job-result notifications, matching GTK's windowless-daemon behavior.
+
+The Tauri processing event bridge blocks on its existing bounded channel after
+engine initialization; it does not poll at idle. GTK retains its nonblocking
+main-loop receiver. Both consumers use the same processing worker and shutdown
+cancellation semantics.
+
+Native sharing resides in `entropy-desktop::share`, with the existing bounded
+OBEX client in `entropy-desktop::obex`. Frontends provide UI-thread dispatch and
+the Windows owner handle through `ShareHost`. Linux retains the absolute-path
+desktop recipient picker and validated private ZIP staging; Windows retains the
+system share sheet and Bluetooth device picker/RFCOMM transport. No processing
+engine lookup or conversion algorithm changes.
+
+The native shelf keeps a 500-item opaque-ID model and revalidates its paths before
+Copy-only OS drags. GTK consumes the physical release during a native drag, so
+drag-end clears the originating WebView's local press outside its content before
+accepting another click. This dispatch never changes global pointer/button state
+or the desktop gesture state machines. Shelf close clears its model and hides
+the reusable utility window.
 
 Tauri editors keep input paths in native sessions. Their commands require the
 dedicated window label and session ID; renderers receive display metadata,
