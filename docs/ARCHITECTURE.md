@@ -74,6 +74,13 @@ engine initialization; it does not poll at idle. GTK retains its nonblocking
 main-loop receiver. Both consumers use the same processing worker and shutdown
 cancellation semantics.
 
+Tauri history output access uses bounded native job-ID/output-index references.
+Rendered paths and errors are display-only UTF-8 strings; native paths never
+round-trip through the renderer. Opening an output revalidates its cached path
+before using the platform file association. The deferred main window requests
+current-session results even when persistent history is disabled, and finished
+rows obey the existing history limit without discarding active jobs.
+
 Native sharing resides in `entropy-desktop::share`, with the existing bounded
 OBEX client in `entropy-desktop::obex`. Frontends provide UI-thread dispatch and
 the Windows owner handle through `ShareHost`. Linux retains the absolute-path

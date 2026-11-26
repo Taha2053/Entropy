@@ -31,6 +31,7 @@ def main():
     parser.add_argument("--xdotool", type=Path, required=True)
     parser.add_argument("--share-picker", action="store_true", help="Open and cancel the real KDE Bluetooth recipient picker; never send")
     parser.add_argument("--idle-events", action="store_true", help="Measure the idle native event-forwarding thread")
+    parser.add_argument("--history-output", action="store_true", help="Verify bounded session history and native output opening through a private MIME handler")
     parser.add_argument("--window-manager", type=Path, required=True)
     args = parser.parse_args()
     display = os.environ.get("DISPLAY", "")
@@ -108,6 +109,11 @@ def main():
         config = config_home / "entropy" / "settings.toml"
         config.parent.mkdir(parents=True)
         config.write_text("notifications_enabled = false\n")
+        history_probe = None
+        if args.history_output:
+            from tauri_history_smoke import HistoryProbe
+            config.write_text("notifications_enabled = false\nhistory_enabled = false\nhistory_limit = 2\n")
+            history_probe = HistoryProbe(root, environment)
         source = root / "source.png"
         Image.new("RGB", (64, 48), "red").save(source)
         original = hashlib.sha256(source.read_bytes()).digest()
@@ -259,6 +265,9 @@ def main():
                 wait_for(lambda: not picker_process(), "cancelled Bluetooth picker exit")
                 assert hashlib.sha256(payload.read_bytes()).digest() == digest
                 print("PASS: real native Bluetooth recipient UI launched with a private validated ZIP; cancelled without sending")
+
+            if history_probe is not None:
+                history_probe.check(cli, xdo, wait_for, wheel)
 
             cli("--settings")
             main_window = wait_for(lambda: xdo("search", "--onlyvisible", "--name", "^Entropy$"), "CLI settings").splitlines()[0]
