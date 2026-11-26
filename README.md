@@ -180,17 +180,85 @@ Studio C++ build tools, Node/npm and an already installed WebView2 runtime:
 ```powershell
 npm --prefix crates/entropy-tauri/ui ci --ignore-scripts
 npm --prefix crates/entropy-tauri/ui run build
-$env:CARGO_TARGET_DIR = \"$env:TEMP\\entropy-tauri-build\"
+$env:CARGO_TARGET_DIR = "$env:TEMP\entropy-tauri-build"
 cargo build --locked -p entropy-tauri --features custom-protocol
-$env:ENTROPY_INSTALL_ROOT = \"C:\\absolute\\path\\to\\verified\\bundle\\usr\"
-& \"$env:CARGO_TARGET_DIR\\debug\\entropy.exe\"
+$env:ENTROPY_INSTALL_ROOT = "C:\absolute\path\to\verified\bundle\usr"
+& "$env:CARGO_TARGET_DIR\debug\entropy.exe"
 ```
 
-These Windows commands are build instructions, not a claim of native validation.
-NSIS/MSI engine-resource packaging, clean offline Windows provisioning and clean
-Ubuntu package installation remain unaccepted. The Tauri Windows config disables
-WebView2 bootstrapper downloads and requires the runtime to be installed beforehand.
-No Tauri install/replacement command is provided until packaging and feature parity pass.
+#### Tauri packages (separate from the GTK release)
+
+Both packages carry the same private engine bundle as the GTK release (engines, libraries,
+fonts and `share/entropy/engine-manifest.json`; the runtime resolves it beside the executable,
+never from `PATH`) and use their own names, so the GTK package is never overwritten:
+
+| | GTK (retained) | Tauri (migration) |
+| :--- | :--- | :--- |
+| Ubuntu package | `entropy_<v>_amd64.deb`, `/opt/entropy`, `/usr/bin/entropy` | `entropy-tauri_<v>_amd64.deb`, `/opt/entropy-tauri`, `/usr/bin/entropy-tauri` |
+| Windows installer | `Entropy-<v>-x64-setup.exe` (Inno Setup, `Program Files\Entropy`) | `entropy-tauri_<v>_x64-setup.exe` (NSIS, `Program Files\Entropy Tauri Preview`) |
+
+The Tauri package does not install the system autostart entry (the GTK package owns it); enable
+autostart from Settings. GTK and Tauri share the per-user settings, history and the
+`io.entropy.Entropy.desktop` autostart / Dolphin-menu file names, so use one frontend at a time.
+The package version stays `0.2.0`; CI builds append `-ci.<run>`.
+
+Ubuntu 24.04 `.deb` (needs `docker` for the pinned engine build, or `--stage` with an existing
+verified stage; plus Node/npm, Rust, `dpkg-deb`, `readelf` and the Tauri development libraries above):
+
+```bash
+scripts/ci/build-tauri-linux.sh 0.2.0 dist-tauri                      # builds the pinned engine stage in docker
+scripts/ci/build-linux-release.sh --stage-only /abs/engine-stage      # or: stage once ...
+scripts/ci/build-tauri-linux.sh 0.2.0 dist-tauri --stage /abs/engine-stage   # ... and reuse it
+scripts/test-tauri-deb-clean.sh dist-tauri/entropy-tauri_0.2.0_amd64.deb 24.04   # docker: install, ldd, --version, remove
+```
+
+The binary is built into `target/tauri` (override with `CARGO_TARGET_DIR`) with the frontend
+embedded. The package depends on the distribution's WebKitGTK 4.1, GTK 3, libsoup 3, D-Bus,
+ayatana appindicator, `xdg-desktop-portal` and a sound player (`pipewire-bin`, else
+`pulseaudio-utils` or `alsa-utils`), plus `libc6` at least 2.39 (higher if the build host's glibc
+raised the binary's requirement). Nothing is downloaded at install or run time. There is **no
+AppImage for Tauri**: the existing AppImage stage bundles the GTK 4 closure and cannot carry
+WebKitGTK and its helper processes without a new design.
+
+Windows installer, on a native Windows host only (Wine and Linux cross-packaging of this installer
+are unsupported). First stage the pinned Windows engines on Linux (no Windows tool is run there),
+then build natively:
+
+```bash
+scripts/ci/build-tauri-windows-stage.sh /abs/stage-out   # entropy-windows-engine-stage.tar + .sha256
+```
+
+```powershell
+cargo install tauri-cli --version "=2.12.6" --locked
+npm --prefix crates/entropy-tauri/ui ci --ignore-scripts
+mkdir C:\engine-stage; tar -xf entropy-windows-engine-stage.tar -C C:\engine-stage
+python scripts/build-tauri-windows.py --stage C:\engine-stage --version 0.2.0 --output-dir dist-tauri
+```
+
+The installer is NSIS and per-machine (the runtime only trusts engines under Program Files).
+WebView2 is a prerequisite: the installer contains no bootstrapper or browser runtime and never
+downloads one, and `packaging/tauri/nsis-hooks.nsh` stops the install with a clear message
+(non-zero exit when silent) if the runtime is absent. There is no MSI target. The Tauri build
+tooling itself downloads NSIS at build time on the CI runner; the installer does not.
+
+CI: `.github/workflows/ci.yml` builds the frontend and installs the Tauri development libraries
+for the Ubuntu job and lints `entropy-tauri` on a native Windows runner; the manual
+`.github/workflows/tauri-package.yml` builds both packages as artifacts and never publishes them.
+`.github/workflows/release.yml` is unchanged; the GTK release script only gained an additive
+`--stage-only` mode and its package/installer paths are untouched.
+
+Quick checks (seconds, no network, no Tauri CLI, no install):
+
+```bash
+python3 scripts/test-package-tauri.py
+```
+
+**Still unverified:** no package above has been installed on a clean Ubuntu machine with a
+desktop session; the NSIS installer, its WebView2 prerequisite check and the app have never been
+run on native Windows; and the human visual/interaction acceptance gates are open. The
+`test-tauri-deb-clean.sh` check proves dependency resolution, file layout, library resolution
+and removal only, not that the wheel, tray, WebKit rendering or conversions work. No Tauri
+install/replacement command is provided until packaging and feature parity pass.
 
 Nonvisual GUI checks must use a private display and session bus:
 
