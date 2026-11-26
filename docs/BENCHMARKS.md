@@ -232,7 +232,8 @@ regressions run with `python3 scripts/test-benchmark-desktop.py`.
 
 ### Short release samples with complete PSS coverage
 
-The installed GTK binary and the current Tauri release used one isolated daemon
+The installed GTK binary and the measured Tauri release (application sources
+before the subsequent shared-clock lifecycle fix) used one isolated daemon
 startup each, eight seconds warmup and one second idle on the same Linux
 7.0.0-43-generic x86_64 host. Both completed all nine PSS samples.
 
