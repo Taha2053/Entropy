@@ -85,7 +85,7 @@ Compilation and source reuse are not runtime or visual acceptance.
 | Notifications and sound | Job-result delivery uses the native notification SDK and the same message policy as GTK. Linux private-bus tests receive the validated real output path and confirm silence when disabled. Native Windows delivery, action-error notification and sound parity remain open |
 | Bluetooth/sharing | Not migrated |
 | Native file/colour dialogs | File/output-folder picker commands exist; output-folder cancellation checked; complete surface parity not accepted |
-| Launch flags and file-manager actions | Not migrated to Tauri |
+| Launch flags and file-manager actions | Shared native argument parser, bounded byte-preserving single-instance transport and explicit standalone wheel implemented. Private-display cold launch, arrow/Enter and click conversions, Escape/outside cancellation, generated KDE ServiceMenu, caller working directory/non-UTF8 filename safety, settings/onboarding navigation and one-daemon reuse passed. Native Windows Explorer batching/runtime remains unaccepted |
 | Ubuntu/Windows installers and private engine resources | Not accepted; do not install or replace GTK with a raw Tauri artifact |
 
 No unsupported Tauri action is considered a migrated feature merely because its
@@ -115,6 +115,7 @@ before Tauri is offered as the application frontend.
 - After source filtering, real Dolphin XDND conversion and all six hold/cancellation scenarios passed with decoded outputs, unchanged sources and one reused wheel. Duplicate, native Konsole working directory, Move Cancel/Run, collision preservation and cancelled-picker destruction also passed on the current binary.
 - Startup/launcher/autostart/service-menu code and its tests now live in `entropy-desktop::platform`, shared with GTK. Native settings detect the OS startup state and update it only on an explicit changed login preference. Private-HOME smoke passed draft/Cancel, native enable/disable and preservation across unrelated saves; the installed launcher was not replaced.
 - Startup/notification integration passed frontend build, workspace check/Clippy, Windows GNU-target warnings-denied Clippy and 666 workspace tests (18 ignored). Linux job notifications were received through an isolated D-Bus fixture after real conversion/independent output decode; the disabled preference suppressed delivery. This is protocol proof, not visual or native Windows acceptance.
+- CLI integration passed frontend production build, workspace check/Clippy, Windows GNU-target warnings-denied Clippy and 672 workspace tests (18 ignored). `scripts/smoke-tauri-cli.py` independently decoded JPEG/WebP outputs and verified unchanged originals; a non-UTF8 filename and its Unicode replacement-character lookalike proved forwarding does not select the wrong file.
 
 ### Captured checks in this round
 
