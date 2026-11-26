@@ -44,6 +44,7 @@ const BUTTON_RELEASE_GRACE: Duration = Duration::from_millis(120);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
 /// Bounds a complete incremental (ICCCM INCR) transfer regardless of chunk pace.
 const INCR_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_ADVERTISED_ACTIONS: u32 = 16;
 
 /// Runtime configuration for the drag destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +104,7 @@ pub struct XdndAtoms {
     pub xdnd_finished: Atom,
     pub xdnd_type_list: Atom,
     pub xdnd_action_copy: Atom,
+    pub xdnd_action_list: Atom,
     pub xdnd_selection: Atom,
     pub text_uri_list: Atom,
     pub incr: Atom,
@@ -121,6 +123,7 @@ impl XdndAtoms {
         let xdnd_finished = conn.intern_atom(false, b"XdndFinished")?;
         let xdnd_type_list = conn.intern_atom(false, b"XdndTypeList")?;
         let xdnd_action_copy = conn.intern_atom(false, b"XdndActionCopy")?;
+        let xdnd_action_list = conn.intern_atom(false, b"XdndActionList")?;
         let xdnd_selection = conn.intern_atom(false, b"XdndSelection")?;
         let text_uri_list = conn.intern_atom(false, b"text/uri-list")?;
         let incr = conn.intern_atom(false, b"INCR")?;
@@ -137,6 +140,7 @@ impl XdndAtoms {
             xdnd_finished: xdnd_finished.reply()?.atom,
             xdnd_type_list: xdnd_type_list.reply()?.atom,
             xdnd_action_copy: xdnd_action_copy.reply()?.atom,
+            xdnd_action_list: xdnd_action_list.reply()?.atom,
             xdnd_selection: xdnd_selection.reply()?.atom,
             text_uri_list: text_uri_list.reply()?.atom,
             incr: incr.reply()?.atom,
@@ -351,6 +355,7 @@ struct ActiveDrag {
     source_window: Window,
     supports_uri_list: bool,
     last_position: Point,
+    proposed_action: Atom,
     pending_transfer: Option<PendingTransfer>,
     prefetched_paths: Option<Vec<PathBuf>>,
     drop_received: bool,
@@ -1037,6 +1042,7 @@ impl XdndWorker {
         self.active_drag = Some(ActiveDrag {
             source_window,
             supports_uri_list,
+            proposed_action: x11rb::NONE,
             last_position: self
                 .candidate
                 .as_ref()
@@ -1081,6 +1087,41 @@ impl XdndWorker {
             .is_some_and(|mut atoms| atoms.any(|atom| atom == self.atoms.text_uri_list)))
     }
 
+    fn source_allows_copy(
+        &self,
+        source_window: Window,
+        proposed_action: Atom,
+    ) -> Result<bool, XdndError> {
+        if proposed_action == x11rb::NONE {
+            return Ok(false);
+        }
+        let reply = self
+            .conn
+            .get_property(
+                false,
+                source_window,
+                self.atoms.xdnd_action_list,
+                AtomEnum::ATOM,
+                0,
+                MAX_ADVERTISED_ACTIONS,
+            )?
+            .reply()?;
+        // Without an action list, only the action actually proposed is supported.
+        if reply.type_ == x11rb::NONE {
+            return Ok(reply.format == 0
+                && reply.value.is_empty()
+                && reply.bytes_after == 0
+                && proposed_action == self.atoms.xdnd_action_copy);
+        }
+        if reply.type_ != u32::from(AtomEnum::ATOM) || reply.format != 32 || reply.bytes_after != 0
+        {
+            return Ok(false);
+        }
+        Ok(reply
+            .value32()
+            .is_some_and(|mut actions| actions.any(|action| action == self.atoms.xdnd_action_copy)))
+    }
+
     fn handle_xdnd_position(&mut self, message: ClientMessageEvent) -> Result<(), XdndError> {
         let data = message.data.as_data32();
         let source_window = data[0];
@@ -1093,8 +1134,14 @@ impl XdndWorker {
                 .is_some_and(|drag| drag.supports_uri_list && !drag.drop_received);
 
         if protocol_valid {
+            if !self.source_allows_copy(source_window, data[4])? {
+                self.send_xdnd_status(source_window, false)?;
+                self.cancel_active(CancelReason::Rejected);
+                return Ok(());
+            }
             if let Some(drag) = self.active_drag.as_mut() {
                 drag.last_position = root_point;
+                drag.proposed_action = data[4];
             }
             self.emit(TriggerEvent::PointerMoved { root_point });
             self.request_action_readiness();
@@ -1112,6 +1159,12 @@ impl XdndWorker {
     }
 
     fn send_xdnd_status(&self, source_window: Window, accepted: bool) -> Result<(), XdndError> {
+        let accepted = match self.active_drag.as_ref() {
+            Some(drag) if accepted && drag.source_window == source_window => {
+                self.source_allows_copy(source_window, drag.proposed_action)?
+            }
+            _ => false,
+        };
         // Bit 0 accepts the drop. Bit 1 requests every Position message so hover
         // is always derived from the XDND transaction, never window motion events.
         let flags = if accepted { 0b11 } else { 0b10 };
@@ -1148,14 +1201,23 @@ impl XdndWorker {
         if !identity_matches {
             return Ok(());
         }
-        let Some(drag) = self.active_drag.as_mut() else {
+        let Some(drag) = self.active_drag.as_ref() else {
             return Ok(());
         };
         // Duplicate Drop messages must never dispatch or finish a second time.
         if drag.drop_received {
             return Ok(());
         }
+        let copy_allowed = self.source_allows_copy(source_window, drag.proposed_action)?;
+        let drag = self
+            .active_drag
+            .as_mut()
+            .expect("active drag checked before permission query");
         drag.drop_received = true;
+        if !copy_allowed {
+            self.reject_drop(CancelReason::Rejected)?;
+            return Ok(());
+        }
         let action_ready = self.action_readiness.ready
             && drag.supports_uri_list
             && drag.prefetched_paths.is_some();

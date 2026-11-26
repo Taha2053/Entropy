@@ -35,6 +35,8 @@ def main() -> int:
     parser.add_argument("--image-editor", action="store_true", help="Exercise only native single-image Crop, Resize and Rotate after initial conversion")
     parser.add_argument("--pdf-organizer", action="store_true", help="Exercise only native PDF organizer actions after initial conversion")
     parser.add_argument("--shelf", action="store_true", help="Exercise only native Float Shelf controls and Copy-only drag after initial conversion")
+    parser.add_argument("--category-selection", action="store_true", help="Also exercise the real category selector, rapid category swaps and rapid wedge selection in native hold and XDND sessions")
+    parser.add_argument("--xdnd-security", action="store_true", help="Also negotiate real XDND sources: Copy-only controls, rejected symlink/special-file/non-file payloads, swap-after-preview and Move/Link-only offers")
     notifications = parser.add_mutually_exclusive_group()
     notifications.add_argument("--notifications", action="store_true", help="Verify native job notification delivery on the private bus")
     notifications.add_argument("--notifications-disabled", action="store_true", help="Verify disabled job notifications stay silent")
@@ -164,7 +166,7 @@ def main() -> int:
                 from tauri_image_editor_smoke import check_image_editor
                 check_image_editor(xdo, wait_for, environment, window, wheel, app.pid, temporary)
                 return 0
-            if args.file_actions and not (args.drag_drop or args.clipboard or args.dialogs):
+            if args.file_actions and not (args.drag_drop or args.clipboard or args.dialogs or args.category_selection or args.xdnd_security):
                 from tauri_file_actions_smoke import check_file_actions
                 check_file_actions(xdo, wait_for, environment, window, wheel, temporary)
                 return 0
@@ -334,6 +336,12 @@ def main() -> int:
                 assert set(copied_paths.splitlines()) == expected_paths, copied_paths
                 print("PASS: Alt-release Copy pasted byte-identical files in Dolphin without moving sources; Copy Path matched selection; wheel reused")
 
+            if args.category_selection:
+                from wheel_category_smoke import check_category_selection
+                check_category_selection(xdo, wait_for, environment, window, wheel, app.pid, temporary)
+            if args.xdnd_security:
+                from wheel_xdnd_security_smoke import check_xdnd_security
+                check_xdnd_security(xdo, wait_for, environment, window, wheel, app.pid, temporary)
             if args.dialogs:
                 from tauri_dialog_smoke import check_dialogs
                 check_dialogs(xdo, wait_for, environment, window, wheel, app.pid, temporary)
