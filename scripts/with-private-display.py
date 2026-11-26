@@ -4,12 +4,32 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import os
 from pathlib import Path
 import signal
 import subprocess
 import tempfile
 import sys
+
+
+def unmount_private_documents(runtime: Path) -> None:
+    """Detach only this run's portal mount before removing its private tree."""
+    documents = runtime / "doc"
+    try:
+        mounted = documents.is_mount()
+    except OSError as error:
+        if error.errno != errno.ENOTCONN:
+            raise
+        mounted = True  # A stopped document portal leaves a disconnected FUSE mount.
+    if not mounted:
+        return
+    result = subprocess.run(
+        ["/usr/bin/fusermount3", "-u", "-z", "--", str(documents)],
+        capture_output=True, text=True, check=False, timeout=5,
+    )
+    if result.returncode:
+        raise RuntimeError(f"Cannot detach private document portal: {result.stderr.strip()}")
 
 
 def main() -> int:
@@ -60,6 +80,7 @@ def main() -> int:
             if server.poll() is None:
                 os.killpg(server.pid, signal.SIGTERM)
             server.wait(timeout=5)
+            unmount_private_documents(Path(environment["XDG_RUNTIME_DIR"]))
 
 
 if __name__ == "__main__":

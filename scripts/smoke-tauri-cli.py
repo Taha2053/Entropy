@@ -32,6 +32,7 @@ def main():
     parser.add_argument("--share-picker", action="store_true", help="Open and cancel the real KDE Bluetooth recipient picker; never send")
     parser.add_argument("--idle-events", action="store_true", help="Measure the idle native event-forwarding thread")
     parser.add_argument("--history-output", action="store_true", help="Verify bounded session history and native output opening through a private MIME handler")
+    parser.add_argument("--shortcuts", action="store_true", help="Exercise native local shortcuts, saved legacy aliases and safe repeated actions")
     parser.add_argument("--window-manager", type=Path, required=True)
     args = parser.parse_args()
     display = os.environ.get("DISPLAY", "")
@@ -114,6 +115,16 @@ def main():
             from tauri_history_smoke import HistoryProbe
             config.write_text("notifications_enabled = false\nhistory_enabled = false\nhistory_limit = 2\n")
             history_probe = HistoryProbe(root, environment)
+        shortcut_probe = None
+        if args.shortcuts:
+            from tauri_shortcuts_smoke import ShortcutProbe
+            with config.open("a") as settings_file:
+                settings_file.write(
+                    '\n[shortcuts]\nwheel_toggle = "space"\nopen_files = "<Ctrl>o"\n'
+                    'repeat = "<Ctrl>r"\nsettings = "<Ctrl>comma"\ncancel = "Escape"\n'
+                    'custom_reserved = "<Ctrl>z"\n'
+                )
+            shortcut_probe = ShortcutProbe(root, environment)
         source = root / "source.png"
         Image.new("RGB", (64, 48), "red").save(source)
         original = hashlib.sha256(source.read_bytes()).digest()
@@ -268,6 +279,8 @@ def main():
 
             if history_probe is not None:
                 history_probe.check(cli, xdo, wait_for, wheel)
+            if shortcut_probe is not None:
+                shortcut_probe.check(cli, xdo, wait_for, wheel)
 
             cli("--settings")
             main_window = wait_for(lambda: xdo("search", "--onlyvisible", "--name", "^Entropy$"), "CLI settings").splitlines()[0]

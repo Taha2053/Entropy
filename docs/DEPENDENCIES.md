@@ -10,12 +10,13 @@ in `crates/entropy-tauri/ui/package-lock.json`. React, Tailwind and website-deri
 controls render local bundled assets only. No Electron or bundled Chromium is
 introduced. GTK remains available pending full acceptance.
 
-Ubuntu Tauri requires WebKitGTK 4.1 and GTK 3 runtime infrastructure in addition
-to the retained GTK4 application's dependencies. Windows requires an already
-installed WebView2 runtime: the installer uses `webviewInstallMode: skip`, never
-a downloading bootstrapper. A clean offline Windows machine without WebView2
-is not yet a supported package target; offline runtime provisioning and native
-installer validation remain acceptance work.
+The separate Ubuntu Tauri package uses the distribution's WebKitGTK 4.1, GTK 3,
+appindicator and XDG portal infrastructure; it does not require the retained
+frontend's GTK4/libadwaita presentation stack. Windows requires a preinstalled
+WebView2 runtime. NSIS uses `webviewInstallMode: skip`, with a pre-install check
+that rejects missing/empty runtime versions rather than downloading a bootstrapper.
+Provision the runtime offline before installation. Native installer execution
+and clean-Ubuntu installation remain acceptance work.
 
 The native clipboard and Linux system folder chooser use GTK 3 already linked
 by Wry. Explicit settings/dialog activation on X11 uses its GDK X11 bindings and
@@ -47,6 +48,19 @@ pipes, not TCP or a shell. Its framed argv/working-directory protocol preserves
 Unix bytes and Windows UTF-16; the SDK single-instance plugin's string-only
 callback cannot preserve every native filename. Windows security descriptors
 use `widestring` and the existing Windows SDK bindings.
+
+Wheel feedback embeds the existing WAV asset. Linux uses absolute native
+`pw-play`, `paplay` or `aplay` paths, with at most four owned players, a five-second
+playback budget and private owner-only temporary staging. These are desktop audio
+helpers, not processing engines. Windows uses the OS `PlaySoundW` API and static
+asset storage. No audio library, runtime download or renderer audio permission is
+introduced.
+
+Migration packages are built separately from GTK releases: Ubuntu uses the
+validated private-engine stage and `package-tauri-deb.py`; Windows uses native
+Windows runners and NSIS through Tauri CLI 2.12.6. NSIS tooling downloads happen
+only at build time. Neither installer downloads processing engines or a WebView
+runtime when installed or run.
 
 
 ## Selected components

@@ -81,6 +81,18 @@ before using the platform file association. The deferred main window requests
 current-session results even when persistent history is disabled, and finished
 rows obey the existing history limit without discarding active jobs.
 
+Wheel sound is native presentation feedback, not an engine operation. Linux
+keeps bounded overlapping playback processes and one private cached asset;
+shutdown kills and reaps only owned players. Windows plays the embedded wave
+asynchronously through its system API. Idle playback leaves no polling thread.
+
+Local application shortcuts observe only the main window's own key events.
+Native code parses the saved GTK-style accelerator schema and owns remembered
+file/action snapshots; the renderer sends a closed intent, never paths or an
+arbitrary operation. Picker and repeat validation run off the async/UI loops.
+Snapshots share path ownership and repeat revalidates current files and catalog
+availability. Obsolete renderer path/action commands have been removed.
+
 Native sharing resides in `entropy-desktop::share`, with the existing bounded
 OBEX client in `entropy-desktop::obex`. Frontends provide UI-thread dispatch and
 the Windows owner handle through `ShareHost`. Linux retains the absolute-path

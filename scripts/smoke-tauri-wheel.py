@@ -30,7 +30,7 @@ def main() -> int:
     parser.add_argument("--drag-drop", action="store_true", help="Also exercise real Dolphin XDND copy/drop")
     parser.add_argument("--clipboard", action="store_true", help="Also exercise native Copy, Dolphin paste and Copy Path")
     parser.add_argument("--dialogs", action="store_true", help="Also exercise metadata editing and typed batch Resize")
-    parser.add_argument("--file-actions", action="store_true", help="Exercise native Duplicate, Terminal and Move; alone, run only that focused scenario")
+    parser.add_argument("--file-actions", action="store_true", help="Exercise native Duplicate, Terminal, Move and Rename; alone, run only that focused scenario")
     parser.add_argument("--image-editor", action="store_true", help="Exercise only native single-image Crop, Resize and Rotate after initial conversion")
     parser.add_argument("--pdf-organizer", action="store_true", help="Exercise only native PDF organizer actions after initial conversion")
     parser.add_argument("--shelf", action="store_true", help="Exercise only native Float Shelf controls and Copy-only drag after initial conversion")
