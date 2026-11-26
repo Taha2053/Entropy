@@ -268,3 +268,15 @@ gate remains unmet even after discounting shared pages. One-second CPU samples
 and single startup runs cannot establish improvements or release acceptance.
 Hold latency, idle RAF scheduling, visual approval and native Windows runtime
 remain separate open gates. The temporary attribution script was removed.
+
+### Shared animation-clock lifecycle
+
+`node --experimental-strip-types --test scripts/test-glass-loop.mjs` exercises
+the production shared clock with deterministic frame delivery: wheel/selector
+coalescing, settling to zero scheduled callbacks, waking for later input,
+pending-work disposal, disposal during a callback and the existing frame-step
+cap. The clock does not enqueue another frame if its final control unregisters
+inside a step. No spring coefficients or visual tokens are changed.
+
+These are scheduler contract tests, not browser-frame tracing, FPS measurements
+or visual acceptance. Actual WebKit idle-frame proof remains an open gate.

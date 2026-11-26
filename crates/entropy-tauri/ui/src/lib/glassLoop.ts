@@ -14,7 +14,7 @@ function frame(now: number) {
   lastT = now;
   let active = false;
   for (const inst of instances) if (inst.step(dt, now)) active = true;
-  rafId = active ? requestAnimationFrame(frame) : 0;
+  rafId = active && instances.size > 0 ? requestAnimationFrame(frame) : 0;
 }
 
 export function kick() {
