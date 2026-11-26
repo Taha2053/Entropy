@@ -183,3 +183,33 @@ Build the measured candidate, then use the command above with
 CARGO_TARGET_DIR=/tmp/entropy-tauri-validation.E6R7mN CARGO_INCREMENTAL=0 \
   cargo build --locked --release -p entropy-tauri --features custom-protocol --bin entropy
 ```
+
+## Tauri migration: explicit daemon launch after launcher parity
+
+Normal Tauri launches now open onboarding or Settings, matching GTK. The sampler
+therefore explicitly uses `--daemon` for Tauri; settings measurements subsequently
+activate Settings through the tray. A bare-launch sample that opened onboarding
+was excluded from daemon comparisons.
+
+The corrected development smoke used the same isolated harness, one startup,
+eight seconds warmup and one second idle. The binary was
+`/tmp/entropy-tauri-validation.E6R7mN/debug/entropy`, 138,610,288 bytes, with debug
+info disabled and `entropy-engine` and `entropy-desktop` optimized at level 2.
+
+| Metric | Observed development sample |
+|---|---:|
+| Exec-to-native-tray | 461.07 ms |
+| Idle summed RSS median/peak | 446,728 KiB |
+| Idle CPU, one logical core | 1.96% |
+| Sampled processes, peak | 3 |
+
+The tree contained `entropy`, one `WebKitWebProcess` and one
+`WebKitNetworkProcess`, without the main WebView. Reproduce with the daemon
+command above, changing to `--iterations 1 --idle-seconds 1`; the eight-second
+warmup is unchanged. Host audio was disconnected using
+`PIPEWIRE_REMOTE=entropy-validation-no-audio`.
+
+This is a short harness/launcher regression check, not a release comparison.
+Summed RSS double-counts shared pages; one-second CPU sampling is coarse.
+It proves neither first paint, threshold-to-show latency nor stopped RAF
+scheduling. The earlier release memory non-regression failure remains open.

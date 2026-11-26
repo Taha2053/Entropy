@@ -240,7 +240,7 @@ def main() -> int:
                 environment["G_APPLICATION_NON_UNIQUE"] = "1"
                 known: set[tuple[int, int]] = set()
                 arguments = [str(args.binary)]
-                if args.frontend == "gtk" and args.surface == "daemon":
+                if args.frontend == "tauri" or args.surface == "daemon":
                     arguments.append("--daemon")
                 elif args.frontend == "gtk":
                     arguments.append("--settings")

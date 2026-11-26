@@ -11,6 +11,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import tomllib
 import zipfile
 
 import dbus
@@ -33,6 +34,7 @@ def main():
     parser.add_argument("--idle-events", action="store_true", help="Measure the idle native event-forwarding thread")
     parser.add_argument("--history-output", action="store_true", help="Verify bounded session history and native output opening through a private MIME handler")
     parser.add_argument("--shortcuts", action="store_true", help="Exercise native local shortcuts, saved legacy aliases and safe repeated actions")
+    parser.add_argument("--launcher", action="store_true", help="Verify first-run onboarding, persisted default Settings launch and explicit windowless daemon startup")
     parser.add_argument("--window-manager", type=Path, required=True)
     args = parser.parse_args()
     display = os.environ.get("DISPLAY", "")
@@ -133,6 +135,20 @@ def main():
             result = subprocess.run([str(args.binary), *arguments], cwd=cwd, env=env, capture_output=True, timeout=8, check=False)
             assert result.returncode == expected, (result.returncode, result.stdout, result.stderr)
             return result
+
+        def active_tray():
+            items = [entry for entry in watcher.items if bus.name_has_owner(entry[0])]
+            return items[0] if len(items) == 1 else None
+
+        def quit_application():
+            service, item_path = wait_for(active_tray, "active daemon tray registration")
+            item = bus.get_object(service, item_path)
+            menu_path = dbus.Interface(item, "org.freedesktop.DBus.Properties").Get("org.kde.StatusNotifierItem", "Menu")
+            menu = dbus.Interface(bus.get_object(service, menu_path), "com.canonical.dbusmenu")
+            _, layout = menu.GetLayout(0, -1, [])
+            quit_id = next(int(child[0]) for child in layout[2] if child[1].get("label") == "Quit Entropy")
+            menu.Event(quit_id, "clicked", dbus.Int32(0, variant_level=1), dbus.UInt32(0))
+            wait_for(lambda: app.poll() is not None, "native daemon Quit")
 
         def wheel_shown():
             current = wait_for(lambda: xdo("search", "--onlyvisible", "--name", "^Entropy Wheel$"), "explicit wheel").splitlines()
@@ -320,6 +336,48 @@ def main():
             wait_for(lambda: len(watcher.items) == 1, "one daemon tray registration")
             assert app.poll() is None
             assert cli("--version").stdout.strip() == b"entropy 0.2.0"
+            if args.launcher:
+                from tauri_shelf_smoke import named
+
+                def default_main(section):
+                    shown = wait_for(lambda: xdo("search", "--onlyvisible", "--name", "^Entropy$"), "default launcher main window").splitlines()
+                    assert len(shown) == 1
+                    wait_for(lambda: tab_selected(section), f"default {section} section")
+                    return shown[0]
+
+                def close_main(identifier):
+                    request_window_close(identifier)
+                    wait_for(lambda: not xdo("search", "--onlyvisible", "--name", "^Entropy$"), "launcher close-to-tray")
+
+                quit_application()
+                app = subprocess.Popen([str(args.binary)], cwd=root, env=environment, stdout=log, stderr=log, start_new_session=True)
+                first_main = default_main("Welcome")
+                complete = wait_for(lambda: named("Got it", Atspi.Role.PUSH_BUTTON), "onboarding completion")
+                assert complete.get_action_iface().do_action(0)
+                wait_for(lambda: tomllib.loads(config.read_text()).get("onboarding_completed") is True, "persisted onboarding completion")
+                close_main(first_main)
+                cli("--daemon")
+                assert not xdo("search", "--onlyvisible", "--name", "^Entropy$"), "explicit daemon opened a main window"
+                cli()
+                assert default_main("Settings") == first_main, "launcher recreated the live main window"
+                close_main(first_main)
+                quit_application()
+
+                app = subprocess.Popen([str(args.binary)], cwd=root, env=environment, stdout=log, stderr=log, start_new_session=True)
+                close_main(default_main("Settings"))
+                quit_application()
+                app = subprocess.Popen([str(args.binary), "--daemon"], cwd=root, env=environment, stdout=log, stderr=log, start_new_session=True)
+                wait_for(active_tray, "cold windowless daemon")
+                cli("--daemon")
+                # xdotool name searches ignore case: GTK's unmapped "entropy"
+                # group leader is not the configured "Entropy" main WebView.
+                main_candidates = xdo("search", "--all", "--pid", app.pid, "--name", "^Entropy$").splitlines()
+                assert not any(xdo("getwindowname", identifier) == "Entropy" for identifier in main_candidates), "cold daemon created the main WebView"
+                hidden_wheels = wait_for(lambda: xdo("search", "--all", "--pid", app.pid, "--name", "^Entropy Wheel$"), "pre-created daemon wheel").splitlines()
+                assert len(hidden_wheels) == 1
+                wheel = hidden_wheels[0]
+                assert not xdo("search", "--onlyvisible", "--name", "^Entropy Wheel$")
+                print("PASS: first default launch opens Welcome, dismissal persists, live/cold subsequent launches open Settings, and explicit warm/cold daemon launches stay windowless with one hidden wheel")
             if args.share_picker:
                 cli("--overlay", "--wheel=actions", "--", str(folder))
                 wheel_shown()
@@ -329,14 +387,7 @@ def main():
                 wheel_hidden()
                 picker_pid, _ = wait_for(picker_process, "second native Bluetooth sender")
                 wait_for(lambda: xdo("search", "--onlyvisible", "--pid", picker_pid), "second native recipient UI")
-                service, item_path = watcher.items[0]
-                item = bus.get_object(service, item_path)
-                menu_path = dbus.Interface(item, "org.freedesktop.DBus.Properties").Get("org.kde.StatusNotifierItem", "Menu")
-                menu = dbus.Interface(bus.get_object(service, menu_path), "com.canonical.dbusmenu")
-                _, layout = menu.GetLayout(0, -1, [])
-                quit_id = next(int(child[0]) for child in layout[2] if child[1].get("label") == "Quit Entropy")
-                menu.Event(quit_id, "clicked", dbus.Int32(0, variant_level=1), dbus.UInt32(0))
-                wait_for(lambda: app.poll() is not None, "native daemon Quit")
+                quit_application()
                 wait_for(lambda: not xdo("search", "--onlyvisible", "--pid", picker_pid), "recipient picker killed on shutdown")
                 print("PASS: native tray Quit terminates the active recipient picker without sending")
             print("PASS: cold explicit CLI wheel, arrow/Enter JPEG, Escape/outside cancellation, generated ServiceMenu click/WebP, byte-exact forwarding and caller cwd, settings/onboarding reuse, one daemon and unchanged originals")

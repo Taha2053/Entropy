@@ -61,6 +61,12 @@ Only these sessions take focus; modifier/drag sessions remain passive. The
 committed renderer acknowledges readiness before an explicit window is shown.
 Paths never round-trip through the renderer to choose an action.
 
+Default launches preserve GTK's activation policy: Welcome until onboarding is
+completed, Settings afterwards. Explicit daemon launches stay windowless.
+The X11 wheel's GTK widget is realized at startup, allocating its native surface
+without mapping/focusing it; the first trigger reuses that surface rather than
+paying first-show realization cost.
+
 GTK and Tauri share the job-notification message policy. Tauri delivers finished
 job notifications through its native SDK from the backend event bridge, honoring
 the saved enable flag. Notification preparation failures use the existing status

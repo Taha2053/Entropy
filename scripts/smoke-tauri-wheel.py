@@ -20,6 +20,7 @@ import time
 from PIL import Image
 import dbus
 from x11_smoke import request_window_close
+from wheel_accessibility_smoke import action_points
 
 
 def main() -> int:
@@ -247,18 +248,13 @@ def main() -> int:
                     "XDND wheel", 5,
                 ).splitlines()
                 assert drag_wheel == precreated, "drag recreated the wheel"
-                geometry = dict(
-                    line.split("=", 1) for line in xdo("getwindowgeometry", "--shell", wheel).splitlines()
-                    if "=" in line
-                )
-                center_x = int(geometry["X"]) + int(geometry["WIDTH"]) // 2
-                center_y = int(geometry["Y"]) + 62 + int(geometry["WIDTH"]) // 2
-                xdo("mousemove", str(center_x + 20), str(center_y - 80))
+                point = wait_for(lambda: action_points().get("JPG"), "accessible JPEG drop wedge", 5)
+                xdo("mousemove", *point)
                 time.sleep(0.08)
                 xdo("mouseup", "1")
                 created = wait_for(
                     lambda: (
-                        paths if len(paths := set(Path(temporary).iterdir()) - expected_files) == len(before)
+                        paths if len(paths := set(Path(temporary).glob("*.jpg")) - expected_files) == len(before)
                         and all(path.is_file() for path in paths) else None
                     ),
                     "XDND converted outputs", 15,
@@ -266,7 +262,7 @@ def main() -> int:
                 for path in created:
                     with Image.open(path) as decoded:
                         decoded.load()
-                        assert decoded.size == (64, 64), f"invalid drop output: {path}"
+                        assert decoded.format == "JPEG" and decoded.size == (64, 64), f"invalid drop output: {path}"
                 for path, digest in before.items():
                     assert hashlib.sha256(path.read_bytes()).digest() == digest, f"drop moved or changed {path}"
                 print("PASS: real Dolphin XDND produced decoded outputs, preserved every source and reused the wheel")
