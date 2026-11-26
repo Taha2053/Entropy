@@ -102,7 +102,7 @@ def main() -> int:
                 ).stdout,
                 "private window manager",
             )
-            app = subprocess.Popen([str(args.binary)], env=environment, stdout=log, stderr=log, start_new_session=True)
+            app = subprocess.Popen([str(args.binary), "--daemon"], env=environment, stdout=log, stderr=log, start_new_session=True)
             dolphin = subprocess.Popen(["/usr/bin/dolphin", "--new-window", temporary], env=environment, stdout=log, stderr=log, start_new_session=True)
             window = wait_for(lambda: xdo("search", "--onlyvisible", "--class", "dolphin"), "Dolphin").splitlines()[0]
             xdo("windowmove", window, "0", "0")

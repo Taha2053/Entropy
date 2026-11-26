@@ -253,6 +253,16 @@ Quick checks (seconds, no network, no Tauri CLI, no install):
 python3 scripts/test-package-tauri.py
 ```
 
+The current engine-bearing preview `.deb` has been built and its extracted payload
+independently hash-checked. The packaged release passed real Dolphin hold/release,
+cancellation and XDND conversion on a private display, including automatic private
+engine-root discovery without an environment override. This is not clean-desktop
+or visual acceptance; the installed GTK application remains untouched.
+The real package also passed fresh Ubuntu 24.04 container install, dependency and
+library resolution, version and removal checks. Its standard `copyright` file
+retains the unchanged license and engine notices even in minimal images that
+filter other documentation.
+
 **Still unverified:** no package above has been installed on a clean Ubuntu machine with a
 desktop session; the NSIS installer, its WebView2 prerequisite check and the app have never been
 run on native Windows; and the human visual/interaction acceptance gates are open. The

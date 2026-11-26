@@ -441,6 +441,7 @@ class DebTests(unittest.TestCase):
             "usr/share/applications/entropy-tauri.desktop",
             "usr/share/icons/hicolor/128x128/apps/entropy-tauri.png",
             "usr/share/doc/entropy-tauri/LICENSE",
+            "usr/share/doc/entropy-tauri/copyright",
             "DEBIAN/control",
         ):
             self.assertIn(expected, files)
@@ -453,6 +454,9 @@ class DebTests(unittest.TestCase):
         self.assertEqual((root / "opt/entropy-tauri/engines/ffmpeg").stat().st_mode & 0o777, 0o755)
         self.assertEqual((root / "opt/entropy-tauri/lib/engine-libraries/libfake.so.1").stat().st_mode & 0o777, 0o644)
         self.assertEqual((root / "opt/entropy-tauri/bin/entropy").stat().st_mode & 0o777, 0o755)
+        copyright_text = (root / "usr/share/doc/entropy-tauri/copyright").read_bytes()
+        for name in tauri_stage.LICENSE_FILES:
+            self.assertIn((ROOT / name).read_bytes(), copyright_text)
         self.assertIn("Version: 0.2.0\n", (root / "DEBIAN/control").read_text())
 
     @unittest.skipUnless(shutil.which("true") and shutil.which("readelf") and shutil.which("dpkg-deb"), "needs ELF, readelf and dpkg-deb")

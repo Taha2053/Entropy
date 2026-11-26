@@ -25,7 +25,7 @@ for tag in "${tags[@]}"; do
                /opt/entropy-tauri/share/entropy/engine-manifest.json \
                /usr/share/applications/entropy-tauri.desktop \
                /usr/share/icons/hicolor/128x128/apps/entropy-tauri.png \
-               /usr/share/doc/entropy-tauri/LICENSE; do
+               /usr/share/doc/entropy-tauri/copyright; do
         test -e "$f" || { echo "FAIL missing $f"; exit 1; }
       done
       for f in /usr/bin/entropy /opt/entropy /etc/xdg/autostart/io.entropy.Entropy.desktop \

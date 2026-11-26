@@ -15,8 +15,12 @@ appindicator and XDG portal infrastructure; it does not require the retained
 frontend's GTK4/libadwaita presentation stack. Windows requires a preinstalled
 WebView2 runtime. NSIS uses `webviewInstallMode: skip`, with a pre-install check
 that rejects missing/empty runtime versions rather than downloading a bootstrapper.
-Provision the runtime offline before installation. Native installer execution
-and clean-Ubuntu installation remain acceptance work.
+Provision the runtime offline before installation. Native Windows installer
+execution and clean-Ubuntu desktop execution remain acceptance work.
+The real preview `.deb` passed a fresh Ubuntu 24.04 container install, dependency
+and shared-library resolution, version and removal check. Minimal Ubuntu images
+filter ordinary documentation; the package also retains the unchanged project
+license and notices in `/usr/share/doc/entropy-tauri/copyright`.
 
 The native clipboard and Linux system folder chooser use GTK 3 already linked
 by Wry. Explicit settings/dialog activation on X11 uses its GDK X11 bindings and

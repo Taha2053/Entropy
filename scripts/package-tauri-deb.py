@@ -196,6 +196,10 @@ def assemble(binary: Path, stage: Path, version: str, scratch: Path, source_icon
     docs.mkdir(parents=True)
     for name in tauri_stage.LICENSE_FILES:
         shutil.copyfile(ROOT / name, docs / name)
+    # Minimal Ubuntu images retain copyright while filtering other documentation.
+    (docs / "copyright").write_bytes(
+        b"\n\n".join((ROOT / name).read_bytes() for name in tauri_stage.LICENSE_FILES)
+    )
 
     normalize_modes(root)
     debian = root / "DEBIAN"
