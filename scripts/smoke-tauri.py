@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import time
@@ -36,7 +37,7 @@ def menu_id(node, wanted: str) -> int:
     return -1
 
 
-def check_settings(xdotool: Path, main_window: str, reopen) -> None:
+def check_settings(xdotool: Path, main_window: str, reopen, startup_home: Path, executable: Path) -> None:
     """Exercise real webview controls through accessibility, never pixels."""
     import gi
     import tomllib
@@ -45,6 +46,10 @@ def check_settings(xdotool: Path, main_window: str, reopen) -> None:
     from gi.repository import Atspi
 
     config = Path(os.environ["XDG_CONFIG_HOME"]) / "entropy" / "settings.toml"
+    startup_entry = startup_home / ".config/autostart/io.entropy.Entropy.desktop"
+    def startup_bytes():
+        return startup_entry.read_bytes() if startup_entry.exists() else None
+    initial_startup = startup_bytes()
 
     def wait_for(predicate, description):
         deadline = time.monotonic() + 8
@@ -119,6 +124,7 @@ def check_settings(xdotool: Path, main_window: str, reopen) -> None:
         lambda: config.is_file() and tomllib.loads(config.read_text())["select_hold_enabled"] is False,
         "saved Rust configuration",
     )
+    assert startup_bytes() == initial_startup, "unrelated settings save rewrote login startup"
 
     activate("Open on modifier hold", True)
     wait_for(lambda: checked("Open on modifier hold"), "unsaved hold change")
@@ -206,6 +212,37 @@ def check_settings(xdotool: Path, main_window: str, reopen) -> None:
     wait_for(lambda: not checked("Open on modifier hold"), "close discards unsaved draft")
     wait_for(lambda: font_selected("Body font", "Mono"), "close discards unsaved font")
     assert config.read_bytes() == before, "closing persisted an unsaved draft"
+    saved_login = checked("Launch at login")
+    before_login = startup_bytes()
+    activate("Launch at login", True)
+    wait_for(lambda: checked("Launch at login") != saved_login, "draft login startup")
+    assert startup_bytes() == before_login, "draft login startup changed the OS entry"
+    activate("Cancel")
+    wait_for(lambda: checked("Launch at login") == saved_login, "cancel restores login startup")
+    assert startup_bytes() == before_login
+
+    def set_login(enabled):
+        if checked("Launch at login") != enabled:
+            activate("Launch at login", True)
+            activate("Save")
+        wait_for(
+            lambda: tomllib.loads(config.read_text())["autostart_enabled"] is enabled,
+            "persisted login startup preference",
+        )
+
+    set_login(False)
+    set_login(True)
+    wait_for(lambda: startup_entry.is_file(), "native login startup entry")
+    entry = startup_entry.read_text()
+    command = next(line.removeprefix("Exec=") for line in entry.splitlines() if line.startswith("Exec="))
+    assert shlex.split(command) == [str(executable), "--daemon"], entry
+    assert "Hidden=true" not in entry, entry
+    set_login(False)
+    if Path("/etc/xdg/autostart/io.entropy.Entropy.desktop").is_file():
+        wait_for(lambda: "Hidden=true" in startup_entry.read_text(), "per-user system startup opt-out")
+    else:
+        wait_for(lambda: not startup_entry.exists(), "removal of per-user startup")
+    print("PASS: login startup draft/Cancel, native enable/disable and unrelated-save preservation in an isolated HOME")
     print("PASS: settings and font Save/Cancel/Reset, per-kind visibility, close discard and native folder cancellation")
 
 
@@ -234,8 +271,12 @@ def main() -> int:
     phase = "register"
     failure = []
     menu = None
-    with tempfile.TemporaryFile(mode="w+") as log:
-        app = subprocess.Popen([str(args.binary)], stdout=log, stderr=log)
+    with tempfile.TemporaryDirectory(prefix="entropy-settings-home-") as home, tempfile.TemporaryFile(mode="w+") as log:
+        environment = os.environ.copy()
+        environment["HOME"] = home
+        environment.pop("APPIMAGE", None)
+        environment.pop("APPDIR", None)
+        app = subprocess.Popen([str(args.binary)], env=environment, stdout=log, stderr=log)
 
         def tick():
             nonlocal phase, menu
@@ -276,6 +317,7 @@ def main() -> int:
                                     menu_id(menu.GetLayout(0, -1, [])[1], "Open Entropy"),
                                     "clicked", dbus.Int32(0, variant_level=1), dbus.UInt32(0),
                                 ),
+                                Path(home), args.binary,
                             )
                         _, layout = menu.GetLayout(0, -1, [])
                         quit_id = menu_id(layout, "Quit Entropy")

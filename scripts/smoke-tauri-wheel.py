@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -32,6 +33,9 @@ def main() -> int:
     parser.add_argument("--file-actions", action="store_true", help="Exercise native Duplicate, Terminal and Move; alone, run only that focused scenario")
     parser.add_argument("--image-editor", action="store_true", help="Exercise only native single-image Crop, Resize and Rotate after initial conversion")
     parser.add_argument("--pdf-organizer", action="store_true", help="Exercise only native PDF organizer actions after initial conversion")
+    notifications = parser.add_mutually_exclusive_group()
+    notifications.add_argument("--notifications", action="store_true", help="Verify native job notification delivery on the private bus")
+    notifications.add_argument("--notifications-disabled", action="store_true", help="Verify disabled job notifications stay silent")
     args = parser.parse_args()
     display = os.environ.get("DISPLAY", "")
     number = display[1:].split(".")[0] if display.startswith(":") else ""
@@ -42,7 +46,12 @@ def main() -> int:
     environment = os.environ.copy()
     environment.update(QT_ACCESSIBILITY="1", QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1", NO_AT_BRIDGE="0", XDG_SESSION_TYPE="x11", GDK_SCALE="1", GDK_DPI_SCALE="1", QT_SCALE_FACTOR="1")
     environment.update(KWIN_COMPOSE="N", QT_XCB_GL_INTEGRATION="none")
+    notification_probe = None
+    if args.notifications or args.notifications_disabled:
+        from notification_smoke import NotificationProbe
+        notification_probe = NotificationProbe()
     bus = dbus.SessionBus()
+    bus.set_exit_on_disconnect(False)
     status = dbus.Interface(
         bus.get_object("org.a11y.Bus", "/org/a11y/bus"), "org.freedesktop.DBus.Properties",
     )
@@ -57,16 +66,25 @@ def main() -> int:
     def wait_for(predicate, description: str, seconds: float = 15):
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
+            if notification_probe is not None:
+                notification_probe.pump()
             value = predicate()
             if value:
                 return value
             time.sleep(0.025)
         raise RuntimeError(f"timed out waiting for {description}")
 
-    with tempfile.TemporaryDirectory(prefix="entropy-wheel-smoke-") as temporary, tempfile.TemporaryFile(mode="w+") as log:
+    with tempfile.TemporaryDirectory(prefix="entropy-wheel-smoke-") as temporary, tempfile.TemporaryFile(mode="w+") as log, ExitStack() as resources:
         fixture = Path(temporary) / "sample.png"
         Image.new("RGB", (64, 64), "#3157D5").save(fixture)
         original = hashlib.sha256(fixture.read_bytes()).digest()
+        if notification_probe is not None:
+            config_home = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="entropy-notification-config-")))
+            environment["XDG_CONFIG_HOME"] = str(config_home)
+            config = config_home / "entropy" / "settings.toml"
+            config.parent.mkdir()
+            enabled = "false" if args.notifications_disabled else "true"
+            config.write_text(f"notifications_enabled = {enabled}\n")
         manager = subprocess.Popen(
             [str(args.window_manager)],
             env=environment, stdout=log, stderr=log, start_new_session=True,
@@ -116,6 +134,22 @@ def main() -> int:
                 assert image.size == (64, 64), image.size
             assert hashlib.sha256(fixture.read_bytes()).digest() == original, "source was changed"
             print(f"PASS: Dolphin hold/release converted {output.suffix}, output decoded, source SHA-256 unchanged; press-to-map {hold_to_mapped_ms:.2f} ms (includes hold delay)")
+            if notification_probe is not None:
+                if args.notifications_disabled:
+                    deadline = time.monotonic() + 1
+                    while time.monotonic() < deadline:
+                        notification_probe.pump()
+                        assert not notification_probe.messages, notification_probe.messages
+                        time.sleep(0.025)
+                    print("PASS: real conversion completed without an OS notification when disabled")
+                else:
+                    messages = wait_for(
+                        lambda: [message for message in notification_probe.messages if str(output) in message["body"]],
+                        "native notification for the validated output", 8,
+                    )
+                    assert len(messages) == 1, messages
+                    print("PASS: native OS notification delivered the real validated output path")
+                return 0
             if args.pdf_organizer:
                 from tauri_pdf_organizer_smoke import check_pdf_organizer
                 check_pdf_organizer(xdo, wait_for, environment, window, wheel, app.pid, temporary)
@@ -338,6 +372,8 @@ def main() -> int:
                     except subprocess.TimeoutExpired:
                         os.killpg(process.pid, signal.SIGKILL)
                         process.wait(timeout=5)
+            if notification_probe is not None:
+                notification_probe.close()
     return 0
 
 

@@ -36,6 +36,12 @@ server supports XRes 1.2, XDND checks the selection owner's local process ID
 before mapping its destination, excluding internal application drags without
 reading their payload. This adds no native library or processing engine.
 
+Job-result notifications use `tauri-plugin-notification` 2.8.1 (MIT/Apache-2.0),
+locked with Tauri 2.12.7. Its native desktop backend uses D-Bus on Linux and WinRT
+toasts on Windows, without shell commands or runtime downloads. Delivery is
+backend-only; frontend notification permissions are not enabled. Windows toast
+identity/delivery still requires installed-app validation on native Windows.
+
 
 ## Selected components
 

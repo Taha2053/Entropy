@@ -73,7 +73,7 @@ Compilation and source reuse are not runtime or visual acceptance.
 | Windowless daemon and tray | Wheel pre-created hidden; main WebView deferred until tray Open, with single-flight creation and reuse. Private-display rapid Open, close/reopen and Quit checks pass; optimized daemon sampling confirms one fewer WebKit process |
 | Wheel rendering | Website glass SVG, icons and spring loop reused; native placement and overflow fixes tested. Native show waits for frontend listener/settings readiness; navigation revokes readiness and hides the session |
 | Native hold/drag state machines | Shared `entropy-desktop` extraction; complete end-to-end parity not accepted |
-| Settings General/Wheel/Actions/Output/Shortcuts/Advanced | Draft/Save/Cancel/Reset and close-discard checked through accessibility, including bundled heading/body fonts; retained GTK preserves both font fields. Per-kind visibility, modifier remapping and hold/drag timing implemented; sticky configuration, autostart and shortcuts still missing |
+| Settings General/Wheel/Actions/Output/Shortcuts/Advanced | Draft/Save/Cancel/Reset and close-discard checked through accessibility, including bundled heading/body fonts. Shared native launch-at-login detection and Save/Cancel/enable/disable passed in an isolated HOME, without rewriting startup on unrelated saves. Per-kind visibility, modifier remapping and hold/drag timing implemented; sticky configuration, shortcuts and full page parity remain open |
 | Onboarding | Basic modifier instructions and persisted dismissal |
 | Jobs/history/status | Events, progress, cancellation, clear/refresh history; complete GTK job/output-access parity not accepted |
 | Operation dialogs | Typed generic forms and opaque native sessions implemented; batch Resize Cancel/Run passed with decoded dimensions and unchanged sources. Direct wheel operations retain their no-dialog behavior. Complete per-operation runtime matrix remains open |
@@ -82,7 +82,7 @@ Compilation and source reuse are not runtime or visual acceptance.
 | Metadata editor | Dedicated native session/window implemented; real PNG EXIF prefill, Escape discard, changed/unchanged/cleared fields, pixel preservation and original SHA-256 checked with Pillow. Other supported kinds and native Windows runtime still need end-to-end coverage |
 | Float Shelf | Not migrated |
 | File actions, clipboard, safe Move/Rename | Native Copy/Copy Path adapters and shared bounded Duplicate/Move are wired. Real Dolphin Copy/paste and Copy Path pass; optimized native Duplicate preserves its source, Terminal opens the correct containing directory, Move Cancel changes nothing and Move Run preserves bytes without replacing an existing destination. Generic Rename form is implemented but still needs its operation-specific runtime check. Native Windows clipboard/file-action runtime proof remains open |
-| Notifications and sound | Not migrated |
+| Notifications and sound | Job-result delivery uses the native notification SDK and the same message policy as GTK. Linux private-bus tests receive the validated real output path and confirm silence when disabled. Native Windows delivery, action-error notification and sound parity remain open |
 | Bluetooth/sharing | Not migrated |
 | Native file/colour dialogs | File/output-folder picker commands exist; output-folder cancellation checked; complete surface parity not accepted |
 | Launch flags and file-manager actions | Not migrated to Tauri |
@@ -113,6 +113,8 @@ before Tauri is offered as the application frontend.
 - The organizer's internal page drag exposed global XDND interception. XRes source-process filtering now excludes internal application drags before mapping the destination. Native page reordering, encrypted imports with wrong/correct password retries, the final six-page combined export and exact organizer-window destruction passed. Independent qpdf/Poppler checks confirmed text/order/rotation; all imported source hashes were unchanged.
 - After the XRes adapter change, workspace check/Clippy, Windows GNU-target warnings-denied Clippy and all 90 desktop tests passed. The preceding integrated private-display workspace run passed 665 tests with 18 ignored.
 - After source filtering, real Dolphin XDND conversion and all six hold/cancellation scenarios passed with decoded outputs, unchanged sources and one reused wheel. Duplicate, native Konsole working directory, Move Cancel/Run, collision preservation and cancelled-picker destruction also passed on the current binary.
+- Startup/launcher/autostart/service-menu code and its tests now live in `entropy-desktop::platform`, shared with GTK. Native settings detect the OS startup state and update it only on an explicit changed login preference. Private-HOME smoke passed draft/Cancel, native enable/disable and preservation across unrelated saves; the installed launcher was not replaced.
+- Startup/notification integration passed frontend build, workspace check/Clippy, Windows GNU-target warnings-denied Clippy and 666 workspace tests (18 ignored). Linux job notifications were received through an isolated D-Bus fixture after real conversion/independent output decode; the disabled preference suppressed delivery. This is protocol proof, not visual or native Windows acceptance.
 
 ### Captured checks in this round
 

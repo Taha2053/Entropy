@@ -43,6 +43,18 @@ The GTK and Tauri file-action adapters call the same bounded
 does not change Copy/Duplicate/Move algorithms, collision handling, budgets or
 cross-device Move behavior.
 
+Launcher resolution, autostart overrides, desktop service-menu generation and
+Windows registry integration now live in `entropy-desktop::platform`; GTK and
+Tauri reuse that implementation. Settings read the native startup state at
+startup. Only a changed login preference edits its OS entry, so unrelated saves
+do not replace an existing installed launcher.
+
+GTK and Tauri share the job-notification message policy. Tauri delivers finished
+job notifications through its native SDK from the backend event bridge, honoring
+the saved enable flag. Notification preparation failures use the existing status
+channel; actual delivery is asynchronous. No notification IPC permission is
+granted to frontend windows.
+
 Tauri editors keep input paths in native sessions. Their commands require the
 dedicated window label and session ID; renderers receive display metadata,
 opaque page IDs and bounded preview bytes. Image edits reuse typed engine
