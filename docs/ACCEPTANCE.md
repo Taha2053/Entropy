@@ -62,7 +62,7 @@ Compilation and source reuse are not runtime or visual acceptance.
 | Windows gesture, transparent window and packaging | GNU-target warnings-denied Clippy passes with native WebView2 drop routing and physical-coordinate bounds tests; native Windows runtime and installer validation absent |
 | Website match | Components and assets reused; no human approval yet |
 | Every non-wheel feature migrated | Not met; inventory below |
-| Reproducible startup/CPU/full-process memory | Optimized GTK/Tauri daemon comparison captured in `BENCHMARKS.md`, including deferred-main results. Tauri summed RSS remains higher; memory non-regression is unmet |
+| Reproducible startup/CPU/full-process memory | Release daemon RSS/PSS samples and per-process attribution are captured in `BENCHMARKS.md`. All PSS identities were readable; Tauri still used about 2.1× GTK's PSS in short samples. Memory non-regression remains unmet; idle RAF and threshold-to-show remain unaccepted |
 | Frame scheduling stops at idle | Shared website loop reused; runtime idle scheduling proof still required |
 | Retain GTK until all gates pass | GTK source and installed application retained |
 
@@ -136,6 +136,7 @@ before Tauri is offered as the application frontend.
 - The packaged release passed real Dolphin hold/release, six cancellation scenarios and two-file JPEG XDND, with decoded outputs, unchanged originals and one reused wheel. A separate run without `ENTROPY_INSTALL_ROOT` or `APPDIR` passed conversion/cancellation using automatic executable-prefix discovery. The wheel probe now launches explicitly with `--daemon` so restored onboarding cannot steal file-manager focus. Press-to-map observations include the hold delay and are not threshold-to-show acceptance.
 - Minimal Ubuntu's dpkg policy excludes ordinary documentation but retains `copyright`. The preview package now additionally preserves the unchanged LICENSE, NOTICE and engine licensing notice in that standard file. Package fixture tests and shell syntax passed before the rebuilt engine-bearing package; an independent streaming audit verified the final notices, all engine hashes, manifest, unchanged tested binary, root ownership and secure directory modes.
 - After the copyright fix, all 40 package fixture tests and clean-check shell syntax passed. The real rebuilt package then passed fresh Ubuntu 24.04 container dependency resolution, installation, required-file and GTK-path isolation checks, shared-library resolution, `entropy --version` and removal. This container test starts no GUI or engine; it does not substitute for clean-desktop, visual or native Windows acceptance.
+- Added bounded proportional-memory sampling with PID/start-time revalidation and explicit complete/total sample coverage; incomplete reads produce null totals, not partial memory. All six regression tests and isolated GTK/Tauri release micro-samples passed. PSS still measured 104,581 KiB for GTK versus 217,758 KiB for Tauri, with nine complete samples each. Separate attribution located most added footprint in the existing WebKit children. No memory gate was waived and no processing or gesture code changed.
 
 ### Captured checks in this round
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure native startup and sampled process-tree idle RSS/CPU on an isolated X11 session."""
+"""Measure native startup and sampled process-tree idle RSS/PSS/CPU on an isolated X11 session."""
 
 from __future__ import annotations
 
@@ -50,6 +50,36 @@ def process_group_snapshot(
     }
     retained.update(snapshot)
     return snapshot
+
+
+def process_tree_pss_kib(snapshot: dict[tuple[int, int], tuple[int, int]]) -> int | None:
+    """Return complete proportional memory, never a partial sum or reused PID's memory."""
+    if not snapshot:
+        return None
+    total = 0
+    for pid, started in snapshot:
+        try:
+            with Path(f"/proc/{pid}/smaps_rollup").open("rb") as rollup:
+                payload = rollup.read(65537)
+            if len(payload) > 65536:
+                return None
+            rows = [line.split() for line in payload.splitlines() if line.startswith(b"Pss:")]
+            if len(rows) != 1:
+                return None
+            fields = rows[0]
+            if len(fields) != 3 or fields[2] != b"kB" or not fields[1].isdigit():
+                return None
+            with Path(f"/proc/{pid}/stat").open("rb") as status:
+                identity = status.read(4097)
+            if len(identity) > 4096:
+                return None
+            status_fields = identity.rsplit(b")", 1)[1].split()
+            if status_fields[0] in (b"Z", b"X") or int(status_fields[19]) != started:
+                return None
+            total += int(fields[1])
+        except (OSError, ValueError, IndexError):
+            return None
+    return total
 
 
 def command(args: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -231,6 +261,7 @@ def main() -> int:
         try:
             startup_ms: list[float] = []
             idle_rss_kib: list[int] = []
+            idle_pss_kib: list[int] = []
             idle_cpu_percent: list[float] = []
             idle_process_count: list[int] = []
             idle_process_names: list[str] = []
@@ -282,6 +313,9 @@ def main() -> int:
                                 context.iteration(False)
                             current = process_group_snapshot(app.pid, known)
                             rss_samples.append(sum(rss for _, rss in current.values()))
+                            pss = process_tree_pss_kib(current)
+                            if pss is not None:
+                                idle_pss_kib.append(pss)
                             idle_process_count.append(len(current))
                             cpu_ticks += sum(
                                 ticks - previous.get(identity, (0, 0))[0]
@@ -335,6 +369,13 @@ def main() -> int:
         "idle": {
             "rss_kib_median": statistics.median(idle_rss_kib),
             "rss_kib_peak": max(idle_rss_kib),
+            "pss_kib_median": statistics.median(idle_pss_kib)
+            if idle_pss_kib and len(idle_pss_kib) == len(idle_rss_kib) else None,
+            "pss_kib_peak": max(idle_pss_kib)
+            if idle_pss_kib and len(idle_pss_kib) == len(idle_rss_kib) else None,
+            "pss_samples_complete": len(idle_pss_kib),
+            "pss_samples_total": len(idle_rss_kib),
+            "pss_scope": "proportional shared pages; totals are null if any sampled identity is unreadable, malformed, exited or reused",
             "cpu_percent": idle_cpu_percent[0],
             "scope": "sampled application group, descendants and retained PID/start identities; shared RSS counted per process",
             "process_count_peak": max(idle_process_count),

@@ -213,3 +213,58 @@ This is a short harness/launcher regression check, not a release comparison.
 Summed RSS double-counts shared pages; one-second CPU sampling is coarse.
 It proves neither first paint, threshold-to-show latency nor stopped RAF
 scheduling. The earlier release memory non-regression failure remains open.
+
+## Proportional memory accounting
+
+The sampler also reads bounded Linux `smaps_rollup` PSS for each sampled
+application identity. It checks the PID/start identity after reading, excludes
+exiting or reused identities and reports complete/total PSS sample counts.
+If any sample is unreadable, malformed or incomplete, the PSS median and peak
+are `null`, never a partial sum or zero.
+
+Summed RSS remains reported unchanged. PSS apportions shared pages across
+processes rather than counting them fully in each process; it is a different
+metric, not a waiver of the existing memory gate. Sandboxed children may deny
+access, and the sampler does not elevate privileges or weaken their sandbox.
+
+The bounded parser, missing/denied child, identity-reuse and exiting-process
+regressions run with `python3 scripts/test-benchmark-desktop.py`.
+
+### Short release samples with complete PSS coverage
+
+The installed GTK binary and the current Tauri release used one isolated daemon
+startup each, eight seconds warmup and one second idle on the same Linux
+7.0.0-43-generic x86_64 host. Both completed all nine PSS samples.
+
+| Metric | GTK installed release | Tauri current release |
+|---|---:|---:|
+| Binary bytes | 35,542,800 | 42,973,752 |
+| Sampled processes, peak | 1 | 3 |
+| Idle summed RSS median, KiB | 171,684 | 425,220 |
+| Idle summed PSS median, KiB | 104,581 | 217,758 |
+| Complete/total PSS samples | 9/9 | 9/9 |
+| Exec-to-native-tray, one sample | 487.32 ms | 469.67 ms |
+| Idle CPU, one logical core | 0.95% | 0.91% |
+
+The six bounded-reader/identity regression tests passed. Reproduce with the
+daemon command above, selecting the appropriate binary/frontend and
+`--iterations 1 --idle-seconds 1 --idle-warmup-seconds 8`. Tauri used the current
+workspace release build with embedded frontend assets. No elevation or sandbox
+changes were used.
+
+A separate one-second attribution probe used the same checked reader per
+identity, with eight complete samples and no main WebView:
+
+| Tauri process | Median PSS, KiB |
+|---|---:|
+| entropy | 108,980 |
+| WebKitWebProcess | 90,926.5 |
+| WebKitNetworkProcess | 18,490 |
+
+Most current additional footprint is in the WebKit children, not an unused
+Settings WebView. This identifies the current cost, not an irreducible minimum.
+PSS still exceeds GTK by about 2.1× in the paired short samples, so the memory
+gate remains unmet even after discounting shared pages. One-second CPU samples
+and single startup runs cannot establish improvements or release acceptance.
+Hold latency, idle RAF scheduling, visual approval and native Windows runtime
+remain separate open gates. The temporary attribution script was removed.
