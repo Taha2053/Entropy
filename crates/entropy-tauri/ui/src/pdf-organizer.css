@@ -1,0 +1,237 @@
+/* PDF organizer: layout only; every visual value comes from tokens.css. */
+.po {
+  /* Same compact control scale as the main window (.app in app.css). */
+  --btn-min-width: 0px;
+  --btn-height: var(--s-14);
+  --btn-pad-x: var(--s-6);
+  --btn-font: var(--weight-medium) var(--s-5)/var(--app-control-leading) var(--font-body);
+  --btn-sec-height: calc(var(--s-6) * 2);
+  --btn-sec-pad-x: var(--s-5);
+  --btn-sec-font-size: var(--s-4);
+
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  height: 100%;
+}
+
+.po-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-3);
+  padding: var(--s-3) var(--s-4) 0;
+}
+
+.po-tools {
+  padding-bottom: var(--s-3);
+  border-bottom: 1px solid var(--line);
+}
+
+.po-icon {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  vertical-align: -0.125em;
+  background: currentColor;
+  -webkit-mask: var(--icon) center / contain no-repeat;
+  mask: var(--icon) center / contain no-repeat;
+}
+
+.po-scroll {
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--s-4);
+}
+
+.po-empty {
+  margin: var(--s-14) 0 0;
+  text-align: center;
+  font-size: var(--text-md);
+}
+
+.po-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(calc(var(--po-thumb-w) + var(--s-6)), 1fr));
+  justify-items: center;
+  gap: var(--s-4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.po-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+  width: calc(var(--po-thumb-w) + var(--s-6));
+  padding: var(--s-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.po-card.selected {
+  border-color: var(--blue);
+  background: var(--glow-soft);
+  box-shadow: 0 0 0 1px var(--blue);
+}
+
+.po-card.dropping {
+  outline: 2px dashed var(--blue);
+  outline-offset: 2px;
+}
+
+.po-thumb {
+  display: grid;
+  place-items: center;
+  width: var(--po-thumb-w);
+  height: var(--po-thumb-h);
+  overflow: hidden;
+  border-radius: var(--r-sm);
+  background: var(--wash);
+}
+
+.po-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+}
+
+.po-thumb-note {
+  padding: var(--s-2);
+  color: var(--muted);
+  font-size: var(--text-xs);
+  text-align: center;
+}
+
+.po-card-title {
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
+  text-align: center;
+}
+
+.po-card-detail {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.po-foot {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+  padding: var(--s-3) var(--s-4);
+  border-top: 1px solid var(--line);
+}
+
+.po-status {
+  margin: 0;
+  overflow: hidden;
+  font-size: var(--text-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.po-busy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-3);
+  font-size: var(--text-sm);
+}
+
+.po-busy-label {
+  overflow-wrap: anywhere;
+}
+
+.po-progress {
+  flex: 1 1 0;
+  grid-column: auto;
+}
+
+.po-error {
+  margin: 0;
+  color: var(--error);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.po-failures {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-1);
+  max-height: calc(var(--s-16) * 2);
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.po-fatal {
+  padding: var(--s-6);
+}
+
+.po-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  display: grid;
+  place-items: center;
+  padding: var(--s-4);
+  background: var(--glow-soft);
+}
+
+.po-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+  width: 100%;
+  max-width: var(--content-max);
+  padding: var(--s-6);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-soft);
+}
+
+.po-dialog h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--text-lede);
+  font-weight: var(--weight-regular);
+  letter-spacing: var(--tracking-title);
+  line-height: var(--leading-snug);
+}
+
+.po-dialog-file {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-md);
+  overflow-wrap: anywhere;
+}
+
+.po-peek {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+.po-peek input {
+  accent-color: var(--blue);
+}
+
+.po-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--s-3);
+  margin-top: var(--s-2);
+}

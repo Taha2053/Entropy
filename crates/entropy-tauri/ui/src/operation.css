@@ -1,0 +1,69 @@
+/* Operation dialog: layout only; every visual value comes from tokens.css. */
+.op-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-4);
+  height: 100%;
+  padding: var(--s-6);
+  overflow-y: auto;
+}
+
+.op-head h1 {
+  margin: 0 0 var(--s-2);
+  font-family: var(--font-display);
+  font-size: var(--text-lede);
+  font-weight: var(--weight-regular);
+  letter-spacing: var(--tracking-title);
+  line-height: var(--leading-snug);
+}
+
+.op-head p {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-md);
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+.op-fields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-4);
+}
+
+.op-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s-4);
+}
+
+.op-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-md);
+  line-height: var(--leading-body);
+}
+
+/* Read-only value styled like a field label and its value. */
+.op-label {
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+}
+
+.op-static {
+  font-size: var(--text-md);
+  overflow-wrap: anywhere;
+}
+
+.op-error {
+  white-space: pre-line;
+}
+
+.op-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--s-3);
+  margin-top: auto;
+}

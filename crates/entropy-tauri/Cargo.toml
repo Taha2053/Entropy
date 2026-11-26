@@ -1,0 +1,63 @@
+[package]
+name = "entropy-tauri"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Entropy desktop application (Tauri frontend)"
+
+[lib]
+name = "entropy_tauri_lib"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "entropy"
+path = "src/main.rs"
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+entropy-core = { path = "../entropy-core" }
+entropy-desktop = { path = "../entropy-desktop" }
+entropy-engine = { path = "../entropy-engine" }
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio-util.workspace = true
+tempfile.workspace = true
+interprocess = "=2.4.10"
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = { version = "2", default-features = false }
+tauri-plugin-notification = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "=0.18.2"
+gdkx11-sys = "=0.18.2"
+x11rb.workspace = true
+libc.workspace = true
+tauri-plugin-dialog = { version = "2", default-features = false, features = ["xdg-portal"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "=0.62.2"
+windows = { version = "=0.62.2", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Media_Audio",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_Threading",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_DataExchange",
+  "Win32_System_Memory",
+  "Win32_System_Ole",
+  "Win32_System_Com",
+  "Win32_System_SystemServices",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_WindowsAndMessaging",
+] }
+widestring = "1"

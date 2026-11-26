@@ -3,11 +3,8 @@
 //! processing history, and byte-preserving local file actions.
 
 use std::cell::{Cell, RefCell};
-use std::ffi::OsStr;
-use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -20,6 +17,9 @@ use entropy_core::jobs::{
     JobResult, JobStatus, MediaCompressOptions, MediaConvertOptions, MediaPreset, OperationOptions,
     OutputLocation, OutputNaming, OutputSpec, RotateAngle, RotateOptions,
 };
+use entropy_desktop::launch::{LaunchCommand, parse_launch_command};
+#[cfg(any(windows, test))]
+use entropy_desktop::launch::{OverlayCoalescer, PendingOverlay};
 use gtk::gio;
 use gtk::glib;
 
@@ -250,111 +250,6 @@ fn install_quit_signal_handlers() {
 }
 
 /// Build and wire the full Entropy application, returning the `adw::Application`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LaunchCommand {
-    Daemon,
-    Settings,
-    Onboarding,
-    Standard {
-        paths: Vec<PathBuf>,
-    },
-    Overlay {
-        category: WheelCategory,
-        paths: Vec<PathBuf>,
-    },
-    InstallServiceMenus,
-}
-
-fn parse_wheel_category(s: &str) -> Result<WheelCategory, String> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "conversion" => Ok(WheelCategory::Conversion),
-        "tools" | "processing" => Ok(WheelCategory::ProcessingTools),
-        "actions" | "fileactions" => Ok(WheelCategory::FileActions),
-        other => Err(format!(
-            "invalid wheel category '{other}': expected conversion, tools, or actions"
-        )),
-    }
-}
-
-pub fn parse_launch_command<S: AsRef<OsStr>>(args: &[S]) -> Result<LaunchCommand, String> {
-    let mut is_daemon = false;
-    let mut is_overlay = false;
-    let mut show_settings = false;
-    let mut show_onboarding = false;
-    let mut category: Option<WheelCategory> = None;
-    let mut install_menus = false;
-    let mut paths = Vec::new();
-    let mut after_dash_dash = false;
-
-    let mut iter = args.iter().skip(1);
-    while let Some(arg) = iter.next() {
-        let arg = arg.as_ref();
-        if after_dash_dash {
-            paths.push(PathBuf::from(arg));
-        } else if arg == "--" {
-            after_dash_dash = true;
-        } else if arg == "--daemon" {
-            is_daemon = true;
-        } else if arg == "--settings" {
-            show_settings = true;
-        } else if arg == "--overlay" {
-            is_overlay = true;
-        } else if arg == "--onboarding" {
-            show_onboarding = true;
-        } else if arg == "--install-service-menus" {
-            install_menus = true;
-        } else if arg == "--wheel" {
-            is_overlay = true;
-            let cat_str = iter.next().ok_or_else(|| {
-                "missing argument for --wheel: expected conversion, tools, or actions".to_string()
-            })?;
-            category = Some(parse_wheel_category(
-                cat_str
-                    .as_ref()
-                    .to_str()
-                    .ok_or_else(|| "wheel category must be UTF-8".to_string())?,
-            )?);
-        } else if let Some(cat_str) = arg.to_str().and_then(|arg| arg.strip_prefix("--wheel=")) {
-            is_overlay = true;
-            category = Some(parse_wheel_category(cat_str)?);
-        } else if !arg.as_encoded_bytes().starts_with(b"-") {
-            paths.push(PathBuf::from(arg));
-        } else {
-            return Err(format!("unknown option '{}'", arg.to_string_lossy()));
-        }
-    }
-
-    if is_daemon {
-        if is_overlay || show_settings || show_onboarding || install_menus || !paths.is_empty() {
-            return Err("cannot combine --daemon with other options or paths".to_string());
-        }
-        Ok(LaunchCommand::Daemon)
-    } else if show_settings {
-        if is_overlay || show_onboarding || install_menus || !paths.is_empty() {
-            return Err("cannot combine --settings with other options or paths".to_string());
-        }
-        Ok(LaunchCommand::Settings)
-    } else if show_onboarding {
-        if is_overlay || install_menus || !paths.is_empty() {
-            return Err("cannot combine --onboarding with other options or paths".to_string());
-        }
-        Ok(LaunchCommand::Onboarding)
-    } else if install_menus {
-        Ok(LaunchCommand::InstallServiceMenus)
-    } else if is_overlay {
-        if paths.is_empty() {
-            return Err("overlay mode requires at least one file path".to_string());
-        }
-        Ok(LaunchCommand::Overlay {
-            category: category.unwrap_or(WheelCategory::Conversion),
-            paths,
-        })
-    } else {
-        Ok(LaunchCommand::Standard { paths })
-    }
-}
-
-/// Build and wire the full Entropy application, returning the `adw::Application`.
 pub fn build_app() -> adw::Application {
     let app = adw::Application::builder()
         .application_id("io.entropy.Entropy")
@@ -387,11 +282,7 @@ pub fn build_app() -> adw::Application {
                 }
             }
         });
-        #[cfg(windows)]
-        {
-            crate::file_actions::cancel_bluetooth_send();
-            crate::file_actions::release_share_staging();
-        }
+        entropy_desktop::share::shutdown();
     });
 
     app
@@ -470,7 +361,7 @@ fn on_command_line(
             glib::ExitCode::SUCCESS
         }
         LaunchCommand::InstallServiceMenus => {
-            match crate::platform::install_desktop_service_menus() {
+            match entropy_desktop::platform::install_desktop_service_menus() {
                 Ok(path) => {
                     let target = if cfg!(windows) {
                         "Explorer context menu"
@@ -518,54 +409,6 @@ fn on_command_line(
 /// overlay is shown.
 #[cfg(windows)]
 const EXPLORER_COALESCE_WINDOW: Duration = Duration::from_millis(250);
-
-/// Overlay request accumulated from one or more Explorer per-item launches.
-#[cfg(any(windows, test))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PendingOverlay {
-    category: WheelCategory,
-    paths: Vec<PathBuf>,
-}
-
-/// Pure merge buffer: same-category requests are unioned (deduplicated, order
-/// preserved, bounded by `MAX_DROPPED_PATHS`); a different category flushes
-/// the buffered request so it is never mixed with the new one.
-#[cfg(any(windows, test))]
-#[derive(Debug, Default)]
-struct OverlayCoalescer {
-    pending: Option<PendingOverlay>,
-}
-
-#[cfg(any(windows, test))]
-impl OverlayCoalescer {
-    /// Buffer `paths`; returns the previously buffered request when its
-    /// category differs from `category`.
-    fn push(&mut self, category: WheelCategory, paths: Vec<PathBuf>) -> Option<PendingOverlay> {
-        use crate::desktop_trigger::paths::MAX_DROPPED_PATHS;
-
-        let flushed = match &self.pending {
-            Some(pending) if pending.category != category => self.pending.take(),
-            _ => None,
-        };
-        let pending = self.pending.get_or_insert_with(|| PendingOverlay {
-            category,
-            paths: Vec::new(),
-        });
-        for path in paths {
-            if pending.paths.len() >= MAX_DROPPED_PATHS {
-                break;
-            }
-            if !pending.paths.contains(&path) {
-                pending.paths.push(path);
-            }
-        }
-        flushed
-    }
-
-    fn take(&mut self) -> Option<PendingOverlay> {
-        self.pending.take()
-    }
-}
 
 #[cfg(windows)]
 #[derive(Default)]
@@ -650,7 +493,7 @@ fn ensure_daemon_running(app: &adw::Application) {
         let hold_guard = app.hold();
         let config_store = Rc::new(ConfigStore::default_location());
         let mut initial_settings = config_store.load().unwrap_or_default();
-        initial_settings.autostart_enabled = crate::platform::autostart_is_enabled();
+        initial_settings.autostart_enabled = entropy_desktop::platform::autostart_is_enabled();
         crate::tray::set_triggers_paused(initial_settings.triggers_paused);
         let settings = Rc::new(RefCell::new(initial_settings));
 
@@ -660,7 +503,7 @@ fn ensure_daemon_running(app: &adw::Application) {
         // integration pointing at the installed launcher, so right-click works
         // for every account without a per-user installer.
         if packaged_launch()
-            && let Err(error) = crate::platform::install_desktop_service_menus()
+            && let Err(error) = entropy_desktop::platform::install_desktop_service_menus()
         {
             eprintln!("File manager integration unavailable: {error}");
         }
@@ -1039,7 +882,9 @@ fn present_standalone_settings(app: &adw::Application, current: Settings, store:
             return;
         }
         apply_theme(&new_settings);
-        if let Err(error) = crate::platform::set_autostart_enabled(new_settings.autostart_enabled) {
+        if let Err(error) =
+            entropy_desktop::platform::set_autostart_enabled(new_settings.autostart_enabled)
+        {
             report_error(format!("Could not update autostart: {error}"));
         }
         update_daemon_settings(&new_settings);
@@ -1882,24 +1727,16 @@ static FILE_ACTION_QUEUE: std::sync::LazyLock<mpsc::SyncSender<FileActionTask>> 
             .name("entropy-file-action-worker".to_string())
             .spawn(move || {
                 while let Ok(task) = rx.recv() {
-                    let result =
-                        perform_file_action(task.action, &task.paths, &task.output_directory);
+                    let result = entropy_desktop::file_ops::perform_file_action(
+                        task.action,
+                        &task.paths,
+                        &task.output_directory,
+                    );
                     let _ = task.sender.send(result);
                 }
             });
         tx
     });
-
-const MAX_FILE_ACTION_ENTRIES: u64 = 100_000;
-const MAX_FILE_ACTION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-const MAX_FILE_ACTION_DEPTH: usize = 64;
-static COPY_STAGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Debug, Default)]
-struct CopyBudget {
-    entries: u64,
-    bytes: u64,
-}
 
 pub(crate) fn execute_file_action(
     action: FileManagementAction,
@@ -1951,7 +1788,7 @@ pub(crate) fn execute_file_action(
     }
     let desktop_result = match action {
         FileManagementAction::Float => Some(crate::floating_shelf::show(paths)),
-        FileManagementAction::Terminal => Some(crate::file_actions::terminal(paths)),
+        FileManagementAction::Terminal => Some(entropy_desktop::terminal::open(paths)),
         FileManagementAction::Copy => Some(crate::file_actions::copy(paths)),
         _ => None,
     };
@@ -2104,345 +1941,6 @@ fn enqueue_file_action(
     true
 }
 
-fn perform_file_action(
-    action: FileManagementAction,
-    paths: &[PathBuf],
-    output_directory: impl AsRef<Path>,
-) -> Result<String, String> {
-    let output_directory = output_directory.as_ref();
-    if paths.is_empty() {
-        return Err("No files were supplied".to_owned());
-    }
-    for path in paths {
-        validate_file_action_source(path)?;
-    }
-
-    let output = if output_directory.as_os_str().is_empty() {
-        None
-    } else {
-        let output = output_directory.to_path_buf();
-        let metadata = std::fs::symlink_metadata(&output)
-            .map_err(|error| format!("Output directory is unavailable: {error}"))?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err("Output directory must be a real local directory".to_owned());
-        }
-        Some(output)
-    };
-
-    let mut completed = 0_usize;
-    for source in paths {
-        match action {
-            FileManagementAction::Duplicate => {
-                let parent = source
-                    .parent()
-                    .ok_or_else(|| "Source has no parent directory".to_owned())?;
-                copy_with_unique_name(source, parent, true)
-                    .map_err(|error| format!("Could not duplicate an item: {error}"))?;
-                completed += 1;
-            }
-            FileManagementAction::Copy => {
-                let destination = output
-                    .as_deref()
-                    .or_else(|| source.parent())
-                    .ok_or_else(|| "Source has no destination directory".to_owned())?;
-                copy_with_unique_name(source, destination, false)
-                    .map_err(|error| format!("Could not copy an item: {error}"))?;
-                completed += 1;
-            }
-            FileManagementAction::Move => {
-                let destination = output
-                    .as_deref()
-                    .or_else(|| source.parent())
-                    .ok_or_else(|| "Source has no destination directory".to_owned())?;
-                if source.parent() == Some(destination) {
-                    continue;
-                }
-                move_with_unique_name(source, destination)
-                    .map_err(|error| format!("Could not move an item: {error}"))?;
-                completed += 1;
-            }
-            _ => unreachable!("file action filtered before worker dispatch"),
-        }
-    }
-
-    let verb = match action {
-        FileManagementAction::Duplicate => "Duplicated",
-        FileManagementAction::Copy => "Copied",
-        FileManagementAction::Move => "Moved",
-        _ => unreachable!("file action filtered before worker dispatch"),
-    };
-    Ok(format!("{verb} {completed} item(s)"))
-}
-
-fn validate_file_action_source(path: &Path) -> Result<(), String> {
-    let metadata = std::fs::symlink_metadata(path)
-        .map_err(|error| format!("Source is unavailable: {error}"))?;
-    let file_type = metadata.file_type();
-    if file_type.is_symlink() || (!file_type.is_file() && !file_type.is_dir()) {
-        return Err("Source must be a regular file or directory".to_owned());
-    }
-    Ok(())
-}
-
-fn copy_with_unique_name(
-    source: &Path,
-    destination: &Path,
-    duplicate: bool,
-) -> io::Result<PathBuf> {
-    for index in 0..10_000_u32 {
-        let candidate = unique_destination(source, destination, duplicate, index)?;
-        let mut budget = CopyBudget::default();
-        match copy_entry_new(source, &candidate, 0, &mut budget) {
-            Ok(()) => return Ok(candidate),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "no collision-free output name is available",
-    ))
-}
-
-fn unique_destination(
-    source: &Path,
-    destination: &Path,
-    duplicate: bool,
-    index: u32,
-) -> io::Result<PathBuf> {
-    let file_name = source
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source has no file name"))?;
-    if !duplicate && index == 0 && destination.join(file_name) != source {
-        return Ok(destination.join(file_name));
-    }
-
-    let stem = source.file_stem().unwrap_or(file_name);
-    let mut name = stem.to_os_string();
-    if duplicate {
-        // `<original>_duplicated`, then `<original>_duplicated (2)` …
-        name.push("_duplicated");
-        if index > 0 {
-            name.push(format!(" ({})", index + 1));
-        }
-    } else {
-        let suffix = if destination.join(file_name) == source {
-            index + 1
-        } else {
-            index
-        };
-        name.push(format!(" ({suffix})"));
-    }
-    if let Some(extension) = source.extension() {
-        name.push(".");
-        name.push(extension);
-    }
-    Ok(destination.join(name))
-}
-
-fn copy_entry_new(
-    source: &Path,
-    destination: &Path,
-    depth: usize,
-    budget: &mut CopyBudget,
-) -> io::Result<()> {
-    if depth > MAX_FILE_ACTION_DEPTH {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "directory nesting exceeds the safety bound",
-        ));
-    }
-    budget.entries = budget.entries.saturating_add(1);
-    if budget.entries > MAX_FILE_ACTION_ENTRIES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "directory entry count exceeds the safety bound",
-        ));
-    }
-
-    let metadata = std::fs::symlink_metadata(source)?;
-    let file_type = metadata.file_type();
-    if file_type.is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "symbolic links are not copied",
-        ));
-    }
-    if file_type.is_file() {
-        budget.bytes = budget.bytes.saturating_add(metadata.len());
-        if budget.bytes > MAX_FILE_ACTION_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "copy size exceeds the safety bound",
-            ));
-        }
-        #[cfg(unix)]
-        let mut input = {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(source)?
-        };
-        // Opened with FILE_FLAG_OPEN_REPARSE_POINT; links and junctions are rejected.
-        #[cfg(windows)]
-        let mut input = entropy_engine::secure_fs::open_regular(source)?;
-        let (staging, mut output) = create_staging_file(destination)?;
-        let result = (|| {
-            let copied = io::copy(
-                &mut std::io::Read::by_ref(&mut input).take(metadata.len().saturating_add(1)),
-                &mut output,
-            )?;
-            if copied != metadata.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "source changed while it was copied",
-                ));
-            }
-            output.flush()?;
-            output.sync_all()?;
-            drop(output);
-            rename_noreplace(&staging, destination)?;
-            std::fs::set_permissions(destination, metadata.permissions())?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&staging);
-        }
-        return result;
-    }
-    if !file_type.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unsupported filesystem entry",
-        ));
-    }
-
-    let staging = create_staging_directory(destination)?;
-    let copy_result = (|| {
-        for entry in std::fs::read_dir(source)? {
-            let entry = entry?;
-            copy_entry_new(
-                &entry.path(),
-                &staging.join(entry.file_name()),
-                depth + 1,
-                budget,
-            )?;
-        }
-        rename_noreplace(&staging, destination)?;
-        std::fs::set_permissions(destination, metadata.permissions())?;
-        Ok(())
-    })();
-    if copy_result.is_err() {
-        let _ = std::fs::remove_dir_all(&staging);
-    }
-    copy_result
-}
-
-fn staging_path(destination: &Path) -> io::Result<PathBuf> {
-    let parent = destination
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "destination has no parent"))?;
-    let sequence = COPY_STAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    Ok(parent.join(format!(".entropy-stage-{}-{sequence}", std::process::id())))
-}
-
-fn create_staging_file(destination: &Path) -> io::Result<(PathBuf, std::fs::File)> {
-    for _ in 0..100 {
-        let staging = staging_path(destination)?;
-        #[cfg(unix)]
-        let created = {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&staging)
-        };
-        // create_new through a link-free ancestor chain.
-        #[cfg(windows)]
-        let created = entropy_engine::secure_fs::create_regular(&staging);
-        match created {
-            Ok(file) => return Ok((staging, file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate a private staging file",
-    ))
-}
-
-fn create_staging_directory(destination: &Path) -> io::Result<PathBuf> {
-    for _ in 0..100 {
-        let staging = staging_path(destination)?;
-        #[cfg_attr(windows, allow(unused_mut))]
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
-        }
-        #[cfg(windows)]
-        entropy_engine::secure_fs::verify_parent(&staging)?;
-        match builder.create(&staging) {
-            Ok(()) => return Ok(staging),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate a private staging directory",
-    ))
-}
-
-fn move_with_unique_name(source: &Path, destination: &Path) -> io::Result<PathBuf> {
-    for index in 0..10_000_u32 {
-        let candidate = unique_destination(source, destination, false, index)?;
-        match rename_noreplace(source, &candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "no collision-free output name is available",
-    ))
-}
-
-#[cfg(unix)]
-fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt as _;
-    let source = CString::new(source.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "source contains NUL"))?;
-    let destination = CString::new(destination.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "destination contains NUL"))?;
-    let result = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            destination.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-/// `MoveFileExW` without replace-existing, after rejecting linked ancestors.
-#[cfg(windows)]
-fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
-    entropy_engine::secure_fs::rename_noreplace(source, destination)
-}
-
 /// True when running from an installed package, whose launcher path is stable
 /// enough to register with the file manager.
 #[cfg(unix)]
@@ -2514,37 +2012,7 @@ fn dispatch_move_with_picker(
 }
 
 pub(crate) fn engine_install_root() -> Result<PathBuf, String> {
-    if let Some(configured) = std::env::var_os("ENTROPY_INSTALL_ROOT") {
-        let root = PathBuf::from(configured);
-        if !root.is_absolute() {
-            return Err("ENTROPY_INSTALL_ROOT must be an absolute path".to_string());
-        }
-        return Ok(root);
-    }
-
-    let mut candidates = Vec::new();
-    if let Some(appdir) = std::env::var_os("APPDIR") {
-        candidates.push(PathBuf::from(appdir).join("usr"));
-    }
-    if let Ok(executable) = std::env::current_exe()
-        && let Some(directory) = executable.parent()
-    {
-        candidates.push(directory.to_path_buf());
-        if let Some(prefix) = directory.parent() {
-            candidates.push(prefix.to_path_buf());
-        }
-    }
-    #[cfg(unix)]
-    candidates.push(PathBuf::from("/usr/lib/entropy"));
-
-    candidates
-        .into_iter()
-        .find(|candidate| {
-            candidate
-                .join("share/entropy/engine-manifest.json")
-                .is_file()
-        })
-        .ok_or_else(|| "verified engine manifest was not found beside the application".to_string())
+    entropy_desktop::engine::install_root()
 }
 
 // ── Theme application ──────────────────────────────────────
@@ -2841,263 +2309,5 @@ mod tests {
         assert_eq!(detected.len(), 1);
         assert_eq!(detected[0].kind, entropy_core::detection::FileKind::Image);
         assert_eq!(detected[0].path, unicode_file);
-    }
-    #[test]
-    fn test_execute_file_action_duplicate() {
-        let dir = tempdir().unwrap();
-        let src = dir.path().join("document.txt");
-        std::fs::write(&src, b"Entropy Duplicate Test").unwrap();
-
-        perform_file_action(
-            FileManagementAction::Duplicate,
-            std::slice::from_ref(&src),
-            "",
-        )
-        .unwrap();
-
-        let dup = dir.path().join("document_duplicated.txt");
-        assert!(
-            dup.is_file(),
-            "duplicate file must be created beside original"
-        );
-        assert_eq!(std::fs::read(&dup).unwrap(), b"Entropy Duplicate Test");
-        assert_eq!(std::fs::read(&src).unwrap(), b"Entropy Duplicate Test");
-    }
-
-    #[test]
-    fn test_execute_file_action_copy_and_move() {
-        let dir = tempdir().unwrap();
-        let out_dir = dir.path().join("output");
-        std::fs::create_dir_all(&out_dir).unwrap();
-
-        let src_copy = dir.path().join("to_copy.txt");
-        std::fs::write(&src_copy, b"copy test").unwrap();
-
-        let src_move = dir.path().join("to_move.txt");
-        std::fs::write(&src_move, b"move test").unwrap();
-
-        let output_directory = out_dir.display().to_string();
-        perform_file_action(
-            FileManagementAction::Copy,
-            std::slice::from_ref(&src_copy),
-            &output_directory,
-        )
-        .unwrap();
-        assert!(src_copy.is_file(), "source must remain after copy");
-        assert!(
-            out_dir.join("to_copy.txt").is_file(),
-            "copied file must exist in out_dir"
-        );
-
-        // Test Move
-        perform_file_action(
-            FileManagementAction::Move,
-            std::slice::from_ref(&src_move),
-            &output_directory,
-        )
-        .unwrap();
-        assert!(!src_move.exists(), "source must not exist after move");
-        assert!(
-            out_dir.join("to_move.txt").is_file(),
-            "moved file must exist in out_dir"
-        );
-    }
-
-    #[test]
-    fn file_copy_auto_renames_without_overwriting() {
-        let dir = tempdir().unwrap();
-        let source_dir = dir.path().join("source");
-        let output_dir = dir.path().join("output");
-        std::fs::create_dir_all(&source_dir).unwrap();
-        std::fs::create_dir_all(&output_dir).unwrap();
-        let source = source_dir.join("item.txt");
-        let existing = output_dir.join("item.txt");
-        std::fs::write(&source, b"new").unwrap();
-        std::fs::write(&existing, b"original").unwrap();
-
-        perform_file_action(
-            FileManagementAction::Copy,
-            std::slice::from_ref(&source),
-            output_dir.display().to_string(),
-        )
-        .unwrap();
-
-        assert_eq!(std::fs::read(existing).unwrap(), b"original");
-        assert_eq!(
-            std::fs::read(output_dir.join("item (1).txt")).unwrap(),
-            b"new"
-        );
-        assert_eq!(std::fs::read(source).unwrap(), b"new");
-    }
-    #[test]
-    fn test_parse_launch_command() {
-        let cmd = parse_launch_command(&["entropy".to_string()]);
-        assert_eq!(cmd, Ok(LaunchCommand::Standard { paths: vec![] }));
-
-        let cmd2 = parse_launch_command(&[
-            "entropy".to_string(),
-            "/path/to/1.png".to_string(),
-            "/path/to/2.pdf".to_string(),
-        ]);
-        assert_eq!(
-            cmd2,
-            Ok(LaunchCommand::Standard {
-                paths: vec![
-                    PathBuf::from("/path/to/1.png"),
-                    PathBuf::from("/path/to/2.pdf")
-                ]
-            })
-        );
-
-        let cmd3 = parse_launch_command(&[
-            "entropy".to_string(),
-            "--overlay".to_string(),
-            "--wheel".to_string(),
-            "tools".to_string(),
-            "/path/to/3.jpg".to_string(),
-        ]);
-        assert_eq!(
-            cmd3,
-            Ok(LaunchCommand::Overlay {
-                category: WheelCategory::ProcessingTools,
-                paths: vec![PathBuf::from("/path/to/3.jpg")]
-            })
-        );
-
-        let cmd4 = parse_launch_command(&[
-            "entropy".to_string(),
-            "--overlay".to_string(),
-            "--wheel=actions".to_string(),
-            "/path/to/4.txt".to_string(),
-        ]);
-        assert_eq!(
-            cmd4,
-            Ok(LaunchCommand::Overlay {
-                category: WheelCategory::FileActions,
-                paths: vec![PathBuf::from("/path/to/4.txt")]
-            })
-        );
-
-        let cmd5 =
-            parse_launch_command(&["entropy".to_string(), "--install-service-menus".to_string()]);
-        assert_eq!(cmd5, Ok(LaunchCommand::InstallServiceMenus));
-
-        let cmd6 = parse_launch_command(&["entropy".to_string(), "--settings".to_string()]);
-        assert_eq!(cmd6, Ok(LaunchCommand::Settings));
-    }
-
-    #[test]
-    fn test_parse_launch_command_overlay_with_dash_dash() {
-        let cmd = parse_launch_command(&[
-            "entropy".to_string(),
-            "--overlay".to_string(),
-            "--wheel".to_string(),
-            "conversion".to_string(),
-            "--".to_string(),
-            "/path/to/doc.pdf".to_string(),
-        ]);
-        assert_eq!(
-            cmd,
-            Ok(LaunchCommand::Overlay {
-                category: WheelCategory::Conversion,
-                paths: vec![PathBuf::from("/path/to/doc.pdf")]
-            })
-        );
-
-        let cmd2 = parse_launch_command(&[
-            "entropy".to_string(),
-            "--overlay".to_string(),
-            "--wheel".to_string(),
-            "tools".to_string(),
-            "--".to_string(),
-            "/path/to/video.mp4".to_string(),
-        ]);
-        assert_eq!(
-            cmd2,
-            Ok(LaunchCommand::Overlay {
-                category: WheelCategory::ProcessingTools,
-                paths: vec![PathBuf::from("/path/to/video.mp4")]
-            })
-        );
-
-        let cmd3 = parse_launch_command(&[
-            "entropy".to_string(),
-            "--overlay".to_string(),
-            "--wheel".to_string(),
-            "actions".to_string(),
-            "--".to_string(),
-            "/path/to/archive.zip".to_string(),
-        ]);
-        assert_eq!(
-            cmd3,
-            Ok(LaunchCommand::Overlay {
-                category: WheelCategory::FileActions,
-                paths: vec![PathBuf::from("/path/to/archive.zip")]
-            })
-        );
-    }
-
-    #[test]
-    fn test_parse_launch_command_rejections() {
-        // Empty paths with --overlay
-        assert!(parse_launch_command(&["entropy".to_string(), "--overlay".to_string()]).is_err());
-        assert!(
-            parse_launch_command(&[
-                "entropy".to_string(),
-                "--overlay".to_string(),
-                "--wheel".to_string(),
-                "conversion".to_string(),
-            ])
-            .is_err()
-        );
-        assert!(
-            parse_launch_command(&[
-                "entropy".to_string(),
-                "--overlay".to_string(),
-                "--wheel".to_string(),
-                "tools".to_string(),
-                "--".to_string(),
-            ])
-            .is_err()
-        );
-
-        // Invalid wheel category
-        assert!(
-            parse_launch_command(&[
-                "entropy".to_string(),
-                "--overlay".to_string(),
-                "--wheel".to_string(),
-                "bogus".to_string(),
-                "/path/to/file.png".to_string(),
-            ])
-            .is_err()
-        );
-        assert!(
-            parse_launch_command(&[
-                "entropy".to_string(),
-                "--overlay".to_string(),
-                "--wheel=invalid".to_string(),
-                "/path/to/file.png".to_string(),
-            ])
-            .is_err()
-        );
-
-        // Missing argument for --wheel
-        assert!(
-            parse_launch_command(&[
-                "entropy".to_string(),
-                "--overlay".to_string(),
-                "--wheel".to_string(),
-            ])
-            .is_err()
-        );
-        assert!(
-            parse_launch_command(&[
-                "entropy".to_string(),
-                "--settings".to_string(),
-                "/path/to/file.png".to_string(),
-            ])
-            .is_err()
-        );
     }
 }

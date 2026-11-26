@@ -1,0 +1,125 @@
+/* Image-editor layout; all paint values live in the shared tokens stylesheet. */
+.ie-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-4);
+  height: 100%;
+  padding: var(--s-6);
+  overflow-y: auto;
+}
+
+.ie-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: var(--ie-stage-min);
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--wash);
+}
+
+.ie-canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+}
+
+.ie-info {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.ie-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: center;
+  gap: var(--s-3);
+}
+
+.ie-controls .field {
+  flex: 0 1 var(--ie-control-width);
+}
+
+.ie-controls .field:has(select) {
+  flex-basis: var(--ie-select-width);
+}
+
+/* Rotate has only the two turn buttons: no field labels to align to. */
+.ie-controls.ie-turns {
+  align-items: center;
+}
+
+.ie-icon,
+.ie-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--s-10);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-pill);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+
+.ie-icon {
+  width: var(--s-10);
+  padding: 0;
+}
+
+.ie-chip {
+  padding: 0 var(--s-4);
+}
+
+.ie-glyph {
+  display: inline-block;
+  width: var(--s-5);
+  height: var(--s-5);
+  background: currentColor;
+  mask-size: contain;
+  mask-repeat: no-repeat;
+  mask-position: center;
+}
+
+.ie-icon:hover:not(:disabled),
+.ie-chip:hover:not(:disabled) {
+  background: var(--wash);
+}
+
+.ie-icon[aria-pressed="true"] {
+  border-color: transparent;
+  background: var(--blue);
+  color: var(--on-blue);
+}
+
+.ie-icon:disabled,
+.ie-chip:disabled {
+  opacity: var(--ie-disabled-opacity);
+  cursor: default;
+}
+
+.ie-error {
+  margin: 0;
+  color: var(--error);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
+.ie-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--s-3);
+}

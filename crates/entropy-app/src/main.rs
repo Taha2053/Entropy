@@ -9,14 +9,11 @@ mod file_actions;
 mod floating_shelf;
 mod image_editor;
 mod metadata_editor;
-#[cfg(any(windows, test))]
-mod obex;
 mod operation_dialog;
 mod overlay;
 mod pdf_organizer;
 mod platform;
-mod processing;
-mod selection;
+pub use entropy_desktop::{processing, selection};
 mod settings;
 mod sound;
 mod tray;

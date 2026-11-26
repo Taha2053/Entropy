@@ -1,0 +1,46 @@
+[package]
+name = "entropy-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Frontend-independent desktop integration: triggers, detection, and processing"
+
+[dependencies]
+async-trait.workspace = true
+entropy-core = { path = "../entropy-core" }
+entropy-engine = { path = "../entropy-engine" }
+libc.workspace = true
+serde.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+x11rb = { workspace = true, features = ["res"] }
+zbus.workspace = true
+zruntime.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-collections = "=0.3.2"
+windows = { version = "=0.62.2", features = [
+  "Win32_Foundation",
+  "Win32_System_Registry",
+  "Win32_System_Com",
+  "Win32_System_Variant",
+  "Win32_UI_Accessibility",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+  "ApplicationModel_DataTransfer",
+  "Devices_Bluetooth",
+  "Devices_Bluetooth_Rfcomm",
+  "Devices_Enumeration",
+  "Foundation",
+  "Foundation_Collections",
+  "Networking",
+  "Networking_Sockets",
+  "Storage",
+  "Storage_Streams",
+] }

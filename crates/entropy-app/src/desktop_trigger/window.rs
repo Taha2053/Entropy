@@ -184,7 +184,7 @@ mod unix_impl {
             Point::new(anchor.0, anchor.1),
             logical_size,
             center,
-            window.as_ref().scale_factor(),
+            f64::from(window.as_ref().scale_factor()),
         )
     }
 
@@ -198,7 +198,7 @@ mod unix_impl {
         root_to_widget_local(
             Point::new(point.0, point.1),
             Point::new(origin.0, origin.1),
-            window.as_ref().scale_factor(),
+            f64::from(window.as_ref().scale_factor()),
             widget_offset,
         )
     }

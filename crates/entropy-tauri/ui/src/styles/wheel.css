@@ -1,0 +1,53 @@
+/* Wheel window: transparent, frameless. Presentation only; values come from tokens.css. */
+@import "tailwindcss";
+@import "./tokens.css";
+@import "./glass.css";
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background: transparent;
+  overflow: hidden;
+}
+
+body {
+  font-family: var(--font-body);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.wheel-root {
+  position: relative;
+  background: transparent;
+}
+
+.wheel-pills {
+  position: absolute;
+  top: var(--s-2);
+  left: var(--seg-pad);
+  right: var(--seg-pad);
+}
+
+
+.wheel-stage {
+  position: absolute;
+}
+
+.wheel-badge {
+  position: absolute;
+  bottom: var(--s-3);
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: 80%;
+  padding: var(--s-1) var(--s-3);
+  border-radius: var(--r-pill);
+  background: var(--desk-toast);
+  color: var(--desk-ink);
+  font: var(--weight-medium) var(--text-xs) var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

@@ -1,0 +1,75 @@
+/** Map core symbolic icon names to the website's glass icon set. */
+const FORMAT_ICONS: Record<string, string> = {
+  webp: "image",
+  png: "image",
+  jpeg: "image",
+  heic: "image",
+  avif: "image",
+  tiff: "image",
+  bmp: "image",
+  pdf: "book",
+  mp4: "video",
+  mov: "video",
+  mkv: "video",
+  webm: "video",
+  avi: "video",
+  wmv: "video",
+  gif: "video",
+  mp3: "audio",
+  flac: "audio",
+  wav: "audio",
+  ogg: "audio",
+  opus: "audio",
+  m4a: "audio",
+  aiff: "audio",
+  wma: "audio",
+  docx: "docx",
+  pages: "pages",
+  pptx: "slides",
+  xlsx: "sheet",
+  ods: "sheet",
+  csv: "sheet",
+  tsv: "sheet",
+  epub: "book",
+  txt: "txt",
+  md: "txt",
+  html: "code",
+  srt: "subtitles",
+  vtt: "subtitles",
+  zip: "archive",
+  tar: "archive",
+  targz: "archive",
+};
+
+const NAMED_ICONS: Record<string, string> = {
+  "entropy-convert-symbolic": "convert",
+  "entropy-compress-symbolic": "compress",
+  "entropy-resize-symbolic": "layers",
+  "entropy-crop-symbolic": "crop",
+  "entropy-rotate-symbolic": "convert",
+  "entropy-metadata-symbolic": "tag",
+  "entropy-rename-symbolic": "pencil",
+  "entropy-mute-symbolic": "audio",
+  "entropy-trim-symbolic": "marker",
+  "entropy-inspect-symbolic": "eye",
+  "entropy-pdf-symbolic": "book",
+  "entropy-archive-symbolic": "archive",
+  "entropy-search-symbolic": "hash",
+  "entropy-share-symbolic": "share",
+  "entropy-share-sheet-symbolic": "share",
+  "entropy-shelf-symbolic": "float",
+  "entropy-terminal-symbolic": "terminal",
+  "entropy-copy-symbolic": "copy",
+  "entropy-move-symbolic": "move",
+  "entropy-duplicate-symbolic": "dup",
+  "entropy-path-symbolic": "link",
+  "entropy-more-symbolic": "layers",
+};
+
+/** Resolve a core icon name to a glass icon key, falling back to a file glyph. */
+export function iconFor(name: string): string {
+  if (NAMED_ICONS[name]) return NAMED_ICONS[name];
+  const match = /^entropy-format-(.+)-symbolic$/.exec(name);
+  if (match && FORMAT_ICONS[match[1]]) return FORMAT_ICONS[match[1]];
+  return "file";
+}

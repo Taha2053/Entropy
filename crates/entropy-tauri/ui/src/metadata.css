@@ -1,0 +1,47 @@
+/* Edit Metadata dialog: layout only; every visual value comes from tokens.css. */
+.metadata-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-4);
+  height: 100%;
+  padding: var(--s-6);
+  overflow-y: auto;
+}
+
+.metadata-head h1 {
+  margin: 0 0 var(--s-2);
+  font-family: var(--font-display);
+  font-size: var(--text-lede);
+  font-weight: var(--weight-regular);
+  letter-spacing: var(--tracking-title);
+  line-height: var(--leading-snug);
+  overflow-wrap: anywhere;
+}
+
+.metadata-head p {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-md);
+  line-height: var(--leading-body);
+}
+
+.metadata-fields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-4);
+}
+
+.metadata-error {
+  margin: 0;
+  color: var(--error);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.metadata-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--s-3);
+  margin-top: auto;
+}

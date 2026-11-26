@@ -29,6 +29,31 @@ pub enum ThemeMode {
     Dark,
 }
 
+/// Bundled typeface for headings. Serialises as the stable alias name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HeadingFont {
+    /// Instrument Serif (default).
+    #[default]
+    Serif,
+    /// Instrument Sans.
+    Sans,
+    /// DM Mono.
+    Mono,
+}
+
+/// Bundled typeface for body text, controls, the selector and the wheel.
+/// Serif is intentionally absent: the wheel, selector and buttons never use it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BodyFont {
+    /// Instrument Sans (default).
+    #[default]
+    Sans,
+    /// DM Mono.
+    Mono,
+}
+
 /// Wheel activation style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -157,6 +182,8 @@ pub struct Settings {
     pub theme: ThemeMode,
     pub accent_color: HexColor,
     pub text_color: HexColor,
+    pub heading_font: HeadingFont,
+    pub body_font: BodyFont,
 
     // -- Wheel --
     pub wheel_mode: WheelMode,
@@ -226,6 +253,8 @@ impl Default for Settings {
                 g: 0x1A,
                 b: 0x23,
             },
+            heading_font: HeadingFont::Serif,
+            body_font: BodyFont::Sans,
             wheel_mode: WheelMode::Hold,
             conversion_modifier: ModifierKey::Shift,
             tools_modifier: ModifierKey::Control,
@@ -1318,5 +1347,17 @@ concurrency = 2
             |error| matches!(error, ValidationError::WheelOpacityOutOfRange { value } if value.is_nan())
         ));
         assert!(errors.contains(&ValidationError::HoldDelayOutOfRange { value: 1_001 }));
+    }
+
+    #[test]
+    fn fonts_default_when_absent_and_round_trip() {
+        let old: Settings = toml::from_str("theme = \"dark\"\n").unwrap();
+        assert_eq!(old.heading_font, HeadingFont::Serif);
+        assert_eq!(old.body_font, BodyFont::Sans);
+        let custom: Settings =
+            toml::from_str("heading_font = \"mono\"\nbody_font = \"mono\"\n").unwrap();
+        assert_eq!(custom.heading_font, HeadingFont::Mono);
+        assert_eq!(custom.body_font, BodyFont::Mono);
+        assert!(toml::from_str::<Settings>("body_font = \"serif\"\n").is_err());
     }
 }
