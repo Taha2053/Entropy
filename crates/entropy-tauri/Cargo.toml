@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]
+frame-diagnostics = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

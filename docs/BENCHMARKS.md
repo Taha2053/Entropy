@@ -267,8 +267,8 @@ Settings WebView. This identifies the current cost, not an irreducible minimum.
 PSS still exceeds GTK by about 2.1× in the paired short samples, so the memory
 gate remains unmet even after discounting shared pages. One-second CPU samples
 and single startup runs cannot establish improvements or release acceptance.
-Hold latency, idle RAF scheduling, visual approval and native Windows runtime
-remain separate open gates. The temporary attribution script was removed.
+Hold latency, visual approval and native Windows runtime remain separate open
+gates. The later visible-rAF evidence is below. The temporary attribution script was removed.
 
 ### Shared animation-clock lifecycle
 
@@ -280,4 +280,47 @@ cap. The clock does not enqueue another frame if its final control unregisters
 inside a step. No spring coefficients or visual tokens are changed.
 
 These are scheduler contract tests, not browser-frame tracing, FPS measurements
-or visual acceptance. Actual WebKit idle-frame proof remains an open gate.
+or visual acceptance. The later native probe separately checks visible WebKit rAF activity.
+
+### Opt-in visible WebView frame counters
+
+Build the native app with `--features custom-protocol,frame-diagnostics`, then
+run `scripts/smoke-tauri-frames.py` through `with-private-display.py` with the
+same binary, xdotool and window-manager arguments as the wheel probe.
+The probe selects a real PNG in Dolphin, holds the wheel visible, waits for
+settled counters, moves between WebP and JPG, waits for callbacks to resume and settle,
+then releases and independently decodes the conversion output.
+
+Both the feature and `ENTROPY_FRAME_TRACE` are required. Normal builds keep
+their existing listen-only capabilities and have no instrumentation or timer.
+Only the local wheel in the diagnostic instance gains event emission; payloads
+are bounded to 256 bytes and the exclusively created private output to twelve
+numeric samples. The JavaScript wrapper counts real requests/callbacks/cancels,
+changes no UI/selection state and restores the original functions on completion
+or after thirty seconds. Native visibility and document visibility must agree.
+
+This instrumentation measures rAF activity, not screenshots, paint timing,
+GPU utilization, FPS or the CPU cost of a normal uninstrumented build.
+
+### Observed visible-WebKit rest/wake result
+
+The opt-in native probe passed on a private display with the real wheel held
+visible throughout both idle periods. Native and document visibility agreed;
+real pointer movement changed targets between the periods.
+
+| Counter | Before input, 1000–2006 ms | After input, 2510–3518 ms |
+|---|---:|---:|
+| Requests at every sample | 23 | 55 |
+| Fired callbacks at every sample | 23 | 55 |
+| Pending frames at every sample | 0 | 0 |
+| Complete visible samples | 3 | 3 |
+
+Requests and callbacks remained unchanged across each roughly one-second idle
+span, increased after real input and settled again. Releasing the modifier
+produced a JPEG independently decoded at 64×64; the PNG source hash was unchanged.
+This is actual visible-WebKit rAF evidence, not a hidden-page suspension or mock
+clock result. It does not establish FPS, paint/GPU idleness or hold latency.
+
+Default-feature check, diagnostics-feature warnings-denied Linux and Windows
+GNU-target Clippy and the exclusive-output preservation test passed. Windows
+compilation is not native Windows runtime acceptance.

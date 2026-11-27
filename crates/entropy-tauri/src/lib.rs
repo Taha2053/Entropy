@@ -5,6 +5,8 @@ mod actions;
 mod commands;
 mod cursor;
 mod floating_shelf;
+#[cfg(feature = "frame-diagnostics")]
+mod frame_diagnostics;
 mod history;
 mod image_editor;
 mod instance;
@@ -88,6 +90,8 @@ pub fn run() {
         .manage(history::HistoryState::default())
         .manage(shortcuts::ShortcutState::default())
         .setup(move |app| {
+            #[cfg(feature = "frame-diagnostics")]
+            frame_diagnostics::install(app.handle())?;
             let settings = app.state::<AppState>().settings();
             wheel::create_window(app.handle(), &settings)?;
             install_tray(app)?;

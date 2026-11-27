@@ -470,7 +470,7 @@ pub struct WheelPayload {
 /// Build the single wheel window at startup and keep it hidden.
 pub fn create_window(app: &tauri::AppHandle, settings: &Settings) -> tauri::Result<()> {
     let size = settings.wheel_size;
-    let window = WebviewWindowBuilder::new(app, "wheel", WebviewUrl::App("wheel.html".into()))
+    let builder = WebviewWindowBuilder::new(app, "wheel", WebviewUrl::App("wheel.html".into()))
         .title("Entropy Wheel")
         .inner_size(f64::from(size), f64::from(size) + WHEEL_EXTRA_HEIGHT)
         .resizable(false)
@@ -493,8 +493,14 @@ pub fn create_window(app: &tauri::AppHandle, settings: &Settings) -> tauri::Resu
                     .frontend_ready = false;
                 dismiss(window.app_handle());
             }
-        })
-        .build()?;
+        });
+    #[cfg(feature = "frame-diagnostics")]
+    let builder = if crate::frame_diagnostics::enabled() {
+        builder.initialization_script(crate::frame_diagnostics::SCRIPT)
+    } else {
+        builder
+    };
+    let window = builder.build()?;
     #[cfg(target_os = "linux")]
     {
         use gtk::prelude::WidgetExt as _;
