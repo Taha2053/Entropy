@@ -36,6 +36,10 @@ def main() -> int:
     parser.add_argument("--image-editor", action="store_true", help="Exercise only native single-image Crop, Resize and Rotate after initial conversion")
     parser.add_argument("--convert-kinds", action="store_true", help="Exercise only the 10 homogeneous native Convert routes (video, audio, image, PDF, document, spreadsheet, subtitle, archive) after initial conversion; NOT complete conversion acceptance (mixed is a known defect)")
     parser.add_argument("--convert-mixed", action="store_true", help="Separate diagnostic: native mixed PNG+PDF -> JPG Convert selection; known defect, expected to fail")
+    parser.add_argument("--convert-images", action="store_true", help="Exercise only the native image matrix (PNG to JPG/WebP/HEIC/TIFF/AVIF/BMP/PDF; JPG/WebP/HEIC/TIFF/AVIF/BMP/SVG to PNG) after initial conversion; NOT complete conversion acceptance")
+    parser.add_argument("--convert-office", action="store_true", help="Exercise only the modern native office matrix (PPTX, two-slide PPTX, XLSX, ODS, two-sheet XLSX, DOCX, PDF; 13 routes); NOT complete conversion acceptance: legacy PPT/XLS are excluded and covered by --convert-office-legacy")
+    parser.add_argument("--convert-office-legacy", action="store_true", help="Separate diagnostic: native legacy PPT/XLS conversion routes; known defects, expected to fail")
+    parser.add_argument("--convert-office-routes", help="With --convert-office or --convert-office-legacy, comma-separated route names (e.g. slides-pdf,docx-txt) for a focused rerun; unknown names are an error")
     parser.add_argument("--pdf-organizer", action="store_true", help="Exercise only native PDF organizer actions after initial conversion")
     parser.add_argument("--shelf", action="store_true", help="Exercise only native Float Shelf controls and Copy-only drag after initial conversion")
     parser.add_argument("--category-selection", action="store_true", help="Also exercise the real category selector, rapid category swaps and rapid wedge selection in native hold and XDND sessions")
@@ -44,6 +48,10 @@ def main() -> int:
     notifications.add_argument("--notifications", action="store_true", help="Verify native job notification delivery on the private bus")
     notifications.add_argument("--notifications-disabled", action="store_true", help="Verify disabled job notifications stay silent")
     args = parser.parse_args()
+    if args.convert_office and args.convert_office_legacy:
+        parser.error("--convert-office and --convert-office-legacy are separate runs; pick one")
+    if args.convert_office_routes and not (args.convert_office or args.convert_office_legacy):
+        parser.error("--convert-office-routes requires --convert-office or --convert-office-legacy")
     display = os.environ.get("DISPLAY", "")
     number = display[1:].split(".")[0] if display.startswith(":") else ""
     if not number.isdecimal() or int(number) == 0:
@@ -168,6 +176,16 @@ def main() -> int:
             if args.image_editor:
                 from tauri_image_editor_smoke import check_image_editor
                 check_image_editor(xdo, wait_for, environment, window, wheel, app.pid, temporary)
+                return 0
+            if args.convert_office or args.convert_office_legacy:
+                from tauri_office_conversion_smoke import check_office_conversions
+                routes = [r for r in args.convert_office_routes.split(",") if r] if args.convert_office_routes else None
+                check_office_conversions(xdo, wait_for, environment, window, wheel, app.pid, temporary,
+                                         legacy=args.convert_office_legacy, routes=routes)
+                return 0
+            if args.convert_images:
+                from tauri_conversion_smoke import check_image_conversions
+                check_image_conversions(xdo, wait_for, environment, window, wheel, app.pid, temporary)
                 return 0
             if args.convert_kinds or args.convert_mixed:
                 from tauri_conversion_smoke import check_conversion_kinds, check_mixed_conversion

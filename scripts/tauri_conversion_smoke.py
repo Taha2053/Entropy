@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Real native Convert-wheel checks for every source family, validated independently.
 
-Run only through smoke-tauri-wheel.py --convert-kinds (10 homogeneous routes) or
+Run only through smoke-tauri-wheel.py --convert-kinds (10 homogeneous routes), --convert-images
+(PNG -> 7 targets and 7 real input formats -> PNG) or
 --convert-mixed (separate failing mixed PNG+PDF diagnostic) (private nonzero display, private
 bus, ENTROPY_INSTALL_ROOT pointing at the verified private bundle). Each scenario puts
 one generated fixture (or a mixed pair) in its own directory, navigates real Dolphin
@@ -37,7 +38,7 @@ SOURCE_SRT = [("00:00:01,000", "00:00:02,500", "First cue"), ("00:00:03,000", "0
 ARCHIVE_MEMBERS = {"a.txt": b"alpha\n", "dir/b.bin": bytes(range(256)) * 4}
 
 
-def _run_conversion_scenarios(xdo, wait_for, environment, source_window, wheel, app_pid, scratch, mixed):
+def _run_conversion_scenarios(xdo, wait_for, environment, source_window, wheel, app_pid, scratch, mixed, images=False):
     display = environment.get("DISPLAY", "")
     number = display[1:].split(".")[0] if display.startswith(":") else ""
     if not number.isdecimal() or int(number) == 0:
@@ -273,6 +274,135 @@ def _run_conversion_scenarios(xdo, wait_for, environment, source_window, wheel, 
     def text_source(path):
         path.write_text(SOURCE_TEXT, encoding="utf-8")
 
+    # ----- Image matrix fixtures and decoders (independent of the product) -----
+    decoded_directory = Path(scratch) / "decoded"
+    decoded_directory.mkdir(exist_ok=True)
+    decode_counter = [0]
+
+    def build_small_png(path):
+        image = Image.new("RGB", (32, 24))
+        image.putdata([((x * 7) % 256, (y * 9) % 256, (x * 3 + y * 4) % 256) for y in range(24) for x in range(32)])
+        image.save(path)
+
+    def reference_pixels():
+        with Image.open(small_reference) as image:
+            return image.convert("RGB")
+
+    def heif_brand(path):
+        head = path.read_bytes()[:32]
+        assert head[4:8] == b"ftyp", f"{path.name}: no ISO-BMFF ftyp box"
+        return head[8:12]
+
+    def decode(path):
+        """RGB image decoded by Pillow, or by the private heif-dec for HEIC/AVIF."""
+        if path.suffix in (".heic", ".avif"):
+            brand = heif_brand(path)
+            expected = (b"heic", b"heix", b"mif1", b"hevc") if path.suffix == ".heic" else (b"avif", b"avis", b"mif1")
+            assert brand in expected, (path.name, brand)
+            decode_counter[0] += 1
+            target = decoded_directory / f"decoded-{decode_counter[0]}.png"
+            tool("heif-dec", path, target)
+            with Image.open(target) as image:
+                image.load()
+                return image.convert("RGB")
+        with Image.open(path) as image:
+            image.load()
+            return image.convert("RGB")
+
+    def difference(first, second):
+        assert first.size == second.size, (first.size, second.size)
+        deltas = [abs(a - b) for a, b in zip(first.tobytes(), second.tobytes())]
+        return max(deltas), sum(deltas) / len(deltas)
+
+    def build_via_pillow(image_format, **options):
+        def build(path):
+            reference_pixels().save(path, image_format, **options)
+            with Image.open(path) as written:
+                assert written.format == image_format, (path.name, written.format)
+        return build
+
+    def build_via_heif_enc(*flags):
+        def build(path):
+            tool("heif-enc", *flags, small_reference, "-o", path)
+            heif_brand(path)
+        return build
+
+    def build_svg(path):
+        path.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">'
+            '<rect width="32" height="32" fill="#0000ff"/><rect x="8" y="8" width="16" height="16" fill="#ff0000"/></svg>',
+            encoding="utf-8",
+        )
+
+    def check_from_png(image_format, exact):
+        """PNG source -> target: format, decoded size, pixels exact or within lossy bounds."""
+        def check(sources, output):
+            if image_format in ("HEIC", "AVIF"):
+                heif_brand(output)
+            else:
+                with Image.open(output) as image:
+                    assert image.format == image_format, (output.name, image.format)
+            after = decode(output)
+            with Image.open(sources[0]) as source:
+                assert source.format == "PNG"
+                before = source.convert("RGB")
+            worst, mean = difference(before, after)
+            if exact:
+                assert worst == 0, f"{image_format} lossless pixels changed (max {worst})"
+            else:
+                assert mean <= 10 and worst <= 64, f"{image_format} outside lossy bounds (max {worst}, mean {mean:.2f})"
+        return check
+
+    def check_to_png(exact):
+        """Real raster source -> PNG: decoded independently, PNG pixels equal the source decode."""
+        def check(sources, output):
+            with Image.open(output) as image:
+                assert image.format == "PNG", image.format
+            worst, mean = difference(decode(sources[0]), decode(output))
+            if exact:
+                assert worst == 0, f"PNG pixels differ from the source decode (max {worst})"
+            else:
+                assert mean <= 2 and worst <= 24, f"PNG differs from the source decode (max {worst}, mean {mean:.2f})"
+        return check
+
+    def check_svg_png(sources, output):
+        with Image.open(output) as image:
+            image.load()
+            assert image.format == "PNG", image.format
+            assert image.size == (32, 32), image.size
+            rgb = image.convert("RGB")
+        assert rgb.getpixel((16, 16)) == (255, 0, 0), rgb.getpixel((16, 16))
+        assert rgb.getpixel((2, 2)) == (0, 0, 255), rgb.getpixel((2, 2))
+        assert rgb.getpixel((29, 29)) == (0, 0, 255), rgb.getpixel((29, 29))
+
+    def check_png_pdf(sources, output):
+        check_image_pdf(sources, output)
+        qdf = tool("qpdf", "--qdf", "--object-streams=disable", output, "-")
+        assert re.search(rb"/Width 32\b", qdf) and re.search(rb"/Height 24\b", qdf), "PDF image is not 32x24"
+
+    if images:
+        small_reference = Path(scratch) / "reference-32x24.png"
+        build_small_png(small_reference)
+        png = ("pic.png", build_small_png)
+        for label, suffix, image_format, exact in (
+            ("JPG", "jpg", "JPEG", False), ("WebP", "webp", "WEBP", False), ("HEIC", "heic", "HEIC", False),
+            ("TIFF", "tiff", "TIFF", True), ("AVIF", "avif", "AVIF", False), ("BMP", "bmp", "BMP", True),
+        ):
+            scenario(f"png-{suffix}", [png], label, suffix, [check_from_png(image_format, exact)], absent=("TXT", "FLAC"))
+        scenario("png-pdf", [png], "PDF", "pdf", [check_png_pdf], absent=("TXT", "FLAC"))
+        for source_name, build, validator in (
+            ("pic.jpg", build_via_pillow("JPEG", quality=95, subsampling=0), check_to_png(False)),
+            ("pic.webp", build_via_pillow("WEBP", lossless=True), check_to_png(True)),
+            ("pic.heic", build_via_heif_enc("-q", "90"), check_to_png(False)),
+            ("pic.tiff", build_via_pillow("TIFF"), check_to_png(True)),
+            ("pic.avif", build_via_heif_enc("-A", "-q", "90"), check_to_png(False)),
+            ("pic.bmp", build_via_pillow("BMP"), check_to_png(True)),
+        ):
+            scenario(f"{source_name.split('.')[1]}-png", [(source_name, build)], "PNG", "png", [validator], absent=("TXT", "FLAC"))
+        scenario("svg-png", [("logo.svg", build_svg)], "PNG", "png", [check_svg_png], absent=("TXT", "FLAC", "SVG"))
+        print("Image matrix: PNG -> JPG/WebP/HEIC/TIFF/AVIF/BMP/PDF and JPG/WebP/HEIC/TIFF/AVIF/BMP/SVG -> PNG passed; NOT complete conversion acceptance (mixed is a known defect)")
+        return
+
     if not mixed:
         scenario("video-mp3", [("clip.mp4", build_mp4)], "MP3", "mp3", [check_mp3], absent=("FLAC", "TIFF", "TXT"))
         scenario("audio-flac", [("tone.mp3", build_mp3)], "FLAC", "flac", [check_flac], absent=("MP4", "TIFF"))
@@ -302,6 +432,10 @@ def _run_conversion_scenarios(xdo, wait_for, environment, source_window, wheel, 
 
 def check_conversion_kinds(xdo, wait_for, environment, source_window, wheel, app_pid, scratch):
     _run_conversion_scenarios(xdo, wait_for, environment, source_window, wheel, app_pid, scratch, mixed=False)
+
+
+def check_image_conversions(xdo, wait_for, environment, source_window, wheel, app_pid, scratch):
+    _run_conversion_scenarios(xdo, wait_for, environment, source_window, wheel, app_pid, scratch, mixed=False, images=True)
 
 
 def check_mixed_conversion(xdo, wait_for, environment, source_window, wheel, app_pid, scratch):

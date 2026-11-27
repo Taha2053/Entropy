@@ -390,3 +390,83 @@ resolver's role limitation, but that is not causally proven, since the installed
 binary was not rebuilt or instrumented to confirm it. The installed-GTK no-map
 comparison therefore remains unmet. This diagnostic claims no first paint and no
 under-50-ms result, and the memory regression figures are unchanged.
+
+### Retained GTK and previous Tauri native-map comparison (bg116)
+
+Parent run `bg116` succeeded with the existing `scripts/benchmark-wheel-map.py`
+(`--samples 3`) under the private-display wrapper. The GTK binary was a current
+retained release built with `-p entropy-app`; it is **not** the installed bd29
+binary. The Tauri binary was the previous release, copied before the same
+`entropy` build target was overwritten. Both were compared from
+`/tmp/entropy-frontend-compare.ESWHdo/{entropy-gtk,entropy-tauri}`.
+
+| Frontend | First show (ms) | Warm 1 (ms) | Warm 2 (ms) | Warm median (ms) |
+|---|---:|---:|---:|---:|
+| Retained GTK | 922.852738 | 451.511524 | 453.986427 | 452.7489755 |
+| Previous Tauri | 468.350137 | 456.412660 | 438.480019 | 447.4463395 |
+
+Values are `press_command_to_map_observed_ms` with a configured hold of 350 ms.
+Injection-command duration was about 14.4–15.8 ms across shows. Both frontends
+reused one wheel XID, cancellation produced no outputs and the source file hash
+was unchanged.
+
+Release SHA-256:
+
+- GTK: `c1aa5d8cbe61dfe35f35635495a34e9ec284c8523cd1a46b1f818a6003eb79d5`
+- Tauri: `74ed3cdcee677017426fd3ea1e6cd0ca142b1266179b7658ccf4c0264f4593ce`
+
+Scope and limits:
+
+- These figures measure native-map viewability only, not first paint and not
+  the internal state-machine threshold.
+- Private-image and Office smoke runs executed concurrently on the same host,
+  so CPU load was uncontrolled. No speedup or non-regression claim is made.
+- The retained GTK binary uses the shared AT-SPI resolver, which differs from
+  the installed bd29 resolver. This run does **not** repair the installed
+  baseline and is not threshold-to-visible or under-50-ms proof.
+- The earlier installed-GTK no-map result and the memory-gate failure above
+  stand unchanged.
+
+Reproduction (substitute the same private wrapper and tool paths as above):
+
+```sh
+ENTROPY_INSTALL_ROOT=/opt/entropy/usr \
+LD_LIBRARY_PATH="$PWD/.sysroot/root/usr/lib/x86_64-linux-gnu:/opt/entropy/usr/runtime/lib" \
+python3 scripts/with-private-display.py --xvfb "$PWD/.sysroot/root/usr/bin/Xvfb" -- \
+  python3 scripts/benchmark-wheel-map.py \
+  --gtk-binary /tmp/entropy-frontend-compare.ESWHdo/entropy-gtk \
+  --tauri-binary /tmp/entropy-frontend-compare.ESWHdo/entropy-tauri \
+  --xdotool "$PWD/.sysroot/root/usr/bin/xdotool" \
+  --window-manager /usr/bin/kwin_x11 --samples 3
+```
+
+No raw artifact file was retained for this run.
+
+### Isolated retained GTK and Tauri native-map comparison (bg119)
+
+Parent run `bg119` used the same existing `scripts/benchmark-wheel-map.py`
+(`--samples 3`, configured hold 350 ms) under the private X11 display wrapper.
+Unlike bg116, no agent build or smoke jobs were running, so this isolated run
+**supersedes bg116 for comparability**; bg116 above remains only as the
+concurrent-load record. The binaries and SHA-256 digests are the same as bg116
+(GTK `c1aa5d84…eb79d5`, Tauri `74ed3cdc…4593ce`); the retained GTK is **not** the
+installed bd29 binary.
+
+| Frontend | First show (ms) | Warm 1 (ms) | Warm 2 (ms) | Warm median (ms) |
+|---|---:|---:|---:|---:|
+| Retained GTK | 1550.417533 | 484.333537 | 409.307604 | 446.8205705 |
+| Tauri | 515.179778 | 489.936369 | 497.375228 | 493.6557985 |
+
+Values are `press_command_to_map_observed_ms`. Injection-command duration was
+15.23–15.57 ms. Both frontends reused one wheel XID, cancellation produced no
+outputs and the source file hash was unchanged.
+
+Scope and limits:
+
+- Warm Tauri was slower than retained GTK in this short three-sample run. No
+  statistical, first-paint, threshold-to-visible or non-regression claim is made.
+- The installed bd29 no-map failure, the original baseline failure and the
+  2.1x PSS memory gate all remain open.
+
+Reproduction is the bg116 command above (same wrapper, binaries and flags), run
+with no other jobs active on the host.
