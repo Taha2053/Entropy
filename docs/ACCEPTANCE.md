@@ -57,7 +57,7 @@ Compilation and source reuse are not runtime or visual acceptance.
 | No first/subsequent-show flash or box | Unaccepted; human check required |
 | Smooth wheel animation | Unaccepted; human check required |
 | Release selection, rapid motion, category changes and cancellation | X11 hold/release, six cancellations, rapid wedge sweeps, atomic modifier category changes, drag modifier taps and real Dolphin XDND passed with chosen outputs and one wheel reused. Real protocol tests reject unsafe/mixed URIs, symlinks and special files, preview swaps and unsupported/malformed action offers. Native Windows runtime remains separate |
-| Every conversion has identical output | Existing engine tests pass; full bundled-engine migration matrix and independent validators still required |
+| Every conversion has identical output | BLOCKED. Existing engine tests, the expanded `media_real` test (1 passed, 8.47 s) and native `--convert-kinds` ten routes passed, but mixed PNG+PDF→JPG is offered yet fails `UnsupportedOperation` (preserved by user decision, not fixed). Full bundled-engine migration matrix and independent validators remain required |
 | Appearance, accent, fonts and shortcuts | Bundled heading/body fonts persist; native Save/Cancel/Reset/close-discard and retained GTK round-trip checks pass. Configured local shortcuts passed real-key, picker, repeat, text/control and persistence checks. Complete six-page parity and native Windows runtime remain open |
 | Windows gesture, transparent window and packaging | GNU-target warnings-denied Clippy passes with native WebView2 drop routing and physical-coordinate bounds tests; native Windows runtime and installer validation absent |
 | Website match | Components and assets reused; no human approval yet |
@@ -188,6 +188,9 @@ desktop was replaced. No screenshot, recording or pixel inspection was performed
   verified FFprobe executable and the source BLAKE3 digest
   remained unchanged. This is representative processing proof, not every-format
   migration acceptance.
+- Expanded `media_real` passed (1 test, 8.47 s): MP4, MKV, GIF and MP3 video plus MP3, WAV, FLAC, OGG and AAC audio, alongside the existing nine cases.
+- Native `--convert-kinds` passed ten routes with all source hashes unchanged: MP4→MP3 (independent ffprobe), MP3→FLAC, PNG→TIFF/BMP (exact pixels), PNG→PDF (qpdf), PDF→TXT (ordered pages), TXT→HTML, CSV→TSV, SRT→VTT and ZIP→TAR (bytes). This is Linux native proof only; no native Windows run is claimed.
+- Known limit (preserved by user decision): a mixed PNG+PDF selection offers JPG but fails with `UnsupportedOperation`. Source audit (not runtime for GTK): `core/capabilities.rs` 645-662/2049-2064 offers a per-file intersection, while `registry.rs` 67-97 requires one backend for all inputs and Image/Pdf reject heterogeneous input; GTK `app.rs` 1469-1500 and Tauri `actions.rs` 156-180 build the same single-job options. The planned `--convert-mixed` keeps the failing repro; `--convert-kinds` covers the ten working routes. Full conversion acceptance stays BLOCKED and the checklist stays at 11 open.
 
 Reproduce the real media check with:
 

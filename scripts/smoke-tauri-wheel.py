@@ -34,6 +34,8 @@ def main() -> int:
     parser.add_argument("--metadata-kinds", action="store_true", help="Exercise metadata editing and independent content preservation across JPEG, TIFF, PDF, MP3, FLAC and MP4")
     parser.add_argument("--file-actions", action="store_true", help="Exercise native Duplicate, Terminal, Move and Rename; alone, run only that focused scenario")
     parser.add_argument("--image-editor", action="store_true", help="Exercise only native single-image Crop, Resize and Rotate after initial conversion")
+    parser.add_argument("--convert-kinds", action="store_true", help="Exercise only the 10 homogeneous native Convert routes (video, audio, image, PDF, document, spreadsheet, subtitle, archive) after initial conversion; NOT complete conversion acceptance (mixed is a known defect)")
+    parser.add_argument("--convert-mixed", action="store_true", help="Separate diagnostic: native mixed PNG+PDF -> JPG Convert selection; known defect, expected to fail")
     parser.add_argument("--pdf-organizer", action="store_true", help="Exercise only native PDF organizer actions after initial conversion")
     parser.add_argument("--shelf", action="store_true", help="Exercise only native Float Shelf controls and Copy-only drag after initial conversion")
     parser.add_argument("--category-selection", action="store_true", help="Also exercise the real category selector, rapid category swaps and rapid wedge selection in native hold and XDND sessions")
@@ -166,6 +168,13 @@ def main() -> int:
             if args.image_editor:
                 from tauri_image_editor_smoke import check_image_editor
                 check_image_editor(xdo, wait_for, environment, window, wheel, app.pid, temporary)
+                return 0
+            if args.convert_kinds or args.convert_mixed:
+                from tauri_conversion_smoke import check_conversion_kinds, check_mixed_conversion
+                if args.convert_kinds:
+                    check_conversion_kinds(xdo, wait_for, environment, window, wheel, app.pid, temporary)
+                if args.convert_mixed:
+                    check_mixed_conversion(xdo, wait_for, environment, window, wheel, app.pid, temporary)
                 return 0
             if args.file_actions and not (args.drag_drop or args.clipboard or args.dialogs or args.metadata_kinds or args.category_selection or args.xdnd_security):
                 from tauri_file_actions_smoke import check_file_actions
