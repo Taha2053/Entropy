@@ -48,8 +48,10 @@ Each phase ends with formatting, `cargo check --locked --workspace --all-targets
 
 ## Tauri migration acceptance ledger
 
-The migration is incomplete. The installed GTK application is not replaced.
-Compilation and source reuse are not runtime or visual acceptance.
+The frontend implementation workstreams are complete; migration acceptance is
+incomplete. The installed GTK application is not replaced. Compilation and source
+reuse are not runtime or visual acceptance. Pending acceptance below does not
+mean the shared backend features need reimplementation.
 
 | Gate | Current evidence / remaining requirement |
 |---|---|
@@ -58,10 +60,10 @@ Compilation and source reuse are not runtime or visual acceptance.
 | Smooth wheel animation | Unaccepted; human check required |
 | Release selection, rapid motion, category changes and cancellation | X11 hold/release, six cancellations, rapid wedge sweeps, atomic modifier category changes, drag modifier taps and real Dolphin XDND passed with chosen outputs and one wheel reused. Real protocol tests reject unsafe/mixed URIs, symlinks and special files, preview swaps and unsupported/malformed action offers. Native Windows runtime remains separate |
 | Every conversion has identical output | BLOCKED. Existing engine tests, the expanded `media_real` test (1 passed, 8.47 s) and native `--convert-kinds` ten routes passed, but mixed PNG+PDF→JPG is offered yet fails `UnsupportedOperation` (preserved by user decision, not fixed). Full bundled-engine migration matrix and independent validators remain required |
-| Appearance, accent, fonts and shortcuts | Bundled heading/body fonts persist; native Save/Cancel/Reset/close-discard and retained GTK round-trip checks pass. Configured local shortcuts passed real-key, picker, repeat, text/control and persistence checks. Complete six-page parity and native Windows runtime remain open |
+| Appearance, accent, fonts and shortcuts | Six-page X11 settings parity, native colour/folder dialogs, rendered font/text-colour attributes, Save/Cancel/Reset/reopen and configured local shortcuts passed. Human appearance approval and native Windows runtime remain open |
 | Windows gesture, transparent window and packaging | GNU-target warnings-denied Clippy passes with native WebView2 drop routing and physical-coordinate bounds tests; native Windows runtime and installer validation absent |
 | Website match | Components and assets reused; no human approval yet |
-| Every non-wheel feature migrated | Not met; inventory below |
+| Every non-wheel feature migrated | Presentation and existing-backend wiring are implemented for the inventoried surfaces below. Complete cross-platform runtime and human acceptance remain open; shared preexisting backend limitations are not missing frontend implementations |
 | Reproducible startup/CPU/full-process memory | Release daemon RSS/PSS samples and process attribution are captured in `BENCHMARKS.md`; Tauri still used about 2.1× GTK's PSS in short samples. X11 visible rAF idle/wake passed. Memory non-regression remains unmet; threshold-to-show and native Windows performance remain unaccepted |
 | Frame scheduling stops at idle | Six shared-clock lifecycle tests and a real visible-WebKit probe passed: requests/callbacks froze with zero pending frames over two roughly one-second idle spans, resumed on real pointer input and settled again. This proves rAF behavior on tested X11, not FPS, GPU/paint idleness or native Windows |
 | Retain GTK until all gates pass | GTK source and installed application retained |
