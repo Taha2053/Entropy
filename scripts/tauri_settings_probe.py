@@ -608,7 +608,7 @@ class SettingsProbe:
         print("PASS: Reset All Settings + Save writes every core default, resets wheel_mode/sticky_keys_mode, keeps quit/history/unknown shortcuts and onboarding state")
 
     # ---- documented gaps ---------------------------------------------------------------
-    def gaps(self) -> None:
+    def gaps(self, *, native_pickers: bool = False) -> None:
         missing = []
         if self.find("Activation mode", "combo") is None:
             missing.append("Wheel > Activation mode (wheel_mode Hold/Toggle)")
@@ -618,10 +618,29 @@ class SettingsProbe:
             missing.append("Desktop Triggers > Dolphin AT-SPI accessibility status row")
         for item in missing:
             print(f"GAP (GTK control with no Tauri equivalent): {item}")
-        print("GAP (not driven): Accent/Text colour inputs open a native chooser; saved colour and text fg-color are not verified here")
-        print("GAP (not driven): native Choose folder positive selection; only Cancel is covered")
+        if not native_pickers:
+            print("GAP (not driven): Accent/Text colour inputs open a native chooser; saved colour and text fg-color are not verified here")
+            print("GAP (not driven): native Choose folder positive selection; only Cancel is covered")
 
-    def run(self) -> None:
+    def desktop_status(self) -> None:
+        def active():
+            for group in self.walk():
+                if (group.get_name() or "") != "Dolphin AT-SPI accessibility":
+                    continue
+                for node in self.subtree(group):
+                    if node.get_name() == "Active":
+                        return True
+                    try:
+                        if node.get_text_iface() is not None and Atspi.Text.get_text(node, 0, -1) == "Active":
+                            return True
+                    except GLib.Error:
+                        continue
+            return False
+
+        self.wait_for(active, "reachable X11 accessibility bus reported Active")
+        print("PASS: main-only bounded desktop status reports the real reachable X11 accessibility bus Active")
+
+    def run(self, *, native_pickers: bool = False) -> None:
         self.clean()
         self.invariants()
         self.numbers()
@@ -633,5 +652,8 @@ class SettingsProbe:
         self.output_directory()
         self.theme_and_fonts()
         self.action_visibility()
+        if native_pickers:
+            from tauri_settings_pickers import check_native_pickers
+            check_native_pickers(self)
         self.reset_all()
-        self.gaps()
+        self.gaps(native_pickers=native_pickers)

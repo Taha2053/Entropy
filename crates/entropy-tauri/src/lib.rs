@@ -118,6 +118,7 @@ pub fn run() {
             commands::save_settings,
             settings_commands::configurable_actions,
             settings_commands::choose_output_directory,
+            settings_commands::desktop_trigger_status,
             commands::hide_wheel,
             commands::change_wheel_category,
             wheel::wheel_ready,

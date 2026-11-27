@@ -4,6 +4,18 @@
 No captures, paint/FPS claims or internal gesture instrumentation. The reported
 post-hold value is a conservative observation bound, not exact threshold timing.
 Run under with-private-display.py with a private bundled ENTROPY_INSTALL_ROOT.
+
+When a daemon never maps its wheel, a bounded read-only diagnostic is printed to
+stderr (daemon liveness/threads, whitelisted environment, effective settings,
+X active window versus Dolphin, filtered daemon log lines and the raw AT-SPI
+role/null-child shape a Rust zbus resolver sees). It never sends input or alters
+application state, and no missing measurement is replaced by another one.
+
+Static source finding (bd29bbc7 versus 254a0b31): the X11 poll, state machine and
+daemon loop are identical; the only trigger-pipeline difference is the AT-SPI
+resolver, which the shared crate changed to skip /org/a11y/atspi/null children and
+accept Qt's "splitter" role name. A baseline that cannot resolve Dolphin's
+selection never reaches ShowOverlay, so no titled wheel window can exist.
 """
 from __future__ import annotations
 
@@ -167,6 +179,146 @@ class MapObserver:
         raise RuntimeError(f"no viewable {title!r} map event within five seconds; native windows={details}; X errors={self.errors}")
 
 
+DIAGNOSTIC_ENVIRONMENT = ("XDG_SESSION_TYPE", "GDK_BACKEND", "GDK_SCALE", "GDK_DPI_SCALE", "DISPLAY", "QT_ACCESSIBILITY", "XDG_CONFIG_HOME")
+DIAGNOSTIC_PRESENCE = ("WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS")
+DIAGNOSTIC_LOG_PATTERN = re.compile(r"^\[(daemon|drag|extract_buttons)\]|sp_count=|selection resolution|resolver|accessib|StatusNotifier|panic|thread '|Gtk-|GLib-|Adwaita-", re.IGNORECASE)
+ATSPI_NULL_PATH = "/org/a11y/atspi/null"
+
+
+def diagnostic_environment(pid):
+    """Whitelisted values and presence-only flags from the daemon's own environment."""
+    try:
+        items = (Path(f"/proc/{pid}/environ").read_bytes()[:1 << 20]).split(b"\0")
+    except OSError as error:
+        return {"unavailable": str(error)}
+    values = {}
+    for item in items:
+        key, _, value = item.decode("utf-8", "replace").partition("=")
+        if key in DIAGNOSTIC_ENVIRONMENT:
+            values[key] = value[:120]
+        elif key in DIAGNOSTIC_PRESENCE:
+            values[key] = "set" if value else "empty"
+    return {key: values.get(key) for key in (*DIAGNOSTIC_ENVIRONMENT, *DIAGNOSTIC_PRESENCE)}
+
+
+def diagnostic_threads(pid):
+    """Thread names with cumulative CPU ticks; the trigger thread is `entropy-desktop`."""
+    threads = []
+    try:
+        for task in sorted(Path(f"/proc/{pid}/task").iterdir(), key=lambda item: int(item.name))[:128]:
+            comm = (task / "comm").read_text().strip()
+            fields = (task / "stat").read_text().rpartition(")")[2].split()
+            threads.append({"comm": comm, "cpu_ticks": int(fields[11]) + int(fields[12])})
+    except (OSError, ValueError, IndexError) as error:
+        threads.append({"unavailable": str(error)})
+    return threads
+
+
+def diagnostic_log(log, offset):
+    """Only daemon-tagged/runtime-error lines written since this daemon launched."""
+    try:
+        with open(log.fileno(), "rb", closefd=False) as reader:
+            reader.seek(offset)
+            text = reader.read(1 << 20).decode("utf-8", "replace")
+    except OSError as error:
+        return [f"unavailable: {error}"]
+    lines = [line[:300] for line in text.splitlines() if DIAGNOSTIC_LOG_PATTERN.search(line)]
+    return lines[-40:]
+
+
+def diagnostic_atspi(session_bus, dolphin_pid, node_limit=512, seconds=4.0):
+    """Raw AT-SPI shape (zbus-style GetRoleName/GetChildren) below the Dolphin application."""
+    started = time.monotonic()
+    summary = {"nodes": 0, "roles": {}, "null_children": 0, "empty_bus_children": 0, "calls": 0, "max_call_ms": 0.0,
+               "dolphin_applications": [], "frames": [], "errors": []}
+
+    def fail(error):
+        if len(summary["errors"]) < 5:
+            summary["errors"].append(f"{type(error).__name__}: {error}"[:160])
+
+    try:
+        address = str(dbus.Interface(session_bus.get_object("org.a11y.Bus", "/org/a11y/bus"), "org.a11y.Bus").GetAddress())
+        connection = dbus.bus.BusConnection(address)
+    except Exception as error:
+        fail(error)
+        return summary
+
+    def accessible(bus_name, path, method, *arguments):
+        begun = time.monotonic()
+        try:
+            proxy = connection.get_object(bus_name or "org.a11y.atspi.Registry", str(path), introspect=False)
+            return getattr(dbus.Interface(proxy, "org.a11y.atspi.Accessible"), method)(*arguments, timeout=.5)
+        finally:
+            summary["calls"] += 1
+            summary["max_call_ms"] = max(summary["max_call_ms"], round((time.monotonic() - begun) * 1000, 2))
+
+    def name(bus_name, path):
+        proxy = connection.get_object(bus_name or "org.a11y.atspi.Registry", str(path), introspect=False)
+        return str(dbus.Interface(proxy, "org.freedesktop.DBus.Properties").Get("org.a11y.atspi.Accessible", "Name", timeout=.5))
+
+    try:
+        application = None
+        daemon = dbus.Interface(connection.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus", introspect=False), "org.freedesktop.DBus")
+        for bus_name, path in accessible("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root", "GetChildren")[:256]:
+            try:
+                label = name(bus_name, path)
+                if "dolphin" not in label.lower():
+                    continue
+                pid = int(daemon.GetConnectionUnixProcessID(str(bus_name), timeout=.5))
+                summary["dolphin_applications"].append({"name": label[:80], "pid": pid, "matches_probe_dolphin": pid == dolphin_pid})
+                if pid == dolphin_pid:
+                    application = (str(bus_name), str(path))
+            except Exception as error:
+                fail(error)
+        if application is None:
+            return summary
+        pending = [(*application, 0)]
+        while pending and summary["nodes"] < node_limit and time.monotonic() - started < seconds:
+            bus_name, path, depth = pending.pop(0)
+            summary["nodes"] += 1
+            try:
+                role = str(accessible(bus_name, path, "GetRoleName"))
+                summary["roles"][role] = summary["roles"].get(role, 0) + 1
+                if role.lower() == "frame":
+                    states = [int(word) for word in accessible(bus_name, path, "GetState")]
+                    summary["frames"].append({"active": bool(states and states[0] & (1 << 1)), "focused": bool(states and states[0] & (1 << 12))})
+                if depth == 8:
+                    continue
+                for child_bus, child_path in accessible(bus_name, path, "GetChildren")[:256]:
+                    if str(child_path) == ATSPI_NULL_PATH:
+                        summary["null_children"] += 1
+                    else:
+                        summary["empty_bus_children"] += not child_bus
+                        pending.append((str(child_bus) or bus_name, str(child_path), depth + 1))
+            except Exception as error:
+                fail(error)
+    except Exception as error:
+        fail(error)
+    finally:
+        summary["roles"] = dict(sorted(summary["roles"].items(), key=lambda item: -item[1])[:25])
+        summary["elapsed_ms"] = round((time.monotonic() - started) * 1000, 1)
+        summary["has_split_pane_role"] = any(role.lower() == "split pane" for role in summary["roles"])
+        summary["has_splitter_role"] = any(role.lower() == "splitter" for role in summary["roles"])
+        connection.close()
+    return summary
+
+
+def baseline_diagnostic(frontend, title, app, dolphin, log, log_offset, settings_path, session_bus, xdo):
+    active = xdo("getactivewindow")
+    return {
+        "frontend": frontend, "expected_title": title, "daemon_alive": app.poll() is None, "daemon_pid": app.pid,
+        "environment": diagnostic_environment(app.pid), "threads": diagnostic_threads(app.pid),
+        "settings_path": str(settings_path), "settings_text": settings_path.read_text()[:400] if settings_path.is_file() else None,
+        "active_window": {"id": active, "class": xdo("getwindowclassname", active) if active else "", "pid": xdo("getwindowpid", active) if active else "",
+                          "name": xdo("getwindowname", active)[:80] if active else ""},
+        "dolphin_pid": dolphin.pid, "dolphin_windows": xdo("search", "--onlyvisible", "--class", "dolphin").splitlines()[:8],
+        "mouse": xdo("getmouselocation", "--shell").replace("\n", " "),
+        "titled_windows": xdo("search", "--name", f"^{re.escape(title)}$").splitlines()[:8],
+        "daemon_log": diagnostic_log(log, log_offset),
+        "atspi": diagnostic_atspi(session_bus, dolphin.pid),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gtk-binary", type=Path, required=True)
@@ -240,6 +392,7 @@ def main():
                 (config_home / "entropy" / "settings.toml").write_text("hold_delay_ms = 350\nnotifications_enabled = false\n")
                 environment["XDG_CONFIG_HOME"] = str(config_home)
                 known = set()
+                log_offset = os.fstat(log.fileno()).st_size
                 app = subprocess.Popen([str(binary), "--daemon"], env=environment, stdout=log, stderr=log, start_new_session=True)
                 helpers["wait_for_tray"](app, bus, watcher, known)
                 warmup = time.monotonic() + 8
@@ -269,7 +422,15 @@ def main():
                     started = time.monotonic_ns()
                     xdo("keydown", "Shift_L")
                     injected = time.monotonic_ns()
-                    mapped, observed = observer.wait(app.pid, title, xdo, app)
+                    try:
+                        mapped, observed = observer.wait(app.pid, title, xdo, app)
+                    except RuntimeError:
+                        try:
+                            diagnostic = baseline_diagnostic(frontend, title, app, dolphin, log, log_offset, config_home / "entropy" / "settings.toml", bus, xdo)
+                        except Exception as error:
+                            diagnostic = {"diagnostic_unavailable": f"{type(error).__name__}: {error}"}
+                        print("wheel-map diagnostic: " + json.dumps(diagnostic, indent=2, sort_keys=True), file=sys.stderr)
+                        raise
                     if wheel_id is not None:
                         assert mapped == wheel_id, f"{frontend} recreated wheel"
                     wheel_id = mapped

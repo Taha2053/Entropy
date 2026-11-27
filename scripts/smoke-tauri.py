@@ -38,7 +38,7 @@ def menu_id(node, wanted: str) -> int:
     return -1
 
 
-def check_settings(xdotool: Path, main_window: str, reopen, startup_home: Path, executable: Path) -> None:
+def check_settings(xdotool: Path, main_window: str, reopen, startup_home: Path, executable: Path, *, all_settings: bool = True, native_pickers: bool = False, native_folder: bool = False) -> None:
     """Exercise real webview controls through accessibility, never pixels."""
     import gi
     import tomllib
@@ -249,7 +249,16 @@ def check_settings(xdotool: Path, main_window: str, reopen, startup_home: Path, 
     else:
         wait_for(lambda: not startup_entry.exists(), "removal of per-user startup")
     print("PASS: login startup draft/Cancel, native enable/disable and unrelated-save preservation in an isolated HOME")
-    SettingsProbe(xdotool, config, wait_for, close_and_reopen, startup_home).run()
+    probe = SettingsProbe(xdotool, config, wait_for, close_and_reopen, startup_home)
+    probe.desktop_status()
+    if all_settings:
+        probe.run(native_pickers=native_pickers)
+    elif native_pickers:
+        from tauri_settings_pickers import check_native_pickers
+        check_native_pickers(probe)
+    if native_folder:
+        from tauri_settings_pickers import check_native_folder_picker
+        check_native_folder_picker(probe)
     print("PASS: settings and font Save/Cancel/Reset, per-kind visibility, close discard and native folder cancellation")
 
 
@@ -258,16 +267,25 @@ def main() -> int:
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--xdotool", type=Path, required=True)
     parser.add_argument("--check-settings", action="store_true")
+    native = parser.add_mutually_exclusive_group()
+    native.add_argument("--check-native-pickers", action="store_true", help="Exercise native colour acceptance/cancellation and positive output-folder selection; combine with --check-settings for the full matrix")
+    native.add_argument("--check-native-folder", action="store_true", help="Exercise only the native output-folder scenario after basic settings checks")
+    parser.add_argument("--window-manager", type=Path, help="Private X11 window manager; required for native portal picker focus")
     args = parser.parse_args()
+    native_checks = args.check_native_pickers or args.check_native_folder
     if not os.environ.get("DISPLAY") or os.environ["DISPLAY"] == ":0":
         parser.error("a private nonzero X11 display is required")
     for path in (args.binary, args.xdotool):
         if not path.is_absolute() or not path.is_file():
             parser.error("tool paths must be absolute regular files")
+    if native_checks and args.window_manager is None:
+        parser.error("native picker checks require --window-manager")
+    if args.window_manager is not None and (not args.window_manager.is_absolute() or not args.window_manager.is_file()):
+        parser.error("--window-manager must be an absolute regular file")
 
     DBusGMainLoop(set_as_default=True)
     bus = dbus.SessionBus()
-    if args.check_settings:
+    if args.check_settings or native_checks:
         status = dbus.Interface(bus.get_object("org.a11y.Bus", "/org/a11y/bus"), PROPERTIES)
         status.Set("org.a11y.Status", "IsEnabled", dbus.Boolean(True))
         status.Set("org.a11y.Status", "ScreenReaderEnabled", dbus.Boolean(True))
@@ -281,12 +299,18 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="entropy-settings-home-") as home, tempfile.TemporaryFile(mode="w+") as log:
         environment = os.environ.copy()
         environment["HOME"] = home
+        environment["XDG_SESSION_TYPE"] = "x11"
+        environment.update(QT_ACCESSIBILITY="1", QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1", NO_AT_BRIDGE="0", KWIN_COMPOSE="N", QT_XCB_GL_INTEGRATION="none")
         environment.pop("APPIMAGE", None)
         environment.pop("APPDIR", None)
-        if args.check_settings:
+        if args.check_settings or native_checks:
             config_directory = Path(os.environ["XDG_CONFIG_HOME"]) / "entropy"
             config_directory.mkdir(parents=True, exist_ok=True)
             (config_directory / "settings.toml").write_text(SEED)
+        manager = subprocess.Popen(
+            [str(args.window_manager)], env=environment, stdout=log, stderr=log,
+            start_new_session=True,
+        ) if args.window_manager is not None else None
         # Tray/windowless startup is explicit: a bare launch opens Welcome or Settings.
         app = subprocess.Popen([str(args.binary), "--daemon"], env=environment, stdout=log, stderr=log)
 
@@ -295,6 +319,15 @@ def main() -> int:
             try:
                 if time.monotonic() - started > 30:
                     raise RuntimeError(f"timed out during {phase}")
+                if phase == "register" and manager is not None:
+                    if manager.poll() is not None:
+                        raise RuntimeError("private window manager exited")
+                    ready = subprocess.run(
+                        ["/usr/bin/xprop", "-root", "_NET_SUPPORTING_WM_CHECK"],
+                        env=environment, capture_output=True, text=True, timeout=5,
+                    )
+                    if "window id #" not in ready.stdout:
+                        return True
                 if phase == "quit":
                     if app.poll() is not None:
                         if app.returncode != 0:
@@ -321,7 +354,7 @@ def main() -> int:
                     result = subprocess.run([str(args.xdotool), "search", "--onlyvisible", "--name", "^Entropy$"], capture_output=True, text=True, check=False)
                     if result.returncode == 0 and result.stdout.strip():
                         assert len(result.stdout.strip().splitlines()) == 1, "rapid Open created multiple main windows"
-                        if args.check_settings:
+                        if args.check_settings or native_checks:
                             check_settings(
                                 args.xdotool,
                                 result.stdout.strip().splitlines()[0],
@@ -330,6 +363,7 @@ def main() -> int:
                                     "clicked", dbus.Int32(0, variant_level=1), dbus.UInt32(0),
                                 ),
                                 Path(home), args.binary,
+                                all_settings=args.check_settings, native_pickers=args.check_native_pickers, native_folder=args.check_native_folder,
                             )
                             started = time.monotonic()
                         _, layout = menu.GetLayout(0, -1, [])
@@ -355,6 +389,13 @@ def main() -> int:
                 except subprocess.TimeoutExpired:
                     app.kill()
                     app.wait(timeout=5)
+            if manager is not None and manager.poll() is None:
+                manager.terminate()
+                try:
+                    manager.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    manager.kill()
+                    manager.wait(timeout=5)
             watcher.remove_from_connection()
         if failure:
             log.seek(0)

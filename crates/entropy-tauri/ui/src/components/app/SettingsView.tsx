@@ -7,6 +7,7 @@ import { useSettingsDraft } from "@/hooks/useSettingsDraft";
 import { api, errorMessage } from "@/lib/api";
 import { MODIFIER_LABEL } from "@/lib/format";
 import { ActionVisibility } from "@/components/app/ActionVisibility";
+import { DesktopDiagnostics } from "@/components/app/DesktopDiagnostics";
 import { useShortcutResolution } from "@/hooks/useLocalShortcuts";
 import { SHORTCUT_SLOTS, sameShortcuts, shortcutText, withShortcut } from "@/lib/shortcuts";
 import type {
@@ -235,6 +236,7 @@ export function SettingsView({ id, info, backend, onPreview, notify }: Props) {
             Pause wheel triggers
           </Toggle>
         </div>
+        <DesktopDiagnostics />
       </section>
 
       <section className="card" aria-labelledby="set-categories">

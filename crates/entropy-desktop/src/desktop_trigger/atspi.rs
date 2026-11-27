@@ -19,6 +19,8 @@ pub const MAX_CHILDREN_PER_NODE: usize = 256;
 pub const MAX_NAME_BYTES: usize = 4096;
 pub const MAX_SELECTED_PATHS: usize = 256;
 pub const RESOLUTION_TIMEOUT: Duration = Duration::from_millis(150);
+/// Upper bound for the read-only accessibility-bus availability check.
+pub const AVAILABILITY_TIMEOUT: Duration = Duration::from_millis(150);
 
 const NULL_ACCESSIBLE_PATH: &str = "/org/a11y/atspi/null";
 
@@ -27,21 +29,34 @@ fn is_split_pane_role(role: &str) -> bool {
     role.eq_ignore_ascii_case("split pane") || role.eq_ignore_ascii_case("splitter")
 }
 
-async fn within_resolution_deadline<T>(
-    resolution: impl Future<Output = Result<T, AccessibilityError>>,
+async fn within_deadline<T>(
+    limit: Duration,
+    timeout_message: &str,
+    operation: impl Future<Output = Result<T, AccessibilityError>>,
 ) -> Result<T, AccessibilityError> {
     let runtime = zruntime::SharedRuntime::current()
         .map_err(|error| AccessibilityError::Communication(error.to_string()))?;
-    let mut timer = std::pin::pin!(runtime.sleep(RESOLUTION_TIMEOUT));
-    let mut resolution = std::pin::pin!(resolution);
+    let mut timer = std::pin::pin!(runtime.sleep(limit));
+    let mut operation = std::pin::pin!(operation);
     std::future::poll_fn(|context| {
         if timer.as_mut().poll(context).is_ready() {
             return std::task::Poll::Ready(Err(AccessibilityError::Timeout(
-                "accessibility selection exceeded 150 ms".into(),
+                timeout_message.into(),
             )));
         }
-        resolution.as_mut().poll(context)
+        operation.as_mut().poll(context)
     })
+    .await
+}
+
+async fn within_resolution_deadline<T>(
+    resolution: impl Future<Output = Result<T, AccessibilityError>>,
+) -> Result<T, AccessibilityError> {
+    within_deadline(
+        RESOLUTION_TIMEOUT,
+        "accessibility selection exceeded 150 ms",
+        resolution,
+    )
     .await
 }
 
@@ -784,6 +799,21 @@ impl DolphinResolver {
     /// Probe if the accessibility bus is currently reachable on the system.
     pub fn probe_available() -> bool {
         Self::connect().is_ok()
+    }
+
+    /// Bounded, read-only reachability check of the accessibility bus.
+    ///
+    /// Only connects; it never resolves selections or inspects any application.
+    /// Returns `false` when the bus is unreachable or the connection exceeds
+    /// [`AVAILABILITY_TIMEOUT`].
+    pub async fn probe_available_async() -> bool {
+        within_deadline(
+            AVAILABILITY_TIMEOUT,
+            "accessibility bus connection exceeded 150 ms",
+            Self::connect_async(),
+        )
+        .await
+        .is_ok()
     }
     /// Resolve selection synchronously within the strict 150 ms deadline.
     pub fn resolve(

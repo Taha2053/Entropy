@@ -373,3 +373,20 @@ selection. Only its native group-leader window was found. The comparator fails
 explicitly instead of substituting a startup measurement or reporting a partial
 comparison as success. GTK/Tauri threshold-to-visible parity and the under-50-ms
 aim remain unaccepted; these observation bounds do not establish either.
+
+Latest installed-GTK diagnostic (`local://gtk-map-diagnostic.stderr`, private
+X11 display `:2`, isolated session bus, `/opt/entropy/usr/bin/entropy --daemon`,
+the `--frontend gtk` run of `scripts/benchmark-wheel-map.py` above): the daemon
+was alive with an `entropy-desktop` thread, the focused window was the probe's
+actual Dolphin (PID 246674, one Dolphin window) and no wheel window mapped.
+The AT-SPI walk visited 268 nodes in 514 calls (66.4 ms total, 0.44 ms maximum
+call) with no errors and no null children. Roles included 2 `splitter` and 0
+`split pane`.
+
+The installed bd29 resolver recognizes the `split pane` role, not `splitter`.
+The current migration adds a `splitter` alias and null-child pruning; the
+gesture state machine is unchanged. The observation is consistent with the old
+resolver's role limitation, but that is not causally proven, since the installed
+binary was not rebuilt or instrumented to confirm it. The installed-GTK no-map
+comparison therefore remains unmet. This diagnostic claims no first paint and no
+under-50-ms result, and the memory regression figures are unchanged.

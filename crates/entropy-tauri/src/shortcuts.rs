@@ -493,6 +493,17 @@ pub struct ShortcutState {
     picking: AtomicBool,
 }
 
+impl ShortcutState {
+    /// Claim the single native picker slot; `None` while any picker owns it.
+    pub(crate) fn claim_picker(&self) -> Option<PickerGuard<'_>> {
+        (!self.picking.swap(true, Ordering::AcqRel)).then(|| PickerGuard(&self.picking))
+    }
+
+    fn picker_open(&self) -> bool {
+        self.picking.load(Ordering::Acquire)
+    }
+}
+
 fn category_of(action: WheelAction) -> Option<WheelCategory> {
     match action {
         WheelAction::Convert(_) => Some(WheelCategory::Conversion),
@@ -598,6 +609,12 @@ pub async fn run_local_shortcut(
 ) -> Result<(), String> {
     require_main(&window)?;
     let app = window.app_handle().clone();
+    // A native picker (files or the settings output folder) is modal: every
+    // other shortcut does nothing until it is answered. Open files re-checks
+    // atomically when it claims the slot.
+    if !matches!(shortcut, LocalShortcut::OpenFiles) && app.state::<ShortcutState>().picker_open() {
+        return Ok(());
+    }
     match shortcut {
         LocalShortcut::OpenFiles => blocking(move || open_files(&window)).await,
         LocalShortcut::OpenWheel => {
@@ -625,7 +642,7 @@ pub async fn run_local_shortcut(
 }
 
 /// Clears the single-flight flag even if the picker thread unwinds.
-struct PickerGuard<'a>(&'a AtomicBool);
+pub(crate) struct PickerGuard<'a>(&'a AtomicBool);
 
 impl Drop for PickerGuard<'_> {
     fn drop(&mut self) {
@@ -639,10 +656,9 @@ fn open_files(window: &WebviewWindow) -> Result<(), String> {
     let app = window.app_handle();
     let state = app.state::<ShortcutState>();
     // One picker at a time; further presses while it is open do nothing.
-    if state.picking.swap(true, Ordering::AcqRel) {
+    let Some(_guard) = state.claim_picker() else {
         return Ok(());
-    }
-    let _guard = PickerGuard(&state.picking);
+    };
     let picked = window
         .dialog()
         .file()
@@ -726,6 +742,18 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn picker_slot_is_shared_single_flight_and_released_on_drop() {
+        let state = ShortcutState::default();
+        assert!(!state.picker_open());
+        let first = state.claim_picker().expect("free slot");
+        assert!(state.picker_open());
+        assert!(state.claim_picker().is_none());
+        drop(first);
+        assert!(!state.picker_open());
+        drop(state.claim_picker().expect("slot released"));
     }
 
     fn bound(shortcuts: &HashMap<String, String>, slot: Slot) -> Option<ResolvedShortcut> {

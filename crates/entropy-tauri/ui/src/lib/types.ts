@@ -57,6 +57,14 @@ export type AppInfo = {
   wheel_size: number;
 };
 
+/** Mirrors settings_commands::DesktopTriggerStatus (serde snake_case). */
+export type DesktopTriggerStatus =
+  | "x11_available"
+  | "x11_accessibility_unavailable"
+  | "windows_available"
+  | "windows_unavailable"
+  | "unsupported_session";
+
 export type JobStatus = "Pending" | "Running" | "Completed" | "Failed" | "Cancelled";
 
 export type JobProgress = {
