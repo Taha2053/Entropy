@@ -2,8 +2,8 @@
 
 Conversion targets per file kind come from `conversion_wheel_items` in
 `crates/entropy-core/src/capabilities.rs`; input kinds come from content
-detection in `crates/entropy-core/src/detection.rs`. Mixed selections receive the
-exact intersection of per-file targets. Wheel categories:
+detection in `crates/entropy-core/src/detection.rs`. A selection receives a wheel
+only when all files share one detected format (`selection_formats_compatible`). Wheel categories:
 
 - **Shift → Convert**: target output formats.
 - **Ctrl → Tools**: processing and transformation tools.

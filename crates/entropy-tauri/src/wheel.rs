@@ -13,7 +13,9 @@
 
 use std::path::PathBuf;
 
-use entropy_core::capabilities::{WheelAction, WheelCategory, WheelItem, wheel_items_for_category};
+use entropy_core::capabilities::{
+    WheelAction, WheelCategory, WheelItem, selection_formats_compatible, wheel_items_for_category,
+};
 use entropy_core::config::{ModifierKey, Settings};
 use entropy_core::detection::DetectedFile;
 use entropy_core::wheel::{
@@ -553,6 +555,12 @@ pub fn show_at(
     if state.reset_session() {
         let _ = window.set_focusable(false);
     }
+    // A mixed-format selection gets no wheel in any category: leave nothing mapped.
+    if !selection_formats_compatible(&detected) {
+        drop(state);
+        hide(app);
+        return;
+    }
     state.paths_ready = true;
     state.category = category;
     state.size = settings.wheel_size;
@@ -656,6 +664,13 @@ pub fn set_drag_paths(app: &tauri::AppHandle, paths: Vec<PathBuf>, detected: Vec
     {
         return;
     }
+    // A mixed-format payload gets no wheel: never leave a previously
+    // previewed wheel mapped for a selection that no longer qualifies.
+    if !selection_formats_compatible(&detected) {
+        drop(state);
+        hide(app);
+        return;
+    }
     state.paths = paths;
     state.detected = detected;
     state.paths_ready = true;
@@ -730,6 +745,10 @@ pub fn switch_category(app: &tauri::AppHandle, category: WheelCategory) {
     if state.drag_active && state.entries.is_empty() {
         drop(state);
         hide(app);
+        return;
+    }
+    // Without an on-screen hold or armed drag there is nothing to switch.
+    if !state.shown && !state.drag_active {
         return;
     }
     let payload = payload_for(&state, true, state.drag_active);
@@ -843,6 +862,11 @@ pub fn show_standalone_at(
         return Err("The complete file selection is not readable".into());
     }
     let settings = app.state::<AppState>().settings();
+    if !selection_formats_compatible(&detected) {
+        return Err(
+            "The selected files are in different formats; select files of one format".into(),
+        );
+    }
     let (category, items) = resolve_standalone_category(category, &detected, &settings)
         .ok_or("No enabled wheel category has actions for this selection")?;
     let scale = window.scale_factor().unwrap_or(1.0).max(1.0);
@@ -1107,6 +1131,105 @@ mod tests {
                 .iter()
                 .all(|item| item.action != WheelAction::More)
         );
+    }
+
+    fn detected_file(
+        kind: entropy_core::detection::FileKind,
+        name: &str,
+        mime: &str,
+    ) -> DetectedFile {
+        DetectedFile {
+            path: PathBuf::from(name),
+            kind,
+            mime: mime.to_owned(),
+            size: 1024,
+        }
+    }
+
+    const ALL_CATEGORIES: [WheelCategory; 3] = [
+        WheelCategory::Conversion,
+        WheelCategory::ProcessingTools,
+        WheelCategory::FileActions,
+    ];
+
+    #[test]
+    fn mixed_format_selection_offers_no_native_wheel_in_any_category() {
+        use entropy_core::detection::FileKind;
+        let settings = Settings::default();
+        let png = detected_file(FileKind::Image, "a.png", "image/png");
+        let jpeg = detected_file(FileKind::Image, "b.jpg", "image/jpeg");
+        let mp4 = detected_file(FileKind::Video, "c.mp4", "video/mp4");
+        let wav = detected_file(FileKind::Audio, "d.wav", "audio/wav");
+        for files in [
+            vec![png.clone(), jpeg.clone()],
+            vec![jpeg, png],
+            vec![mp4, wav],
+        ] {
+            for category in ALL_CATEGORIES {
+                assert!(
+                    available_items(category, &files, &settings).is_empty(),
+                    "{category:?} {files:?}"
+                );
+                assert!(
+                    resolve_standalone_category(category, &files, &settings).is_none(),
+                    "{category:?} {files:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn single_format_selection_keeps_every_category_and_item_order() {
+        use entropy_core::detection::FileKind;
+        let settings = Settings::default();
+        for (pair, batch_has_metadata) in [
+            (
+                [
+                    detected_file(FileKind::Image, "a.png", "image/png"),
+                    detected_file(FileKind::Image, "misnamed.jpg", "image/png"),
+                ],
+                true,
+            ),
+            (
+                [
+                    detected_file(FileKind::Image, "a.jpg", "image/jpeg"),
+                    detected_file(FileKind::Image, "b.jpeg", "image/jpg"),
+                ],
+                false,
+            ),
+        ] {
+            for category in ALL_CATEGORIES {
+                let single = available_items(category, &pair[..1], &settings);
+                let multi = available_items(category, &pair, &settings);
+                assert!(!multi.is_empty(), "{category:?}");
+                // Edit Metadata is decided per exact MIME and so may differ
+                // between a single file and a batch; every other action and
+                // the order of the remaining ones must be identical.
+                let edit_metadata =
+                    WheelAction::Tool(entropy_core::capabilities::OperationId::EditMetadata);
+                assert_eq!(
+                    single.iter().any(|item| item.action == edit_metadata),
+                    category == WheelCategory::ProcessingTools
+                );
+                assert_eq!(
+                    multi.iter().any(|item| item.action == edit_metadata),
+                    category == WheelCategory::ProcessingTools && batch_has_metadata
+                );
+                let comparable = |items: &[WheelItem]| {
+                    items
+                        .iter()
+                        .map(|item| item.action)
+                        .filter(|action| *action != edit_metadata)
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(comparable(&single), comparable(&multi), "{category:?}");
+                assert_eq!(
+                    resolve_standalone_category(category, &pair, &settings)
+                        .map(|(resolved, _)| resolved),
+                    Some(category)
+                );
+            }
+        }
     }
 
     #[test]

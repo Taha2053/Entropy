@@ -57,4 +57,46 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, path);
     }
+
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52,
+    ];
+    const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46];
+
+    fn wheel_items(files: &[DetectedFile]) -> Vec<usize> {
+        use entropy_core::capabilities::{WheelCategory, wheel_items_for_category};
+        [
+            WheelCategory::Conversion,
+            WheelCategory::ProcessingTools,
+            WheelCategory::FileActions,
+        ]
+        .map(|category| wheel_items_for_category(category, files, &[]).len())
+        .to_vec()
+    }
+
+    #[test]
+    fn png_and_jpeg_selection_gets_no_wheel_but_a_misnamed_png_pair_does() {
+        let directory = tempfile::tempdir().unwrap();
+        let write = |name: &str, bytes: &[u8]| {
+            let path = directory.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let png = write("photo.png", PNG);
+        let jpeg = write("photo.jpg", JPEG);
+        let png_named_jpg = write("misnamed.jpg", PNG);
+
+        let mixed = detect_files(&[png.clone(), jpeg.clone()]);
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(wheel_items(&mixed), vec![0, 0, 0]);
+        let reversed = detect_files(&[jpeg, png.clone()]);
+        assert_eq!(wheel_items(&reversed), vec![0, 0, 0]);
+
+        let same = detect_files(&[png.clone(), png_named_jpg]);
+        assert_eq!(same.len(), 2);
+        let single = detect_files(&[png]);
+        assert!(wheel_items(&single).iter().all(|count| *count > 0));
+        assert_eq!(wheel_items(&same), wheel_items(&single));
+    }
 }

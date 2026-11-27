@@ -200,7 +200,7 @@ pub trait OutputValidator: Send + Sync {
 
 ## Required invariants
 
-1. Read type signatures from bounded file headers; extension is only a hint. Mixed selections receive the intersection of per-file capabilities.
+1. Read type signatures from bounded file headers; extension is only a hint. A wheel is offered only when every selected file has the same detected format (`selection_formats_compatible`: same kind and canonical content MIME, with aliases such as JPG/JPEG and TIF/TIFF folded together, and the extension compared only for generic `text/plain`). Mixed formats, even within one kind, and multi-file selections whose format cannot be established receive no wheel in any category; a single file always keeps its file actions. `wheel_items_for_category` is the one catalog boundary all frontends use.
 2. Inputs are read-only. A job stages output in a hidden sibling on the destination filesystem, validates it, then publishes with no-clobber semantics. Cancellation or failure removes staging data.
 3. Engine paths come only from `EngineBundle::from_install_root` / `EngineBundle::open`, which verify SHA-256, ELF identity, private `$ORIGIN` RPATHs, SONAMEs, ancestors, and resource trees (see `docs/PACKAGING.md`). Missing or unverified engines fail closed. Child processes run without a shell or `PATH`, with `env_clear`, a private 0700 `TMPDIR`/`HOME`/XDG root, rlimits, their own process group, and (Linux x86-64) a seccomp filter denying IP sockets and `io_uring`.
 4. Scheduler concurrency is bounded by persisted settings. Each job has a cancellation token and immutable request. Progress is monotonic and never implies success.

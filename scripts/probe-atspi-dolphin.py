@@ -53,6 +53,10 @@ def output_result(result: Dict[str, Any], json_output: bool, exit_code: int = 0)
     sys.exit(exit_code)
 
 
+PROBE_TIME_LIMIT = 0.5  # seconds: ProbeContext traversal deadline
+ATSPI_CALL_TIMEOUT_MS = int(PROBE_TIME_LIMIT * 1000)  # per-call and startup libAtspi D-Bus timeout
+
+
 class ProbeContext:
     def __init__(self, time_limit: float = 0.5, max_nodes: int = 1500, max_depth: int = 25):
         self.start_time = time.monotonic()
@@ -546,7 +550,7 @@ def get_selected_items_from_view(view: Any, Atspi: Any) -> List[Tuple[str, Optio
 
 def run_probe(target_pid: Optional[int] = None) -> Dict[str, Any]:
     t_start = time.monotonic()
-    ctx = ProbeContext(time_limit=0.5, max_nodes=1500, max_depth=25)
+    ctx = ProbeContext(time_limit=PROBE_TIME_LIMIT, max_nodes=1500, max_depth=25)
 
     try:
         import gi
@@ -557,6 +561,11 @@ def run_probe(target_pid: Optional[int] = None) -> Dict[str, Any]:
         raise RuntimeError(f"Failed to import gi.repository.Atspi: {e}")
 
     try:
+        # libAtspi D-Bus calls are synchronous and default to a multi-second timeout per call, so one
+        # unresponsive accessible would outlive the probe's own deadline. Bound every call (and the
+        # application startup wait) by the probe's own budget, PROBE_TIME_LIMIT seconds, never more.
+        # The deadline checks in ProbeContext still run between calls.
+        Atspi.set_timeout(ATSPI_CALL_TIMEOUT_MS, ATSPI_CALL_TIMEOUT_MS)
         # Suppress glib / dbus warnings on stderr if possible
         init_res = Atspi.init()
         if init_res != 0:

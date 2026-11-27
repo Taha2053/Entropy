@@ -7,7 +7,7 @@ runs against an already-running Entropy daemon, a focused local Dolphin window o
 nonzero X display, ENTROPY_INSTALL_ROOT pointing at the verified private bundle and an empty
 private ``scratch`` directory. Run only through smoke-tauri-wheel.py --convert-office.
 
-Each batch puts several same-kind fixtures (distinct stems, so no output name is shared) in one
+Each batch puts several same-format fixtures (distinct stems, so no output name is shared; XLSX and ODS run as separate batches because mixed formats never show the wheel) in one
 directory, navigates real Dolphin there, selects everything, holds Shift, moves the pointer to
 the wedge found through accessibility (action_points, never fixed slots) and releases. Every
 published file is then decoded by validators that share no code with the product: the private
@@ -18,10 +18,17 @@ staging files are checked.
 
 Matrix (routes from conversion_wheel_items in entropy-core/src/capabilities.rs):
     Slide        pptx, ppt (input-only), two-slide pptx -> PDF, JPG, PNG
-    Spreadsheet  xlsx, ods, xls (input-only), two-sheet xlsx -> CSV, TSV, PDF
+    Spreadsheet  xlsx, ods, xls (input-only), two-sheet xlsx -> CSV, TSV, PDF; xlsx -> ODS and ods -> XLSX
+                 (decoded from the package XML: sheet names and order, typed cells; one file per workbook)
     Document     docx -> PDF, EPUB, TXT (TXT also proves no silent overwrite: a decoy is planted
-                 on the destination after the selection was captured, the output is renamed)
-    PDF          one page with text and a filled rectangle -> DOCX, PPTX, JPG, PNG
+                 on the destination after the selection was captured, the output is renamed);
+                 one- and two-page docx -> PAGES, Markdown, HTML (XML/HTML metacharacters in the text)
+    PDF          one page with text and a filled rectangle -> DOCX, PPTX, JPG, PNG; text-only PDFs
+                 (that page and a two-page, two-line-per-page one) -> PAGES, XLSX, EPUB, TXT, MD.
+                 The plain-format targets are validated for page text, page order and package
+                 structure only; PDF graphics are not asserted for them (the engine exports text).
+                 PAGES is read as the shared engine's own format (a ZIP holding index.xml in the legacy
+                 iWork XML schema), never assumed to be Apple's current proprietary container.
 
 Fixtures: DOCX/PPTX/XLSX/ODS/PDF are built here from stdlib XML/ZIP/bytes. The binary legacy PPT
 and XLS are written by the private LibreOffice itself (soffice.bin from the bundle manifest
@@ -40,6 +47,8 @@ import tempfile
 import time
 import urllib.parse
 import zipfile
+from decimal import Decimal
+from html.parser import HTMLParser
 from pathlib import Path
 from xml.etree import ElementTree
 from xml.sax.saxutils import escape
@@ -55,6 +64,9 @@ MODERN_ROUTES = (
     "sheets-csv", "sheets-tsv", "sheets-pdf",
     "docx-pdf", "docx-epub", "docx-txt",
     "pdf-docx", "pdf-pptx", "pdf-jpg", "pdf-png",
+    "sheets-ods", "sheets-xlsx",
+    "docx-pages", "docx-md", "docx-html",
+    "pdf-pages", "pdf-xlsx", "pdf-epub", "pdf-txt", "pdf-md",
 )
 LEGACY_ROUTES = (
     "slides-pdf", "slides-jpg", "slides-png",
@@ -73,6 +85,17 @@ SHEETS_TWO = {
 }
 DOC_LINES = ["Entropy office document", "Second paragraph, café"]
 PDF_MARKER = "ENTROPY OFFICE PDF"
+# Two DOCX pages (a page-break paragraph between them) with XML/HTML-significant characters.
+DOC_MARKED_PAGES = [
+    ["Fish & Chips <b>bold</b>", "Tom's \"quote\" café"],
+    ["Second page line", "日本語 α"],
+]
+# Text-only PDF pages, one text object per line. ASCII only; the page font declares /WinAnsiEncoding so 0x27 is
+# quotesingle in every reader (an unencoded Type1 Helvetica falls back to StandardEncoding, where 0x27 is quoteright).
+PDF_TEXT_PAGES = [
+    ["ENTROPY TABLE ONE", "alpha 1 & beta <2>"],
+    ["ENTROPY TABLE TWO", "gamma 3.5 \"q\" 'x'"],
+]
 
 # Slide geometry shared by the fixture and the validators (EMU, 10 in x 5.625 in).
 SLIDE_EMU = (9144000, 5143500)
@@ -92,6 +115,15 @@ NS_S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 NS_W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 NS_PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
 NS_CT = "http://schemas.openxmlformats.org/package/2006/content-types"
+NS_OFFICE = "urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+NS_TABLE = "urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+NS_TEXT = "urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+NS_MANIFEST = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"
+NS_OPS = "http://www.idpf.org/2007/ops"
+NS_SL = "http://developer.apple.com/namespaces/sl"
+NS_SF = "http://developer.apple.com/namespaces/sf"
+NS_SFA = "http://developer.apple.com/namespaces/sfa"
+ODS_MIMETYPE = "application/vnd.oasis.opendocument.spreadsheet"
 XML_DECL = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
 CT_MAIN = "application/vnd.openxmlformats-officedocument."
 LEGACY_PPT_STREAM = "PowerPoint Document".encode("utf-16-le")
@@ -227,6 +259,303 @@ def epub_pages(path):
             page = ElementTree.fromstring(archive.read(posixpath.normpath(posixpath.join(base, manifest[idref]))))
             pages.append("".join(e.text or "" for e in page.iter() if local(e.tag) == "pre"))
         return pages
+
+
+def cell_position(reference):
+    """(zero-based row, zero-based column) of an A1 reference."""
+    match = re.fullmatch(r"([A-Z]+)(\d+)", reference or "")
+    assert match, f"bad cell reference {reference!r}"
+    column = 0
+    for letter in match.group(1):
+        column = column * 26 + ord(letter) - 64
+    return int(match.group(2)) - 1, column - 1
+
+
+def expected_cells(table):
+    """Typed cell map of a fixture table: numeric text is a number, anything else a string."""
+    return {
+        (row, column): ("n", Decimal(value)) if is_number(value) else ("s", value)
+        for row, record in enumerate(table) for column, value in enumerate(record)
+    }
+
+
+def xlsx_sheets(path):
+    """[(sheet name, {(row, column): (kind, value)})] of an XLSX, resolved through its package relationships."""
+    with zipfile.ZipFile(path) as archive:
+        parts = opc_check(archive)
+    assert "xl/workbook.xml" in parts, "not an XLSX: no xl/workbook.xml"
+    workbook = parts["xl/workbook.xml"]
+    assert workbook.tag == f"{{{NS_S}}}workbook", workbook.tag
+    overrides = {e.get("PartName"): e.get("ContentType") for e in parts["[Content_Types].xml"] if local(e.tag) == "Override"}
+    assert overrides.get("/xl/workbook.xml") == CT_MAIN + "spreadsheetml.sheet.main+xml", overrides
+    shared = []
+    if "xl/sharedStrings.xml" in parts:
+        shared = ["".join(t.text or "" for t in item.iter() if local(t.tag) == "t")
+                  for item in parts["xl/sharedStrings.xml"] if local(item.tag) == "si"]
+    targets = relationship_targets(parts, "xl/_rels/workbook.xml.rels", "xl")
+    sheets, names, identifiers = [], set(), set()
+    for sheet in (e for e in workbook.iter() if local(e.tag) == "sheet"):
+        name, identifier = sheet.get("name"), sheet.get("sheetId")
+        assert name and name not in names and identifier not in identifiers, (name, identifier)
+        names.add(name)
+        identifiers.add(identifier)
+        part = targets[sheet.get(f"{{{NS_R}}}id")]
+        assert overrides.get("/" + part) == CT_MAIN + "spreadsheetml.worksheet+xml", (part, overrides)
+        worksheet = parts[part]
+        assert worksheet.tag == f"{{{NS_S}}}worksheet", worksheet.tag
+        cells, last = {}, (-1, -1)
+        for row in (e for e in worksheet.iter() if local(e.tag) == "row"):
+            for cell in (e for e in row if local(e.tag) == "c"):
+                position = cell_position(cell.get("r"))
+                assert position > last, f"{name}: cells out of order at {cell.get('r')}"
+                if row.get("r") is not None:
+                    assert int(row.get("r")) - 1 == position[0], f"{name}: cell {cell.get('r')} in row {row.get('r')}"
+                last = position
+                kind = cell.get("t")
+                value = next((e for e in cell if local(e.tag) == "v"), None)
+                inline = next((e for e in cell if local(e.tag) == "is"), None)
+                if kind == "inlineStr":
+                    assert inline is not None, f"{name}: inlineStr cell {cell.get('r')} has no <is>"
+                    cells[position] = ("s", "".join(t.text or "" for t in inline.iter() if local(t.tag) == "t"))
+                elif value is None:
+                    continue
+                elif kind == "s":
+                    cells[position] = ("s", shared[int(value.text)])
+                elif kind == "str":
+                    cells[position] = ("s", value.text or "")
+                elif kind in ("b", "e", "d"):
+                    cells[position] = (kind, (value.text or "").strip())
+                else:
+                    assert kind in (None, "n"), f"{name}: unknown cell type {kind}"
+                    cells[position] = ("n", Decimal((value.text or "").strip()))
+        sheets.append((name, cells))
+    assert sheets, "XLSX has no sheets"
+    return sheets
+
+
+def ods_inline(node):
+    """ODF paragraph text: spaces, tabs and line breaks are elements, not characters."""
+    text = node.text or ""
+    for child in node:
+        name = local(child.tag)
+        if name == "s":
+            text += " " * int(child.get(f"{{{NS_TEXT}}}c", "1"))
+        elif name == "tab":
+            text += "\t"
+        elif name == "line-break":
+            text += "\n"
+        else:
+            text += ods_inline(child)
+        text += child.tail or ""
+    return text
+
+
+def ods_rows(parent):
+    for child in parent:
+        if local(child.tag) == "table-row":
+            yield child
+        elif local(child.tag) in ("table-row-group", "table-header-rows", "table-rows"):
+            yield from ods_rows(child)
+
+
+def ods_cell_value(cell):
+    kind = cell.get(f"{{{NS_OFFICE}}}value-type")
+    if kind is None:
+        return None
+    if kind in ("float", "percentage", "currency"):
+        return "n", Decimal(cell.get(f"{{{NS_OFFICE}}}value"))
+    if kind == "string":
+        text = "\n".join(ods_inline(p) for p in cell if local(p.tag) == "p")
+        attribute = cell.get(f"{{{NS_OFFICE}}}string-value")
+        assert attribute is None or attribute == text, (attribute, text)
+        return "s", text
+    if kind == "boolean":
+        return "b", cell.get(f"{{{NS_OFFICE}}}boolean-value")
+    if kind == "date":
+        return "d", cell.get(f"{{{NS_OFFICE}}}date-value")
+    raise AssertionError(f"unknown ODS value type {kind}")
+
+
+def ods_sheets(path):
+    """[(table name, {(row, column): (kind, value)})] of an ODS, after the ODF packaging rules."""
+    with zipfile.ZipFile(path) as archive:
+        assert archive.testzip() is None, "corrupt ZIP member"
+        infos = archive.infolist()
+        names = [info.filename for info in infos]
+        assert len(names) == len(set(names)), "duplicate ZIP entries"
+        assert names[0] == "mimetype", f"ODS mimetype must be the first entry, got {names[0]}"
+        assert infos[0].compress_type == zipfile.ZIP_STORED, \
+            "ODS mimetype entry is compressed; ODF packaging requires it stored so the type can be sniffed"
+        assert archive.read("mimetype") == ODS_MIMETYPE.encode("ascii"), archive.read("mimetype")
+        manifest = ElementTree.fromstring(archive.read("META-INF/manifest.xml"))
+        content = ElementTree.fromstring(archive.read("content.xml"))
+    entries = {e.get(f"{{{NS_MANIFEST}}}full-path"): e.get(f"{{{NS_MANIFEST}}}media-type")
+               for e in manifest if local(e.tag) == "file-entry"}
+    assert entries.get("/") == ODS_MIMETYPE and entries.get("content.xml") == "text/xml", entries
+    assert content.tag == f"{{{NS_OFFICE}}}document-content", content.tag
+    spreadsheet = [e for e in content.iter() if local(e.tag) == "spreadsheet"]
+    assert len(spreadsheet) == 1, "ODS needs exactly one office:spreadsheet"
+    sheets = []
+    for table in (e for e in spreadsheet[0] if local(e.tag) == "table"):
+        cells, row = {}, 0
+        for row_node in ods_rows(table):
+            row_repeat = int(row_node.get(f"{{{NS_TABLE}}}number-rows-repeated", "1"))
+            filled, column = [], 0
+            for cell in row_node:
+                if local(cell.tag) not in ("table-cell", "covered-table-cell"):
+                    continue
+                column_repeat = int(cell.get(f"{{{NS_TABLE}}}number-columns-repeated", "1"))
+                value = ods_cell_value(cell)
+                if value is not None:
+                    assert column_repeat <= 1024, "implausible repeated value cells"
+                    filled.extend((column + offset, value) for offset in range(column_repeat))
+                column += column_repeat
+            if filled:
+                assert row_repeat <= 1024, "implausible repeated value rows"
+                for offset in range(row_repeat):
+                    for column, value in filled:
+                        cells[(row + offset, column)] = value
+            row += row_repeat
+        sheets.append((table.get(f"{{{NS_TABLE}}}name"), cells))
+    assert sheets and len({name for name, _ in sheets}) == len(sheets), [name for name, _ in sheets]
+    return sheets
+
+
+def pages_facts(path):
+    """(title, generator, page texts) of the shared engine's Pages package (legacy iWork XML in index.xml)."""
+    sf_p, sf_br, sf_tab, sf_pgbr = (f"{{{NS_SF}}}{name}" for name in ("p", "br", "tab", "pgbr"))
+    with zipfile.ZipFile(path) as archive:
+        assert archive.testzip() is None, "corrupt ZIP member"
+        names = archive.namelist()
+        assert len(names) == len(set(names)), "duplicate ZIP entries"
+        assert "index.xml" in names, f"Pages package has no index.xml: {names}"
+        assert not any(name.lower().endswith(".iwa") or name.startswith("Index/") for name in names), \
+            f"unexpected modern Pages members: {names}"
+        root = ElementTree.fromstring(archive.read("index.xml"))
+    assert root.tag == f"{{{NS_SL}}}document", root.tag
+    assert root.get(f"{{{NS_SL}}}version"), "Pages document has no sl:version"
+    title_string = root.find(f"{{{NS_SF}}}metadata/{{{NS_SF}}}title/{{{NS_SF}}}string")
+    assert title_string is not None, "Pages document has no sf:metadata title"
+    bodies = [e for e in root if e.tag == f"{{{NS_SF}}}text-storage" and e.get(f"{{{NS_SF}}}kind") == "body"]
+    assert len(bodies) == 1, "Pages document needs exactly one body text storage"
+    text_bodies = [e for e in bodies[0] if e.tag == f"{{{NS_SF}}}text-body"]
+    assert len(text_bodies) == 1, "Pages body has no single sf:text-body"
+    pages, current = [], [""]
+
+    def walk(node, inside):
+        inside = inside or node.tag == sf_p
+        if inside and node.text:
+            current[0] += node.text
+        for child in node:
+            if inside and child.tag == sf_br:
+                current[0] += "\n"
+            elif inside and child.tag == sf_tab:
+                current[0] += "\t"
+            elif inside and child.tag == sf_pgbr:
+                pages.append(current[0])
+                current[0] = ""
+            else:
+                walk(child, inside)
+            if inside and child.tail:
+                current[0] += child.tail
+
+    walk(text_bodies[0], False)
+    pages.append(current[0])
+    return title_string.get(f"{{{NS_SFA}}}string"), root.get(f"{{{NS_SL}}}generator"), pages
+
+
+class HtmlFacts(HTMLParser):
+    """Strict reader for exported HTML: balanced tags, head metadata and page/paragraph structure."""
+    VOID = {"meta"}
+    ALLOWED = {"html", "head", "meta", "title", "style", "body", "div", "h2", "p"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.stack, self.tags, self.pages = [], set(), []
+        self.doctype = self.language = self.charset = None
+        self.title = ""
+
+    def handle_decl(self, decl):
+        self.doctype = decl
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        self.tags.add(tag)
+        if tag == "html":
+            self.language = attrs.get("lang")
+        elif tag == "meta":
+            self.charset = attrs.get("charset")
+        elif tag == "div":
+            assert self.stack[-1:] == ["body"] and attrs.get("class") == "page", (self.stack, attrs)
+            self.pages.append(["", []])
+        elif tag == "h2":
+            assert self.stack[-1:] == ["div"], self.stack
+        elif tag == "p":
+            assert self.stack[-1:] == ["div"], self.stack
+            self.pages[-1][1].append("")
+        if tag not in self.VOID:
+            self.stack.append(tag)
+
+    def handle_endtag(self, tag):
+        assert self.stack and self.stack.pop() == tag, f"unbalanced </{tag}>"
+
+    def handle_data(self, data):
+        top = self.stack[-1] if self.stack else None
+        if top == "title":
+            self.title += data
+        elif top == "h2":
+            self.pages[-1][0] += data
+        elif top == "p":
+            self.pages[-1][1][-1] += data
+        else:
+            assert top == "style" or not data.strip(), f"stray text in <{top}>: {data!r}"
+
+
+def html_facts(path):
+    parser = HtmlFacts()
+    parser.feed(path.read_bytes().decode("utf-8"))
+    parser.close()
+    assert not parser.stack, f"unclosed tags: {parser.stack}"
+    return parser
+
+
+def md_pages(path):
+    """Page bodies of Markdown made of '# Page N' sections joined by horizontal rules."""
+    data = path.read_bytes()
+    assert not data.startswith(b"\xef\xbb\xbf") and b"\r" not in data, "unexpected BOM or CR"
+    pages = []
+    for number, chunk in enumerate(data.decode("utf-8").split("\n\n---\n\n"), 1):
+        heading = f"# Page {number}\n\n"
+        assert chunk.startswith(heading), (number, chunk[:60])
+        pages.append(chunk[len(heading):])
+    return pages
+
+
+def epub_navigation(path):
+    """(title, [(resolved href, label)] of the EPUB 3 nav document, resolved spine hrefs); checks the nav wiring."""
+    with zipfile.ZipFile(path) as archive:
+        container = ElementTree.fromstring(archive.read("META-INF/container.xml"))
+        opf_path = next(e.get("full-path") for e in container.iter() if local(e.tag) == "rootfile")
+        opf = ElementTree.fromstring(archive.read(opf_path))
+        base = posixpath.dirname(opf_path)
+        items = {e.get("id"): e for e in opf.iter() if local(e.tag) == "item"}
+        navs = [e for e in items.values() if "nav" in (e.get("properties") or "").split()]
+        assert len(navs) == 1, "EPUB 3 needs exactly one manifest item with properties=nav"
+        nav_name = posixpath.normpath(posixpath.join(base, navs[0].get("href")))
+        nav = ElementTree.fromstring(archive.read(nav_name))
+    version, unique = opf.get("version"), opf.get("unique-identifier")
+    assert version and version.startswith("3"), version
+    assert any(local(e.tag) == "identifier" and e.get("id") == unique for e in opf.iter()), "unique-identifier unresolved"
+    modified = [e.text or "" for e in opf.iter() if local(e.tag) == "meta" and e.get("property") == "dcterms:modified"]
+    assert len(modified) == 1 and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", modified[0]), modified
+    toc = [e for e in nav.iter() if local(e.tag) == "nav" and e.get(f"{{{NS_OPS}}}type") == "toc"]
+    assert len(toc) == 1, "nav document needs exactly one toc"
+    entries = [(posixpath.normpath(posixpath.join(posixpath.dirname(nav_name), a.get("href"))), "".join(a.itertext()).strip())
+               for a in toc[0].iter() if local(a.tag) == "a"]
+    spine = [posixpath.normpath(posixpath.join(base, items[e.get("idref")].get("href")))
+             for e in opf.iter() if local(e.tag) == "itemref"]
+    title = next((e.text or "" for e in opf.iter() if local(e.tag) == "title"), "")
+    return title, entries, spine
 
 
 # ----- Fixture builders (stdlib XML/ZIP only) -----
@@ -428,8 +757,12 @@ def build_ods(path, sheets):
         ElementTree.fromstring(archive.read("META-INF/manifest.xml"))
 
 
-def build_docx(path):
-    paragraphs = "".join(f'<w:p><w:r><w:t xml:space="preserve">{escape(line)}</w:t></w:r></w:p>' for line in DOC_LINES)
+def build_docx(path, pages=None):
+    """DOCX with one paragraph per line; several pages are separated by a page-break paragraph."""
+    page_break = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'
+    paragraphs = page_break.join(
+        "".join(f'<w:p><w:r><w:t xml:space="preserve">{escape(line)}</w:t></w:r></w:p>' for line in lines)
+        for lines in (pages or [DOC_LINES]))
     document = (XML_DECL + f'<w:document xmlns:w="{NS_W}"><w:body>{paragraphs}'
                 '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" '
                 'w:header="708" w:footer="708" w:gutter="0"/></w:sectPr></w:body></w:document>')
@@ -444,16 +777,7 @@ def build_docx(path):
         opc_check(archive)
 
 
-def build_office_pdf(path):
-    """One 200x200 pt page: a black 100x40 rectangle and a line of text."""
-    content = f"0 0 0 rg 20 20 100 40 re f BT /F1 14 Tf 20 150 Td ({PDF_MARKER}) Tj ET".encode("ascii")
-    objects = [
-        b"<< /Type /Catalog /Pages 2 0 R >>",
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
-        f"<< /Length {len(content)} >>\nstream\n".encode() + content + b"\nendstream",
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-    ]
+def write_pdf(path, objects):
     body = bytearray(b"%PDF-1.4\n")
     offsets = []
     for number, payload in enumerate(objects, 1):
@@ -467,8 +791,36 @@ def build_office_pdf(path):
     path.write_bytes(bytes(body))
 
 
+def build_office_pdf(path):
+    """One 200x200 pt page: a black 100x40 rectangle and a line of text."""
+    content = f"0 0 0 rg 20 20 100 40 re f BT /F1 14 Tf 20 150 Td ({PDF_MARKER}) Tj ET".encode("ascii")
+    write_pdf(path, [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        f"<< /Length {len(content)} >>\nstream\n".encode() + content + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ])
+
+
+def build_text_pdf(path):
+    """PDF_TEXT_PAGES as 200x200 pt pages: one BT/ET text object per line, no graphics."""
+    font = 3 + 2 * len(PDF_TEXT_PAGES)
+    kids = " ".join(f"{3 + 2 * index} 0 R" for index in range(len(PDF_TEXT_PAGES)))
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>",
+               f"<< /Type /Pages /Kids [{kids}] /Count {len(PDF_TEXT_PAGES)} >>".encode()]
+    for index, lines in enumerate(PDF_TEXT_PAGES):
+        escaped = [line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)") for line in lines]
+        content = "".join(f"BT /F1 12 Tf 20 {150 - 20 * row} Td ({line}) Tj ET\n" for row, line in enumerate(escaped)).encode("ascii")
+        objects.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents {4 + 2 * index} 0 R "
+                       f"/Resources << /Font << /F1 {font} 0 R >> >> >>".encode())
+        objects.append(f"<< /Length {len(content)} >>\nstream\n".encode() + content + b"\nendstream")
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    write_pdf(path, objects)
+
+
 def check_office_conversions(xdo, wait_for, environment, source_window, wheel, app_pid, scratch, legacy=False, routes=None):
-    """Modern matrix by default (13 routes); legacy=True runs only the separate PPT/XLS diagnostic.
+    """Modern matrix by default (23 routes); legacy=True runs only the separate PPT/XLS diagnostic.
 
     `routes` optionally restricts to named routes for a focused rerun; names outside the mode are an error.
     """
@@ -667,6 +1019,68 @@ def check_office_conversions(xdo, wait_for, environment, source_window, wheel, a
         assert shapes[0] >= 2, f"PPTX slide kept {shapes[0]} shapes, need text and graphic"
         assert abs(size[0] - size[1]) <= 0.01 * size[0] and 2_400_000 <= size[0] <= 2_700_000, size
 
+    # ----- Text-family target validators (PDF graphics are deliberately not asserted for these) -----
+    def check_tables(reader, sheets):
+        def check(path):
+            got = reader(path)
+            assert [name for name, _ in got] == list(sheets), ([name for name, _ in got], list(sheets))
+            for (name, cells), table in zip(got, sheets.values()):
+                assert cells == expected_cells(table), (name, cells)
+        return check
+
+    def check_pages_package(stem, pages, trim=False):
+        def check(path):
+            title, generator, got = pages_facts(path)
+            assert title == stem, (title, stem)
+            assert generator, "Pages document names no generator"
+            if trim:  # the PDF text extractor ends each page's text with a line break
+                got = [page.rstrip("\n") for page in got]
+            assert got == ["\n".join(lines) for lines in pages], got
+        return check
+
+    def check_html(stem, pages):
+        def check(path):
+            facts = html_facts(path)
+            assert (facts.doctype or "").lower() == "doctype html", facts.doctype
+            assert facts.language == "en" and (facts.charset or "").lower() == "utf-8", (facts.language, facts.charset)
+            assert facts.tags <= HtmlFacts.ALLOWED, f"unexpected elements (text must be escaped): {sorted(facts.tags - HtmlFacts.ALLOWED)}"
+            assert facts.title == stem, (facts.title, stem)
+            assert facts.pages == [[f"Page {number}", list(lines)] for number, lines in enumerate(pages, 1)], facts.pages
+        return check
+
+    def check_markdown(pages):
+        def check(path):
+            assert md_pages(path) == ["\n".join(lines) for lines in pages], md_pages(path)
+        return check
+
+    def check_pdf_txt(pages):
+        def check(path):
+            expected = "\n\n".join("\n".join(lines) for lines in pages).encode("utf-8")
+            assert path.read_bytes() == expected, path.read_bytes()
+        return check
+
+    def check_pdf_xlsx(pages):
+        """Engine contract: one sheet, column A only, a 'Page N' row then one row per non-empty text line."""
+        def check(path):
+            sheets = xlsx_sheets(path)
+            assert len(sheets) == 1, [name for name, _ in sheets]
+            rows = []
+            for number, lines in enumerate(pages, 1):
+                rows.append(f"Page {number}")
+                rows.extend(lines)
+            assert sheets[0][1] == {(row, 0): ("s", text) for row, text in enumerate(rows)}, sheets[0]
+        return check
+
+    def check_pdf_epub(stem, pages):
+        def check(path):
+            got = [page.rstrip("\n") for page in epub_pages(path)]
+            assert got == ["\n".join(lines) for lines in pages], got
+            title, entries, spine = epub_navigation(path)
+            assert title == stem, (title, stem)
+            assert [label for _, label in entries] == [f"Page {number}" for number in range(1, len(pages) + 1)], entries
+            assert [href for href, _ in entries] == spine, (entries, spine)
+        return check
+
     def source_report(directory):
         """Per source: what the core's bounded 8192-byte content sniff can see (detection.rs SNIFF_LIMIT)."""
         needle = LEGACY_PPT_STREAM
@@ -775,12 +1189,12 @@ def check_office_conversions(xdo, wait_for, environment, source_window, wheel, a
 
     current_directory = [None]
 
-    def scenario(name, files, label, extension, expect, timeout, absent=(), decoys=None, after=None):
+    def scenario(name, files, label, extension, expect, timeout, absent=(), decoys=None, after=None, group=None):
         """One real wheel conversion of every file in `files`; `expect(source)` yields (output name, validator)."""
         if name not in selected:
             return
         ran.add(name)
-        directory = scratch / f"office-{name}"
+        directory = scratch / (f"office-{name}-{group}" if group else f"office-{name}")
         current_directory[0] = directory
         directory.mkdir()
         sources = []
@@ -891,16 +1305,21 @@ def check_office_conversions(xdo, wait_for, environment, source_window, wheel, a
         "sheet_legacy": single,
         "sheets_two": SHEETS_TWO,
     }
-    modern_sheet_files = [
+    xlsx_only_files = [
         ("sheet_ooxml.xlsx", lambda path: build_xlsx(path, single)),
-        ("sheet_odf.ods", lambda path: build_ods(path, single)),
         ("sheets_two.xlsx", lambda path: build_xlsx(path, SHEETS_TWO)),
     ]
+    ods_only_files = [
+        ("sheet_odf.ods", lambda path: build_ods(path, single)),
+        ("sheets_two.ods", lambda path: build_ods(path, SHEETS_TWO)),
+    ]
+    modern_sheet_groups = [("xlsx", xlsx_only_files), ("ods", ods_only_files)]
     legacy_sheet_files = [
         ("sheet_legacy.xls", legacy_builder("sheet_legacy", lambda path: build_xlsx(path, single), "xlsx",
                                             "xls:MS Excel 97", "xls", LEGACY_XLS_STREAMS)),
     ]
-    sheet_files = legacy_sheet_files if legacy else modern_sheet_files
+    legacy_sheet_groups = [("xls", legacy_sheet_files)]
+    sheet_groups = legacy_sheet_groups if legacy else modern_sheet_groups
     sheet_absent = ("DOCX", "PPTX", "TXT", "JPG", "PNG", "HTML", "MD", "EPUB")
 
     def delimited_expect(extension, delimiter):
@@ -915,9 +1334,14 @@ def check_office_conversions(xdo, wait_for, environment, source_window, wheel, a
     def sheet_pdf_expect(source):
         return [(f"{source.stem}_converted_pdf.pdf", check_sheets_pdf(workbooks[source.stem]))]
 
-    scenario("sheets-csv", sheet_files, "CSV", "csv", delimited_expect("csv", ","), NATIVE_TIMEOUT, absent=sheet_absent)
-    scenario("sheets-tsv", sheet_files, "TSV", "tsv", delimited_expect("tsv", "\t"), NATIVE_TIMEOUT, absent=sheet_absent)
-    scenario("sheets-pdf", sheet_files, "PDF", "pdf", sheet_pdf_expect, NATIVE_TIMEOUT, absent=sheet_absent)
+    # Different input formats never show the wheel, so XLSX and ODS run as separate homogeneous batches
+    # (same fixtures, same validators, same collision/multi-sheet expectations as before).
+    for group, group_files in sheet_groups:
+        scenario("sheets-csv", group_files, "CSV", "csv", delimited_expect("csv", ","), NATIVE_TIMEOUT, absent=sheet_absent, group=group)
+    for group, group_files in sheet_groups:
+        scenario("sheets-tsv", group_files, "TSV", "tsv", delimited_expect("tsv", "\t"), NATIVE_TIMEOUT, absent=sheet_absent, group=group)
+    for group, group_files in sheet_groups:
+        scenario("sheets-pdf", group_files, "PDF", "pdf", sheet_pdf_expect, NATIVE_TIMEOUT, absent=sheet_absent, group=group)
 
     # ----- Document family (TXT also proves no-clobber publication) -----
     doc_files = [("doc_ooxml.docx", build_docx)]
@@ -942,6 +1366,61 @@ def check_office_conversions(xdo, wait_for, environment, source_window, wheel, a
     scenario("pdf-png", pdf_files, "PNG", "png",
              lambda s: [(f"{s.stem}_converted_png.png", check_raster("PNG", PDF_PIXELS_300, 2, PDF_RECT_CENTER, PDF_TEXT_BAND))],
              NATIVE_TIMEOUT, absent=pdf_absent)
+
+    # ----- Remaining Spreadsheet targets: XLSX <-> ODS (native; each source kind alone, no identity target) -----
+    # xlsx_only_files / ods_only_files are defined with the Spreadsheet family above (one homogeneous group each).
+
+    def workbook_expect(extension, reader):
+        def expect(source):
+            return [(f"{source.stem}_converted_{extension}.{extension}", check_tables(reader, workbooks[source.stem]))]
+        return expect
+
+    scenario("sheets-ods", xlsx_only_files, "ODS", "ods", workbook_expect("ods", ods_sheets), NATIVE_TIMEOUT, absent=sheet_absent)
+    scenario("sheets-xlsx", ods_only_files, "XLSX", "xlsx", workbook_expect("xlsx", xlsx_sheets), NATIVE_TIMEOUT, absent=sheet_absent)
+
+    # ----- Remaining Document targets: PAGES, Markdown, HTML (native) -----
+    marked_doc_files = [
+        ("doc_ooxml.docx", build_docx),
+        ("doc_marked.docx", lambda path: build_docx(path, DOC_MARKED_PAGES)),
+    ]
+    document_pages = {"doc_ooxml": [DOC_LINES], "doc_marked": DOC_MARKED_PAGES}
+
+    def document_expect(extension, check):
+        def expect(source):
+            return [(f"{source.stem}_converted_{extension}.{extension}", check(source.stem, document_pages[source.stem]))]
+        return expect
+
+    scenario("docx-pages", marked_doc_files, "PAGES", "pages", document_expect("pages", check_pages_package),
+             NATIVE_TIMEOUT, absent=doc_absent)
+    scenario("docx-md", marked_doc_files, "Markdown", "md", document_expect("md", lambda stem, pages: check_markdown(pages)),
+             NATIVE_TIMEOUT, absent=doc_absent)
+    scenario("docx-html", marked_doc_files, "HTML", "html", document_expect("html", check_html),
+             NATIVE_TIMEOUT, absent=doc_absent)
+
+    # ----- Remaining PDF targets: PAGES, XLSX, EPUB, TXT, MD (native text export of every page) -----
+    text_pdf_files = [("paper_one.pdf", build_office_pdf), ("paper_two.pdf", build_text_pdf)]
+    pdf_source_pages = {"paper_one": [[PDF_MARKER]], "paper_two": PDF_TEXT_PAGES}
+
+    def pdf_text_expect(extension, check):
+        def expect(source):
+            pages = pdf_source_pages[source.stem]
+            count, _ = pdf_facts(source)
+            assert count == len(pages), (source.name, count)
+            for number, lines in enumerate(pages, 1):  # the fixture itself is confirmed by Poppler, not assumed
+                assert pdf_page_lines(source, number) == lines, (source.name, number, pdf_page_lines(source, number))
+            return [(f"{source.stem}_converted_{extension}.{extension}", check(source.stem, pages))]
+        return expect
+
+    scenario("pdf-pages", text_pdf_files, "PAGES", "pages",
+             pdf_text_expect("pages", lambda stem, pages: check_pages_package(stem, pages, trim=True)),
+             NATIVE_TIMEOUT, absent=pdf_absent)
+    scenario("pdf-xlsx", text_pdf_files, "XLSX", "xlsx",
+             pdf_text_expect("xlsx", lambda stem, pages: check_pdf_xlsx(pages)), NATIVE_TIMEOUT, absent=pdf_absent)
+    scenario("pdf-epub", text_pdf_files, "EPUB", "epub", pdf_text_expect("epub", check_pdf_epub), NATIVE_TIMEOUT, absent=pdf_absent)
+    scenario("pdf-txt", text_pdf_files, "TXT", "txt",
+             pdf_text_expect("txt", lambda stem, pages: check_pdf_txt(pages)), NATIVE_TIMEOUT, absent=pdf_absent)
+    scenario("pdf-md", text_pdf_files, "MD", "md",
+             pdf_text_expect("md", lambda stem, pages: check_markdown(pages)), NATIVE_TIMEOUT, absent=pdf_absent)
     unrun = sorted(set(selected) - ran)
     assert not unrun, ("selected routes never ran", unrun)
     if legacy:
@@ -954,6 +1433,7 @@ def check_office_conversions(xdo, wait_for, environment, source_window, wheel, a
             f"MODERN OFFICE MATRIX ({len(ran)} of {len(MODERN_ROUTES)} routes) is NOT complete office acceptance: legacy PPT/XLS "
             "sources are deliberately excluded here and stay a separate failing diagnostic in --convert-office-legacy "
             "(known defects preserved, nothing skipped as passing); Slide sources are only PDF/JPG/PNG targets; "
-            "Spreadsheet XLSX/ODS targets, Document DOCX/PAGES/Markdown/HTML targets and PDF PAGES/XLSX/EPUB/TXT/MD "
-            "targets are outside this matrix; the mixed-kind selection defect stays isolated in --convert-mixed"
+            "PDF-source graphics are asserted only for DOCX, PPTX, JPG and PNG (the TXT, MD, XLSX, EPUB and PAGES exports are "
+            "validated for text, page order and package structure); PAGES is the engine's legacy iWork XML package, not "
+            "Apple's current proprietary format; mixed-format selections (e.g. XLSX+ODS) never show the wheel, so each batch is one format and no-wheel eligibility is covered by --convert-mixed"
         )

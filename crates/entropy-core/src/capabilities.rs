@@ -1,8 +1,9 @@
 //! Contextual capability registry.
 //!
 //! Given a selection of detected files, this module determines which operations
-//! are available. Mixed selections receive the *exact intersection* of per-file
-//! capabilities. Empty selections produce no actions.
+//! are available. A wheel is offered only for a selection of one format (any
+//! number of files with the same detected MIME identity); mixed formats, even
+//! within one kind, receive no wheel. Empty selections produce no actions.
 
 use serde::{Deserialize, Serialize};
 
@@ -636,13 +637,126 @@ pub fn common_capabilities(files: &[DetectedFile]) -> Vec<Capability> {
 
     common
 }
+
+// ---------------------------------------------------------------------------
+// Selection format compatibility
+// ---------------------------------------------------------------------------
+
+/// MIME types that name no concrete format. A file detected as one of these
+/// can never be proven to match another file, so multi-file selections fail
+/// closed.
+const GENERIC_MIMES: &[&str] = &["", "application/octet-stream", "application/x-ole-storage"];
+
+/// Alias MIME type → canonical MIME type for the same format.
+const MIME_ALIASES: &[(&str, &str)] = &[
+    ("image/jpg", "image/jpeg"),
+    ("image/pjpeg", "image/jpeg"),
+    ("image/tif", "image/tiff"),
+    ("image/x-tiff", "image/tiff"),
+    ("image/x-ms-bmp", "image/bmp"),
+    ("image/x-bmp", "image/bmp"),
+    ("image/heif", "image/heic"),
+    ("audio/mp3", "audio/mpeg"),
+    ("audio/mpeg3", "audio/mpeg"),
+    ("audio/x-mpeg", "audio/mpeg"),
+    ("audio/x-wav", "audio/wav"),
+    ("audio/wave", "audio/wav"),
+    ("audio/vnd.wave", "audio/wav"),
+    ("audio/x-flac", "audio/flac"),
+    ("audio/aiff", "audio/x-aiff"),
+    ("audio/x-m4a", "audio/mp4"),
+    ("audio/x-aac", "audio/aac"),
+    ("video/avi", "video/x-msvideo"),
+    ("video/msvideo", "video/x-msvideo"),
+    ("application/x-zip-compressed", "application/zip"),
+    ("application/x-gzip", "application/gzip"),
+    ("application/x-rar-compressed", "application/vnd.rar"),
+    ("application/x-rar", "application/vnd.rar"),
+    ("text/x-subrip", "application/x-subrip"),
+    ("application/x-srt", "application/x-subrip"),
+    ("text/srt", "application/x-subrip"),
+    ("application/rtf", "text/rtf"),
+    ("application/x-rtf", "text/rtf"),
+    ("text/x-markdown", "text/markdown"),
+    ("application/powerpoint", "application/vnd.ms-powerpoint"),
+    (
+        "application/x-mspowerpoint",
+        "application/vnd.ms-powerpoint",
+    ),
+    ("application/msexcel", "application/vnd.ms-excel"),
+    ("application/x-msexcel", "application/vnd.ms-excel"),
+    (
+        "application/x-vnd.oasis.opendocument.spreadsheet",
+        "application/vnd.oasis.opendocument.spreadsheet",
+    ),
+];
+
+/// MIME type without parameters, folded onto its canonical alias.
+fn canonical_mime(mime: &str) -> &str {
+    let base = mime.split(';').next().unwrap_or(mime).trim();
+    MIME_ALIASES
+        .iter()
+        .find(|(alias, _)| base.eq_ignore_ascii_case(alias))
+        .map_or(base, |(_, canonical)| *canonical)
+}
+
+/// Extension of a plain-text file. `text/plain` is the one MIME type shared
+/// by unrelated text formats, so only there the extension disambiguates.
+fn plain_text_extension(path: &std::path::Path) -> Option<&str> {
+    let extension = path.extension()?.to_str()?;
+    Some(if extension.eq_ignore_ascii_case("text") {
+        "txt"
+    } else {
+        extension
+    })
+}
+
+/// Whether a MIME type names no concrete format.
+fn is_generic_mime(mime: &str) -> bool {
+    GENERIC_MIMES
+        .iter()
+        .any(|generic| mime.eq_ignore_ascii_case(generic))
+}
+
+/// Whether two detected files are in the same format: same kind and same
+/// canonical content MIME (not the file extension, except for generic
+/// `text/plain`). A generic MIME never matches, not even itself.
+fn same_format(a: &DetectedFile, b: &DetectedFile) -> bool {
+    if a.kind != b.kind {
+        return false;
+    }
+    let (a_mime, b_mime) = (canonical_mime(&a.mime), canonical_mime(&b.mime));
+    if is_generic_mime(a_mime) || is_generic_mime(b_mime) || !a_mime.eq_ignore_ascii_case(b_mime) {
+        return false;
+    }
+    if !a_mime.eq_ignore_ascii_case("text/plain") {
+        return true;
+    }
+    match (plain_text_extension(&a.path), plain_text_extension(&b.path)) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+/// Whether every file in the selection has one format, so a wheel may be
+/// offered. Zero or one file is always compatible (a lone file of unknown
+/// format keeps its file actions); two or more files need a provable common
+/// format, so an undetermined format fails closed.
+pub fn selection_formats_compatible(files: &[DetectedFile]) -> bool {
+    match files {
+        [] | [_] => true,
+        [first, rest @ ..] => rest.iter().all(|file| same_format(first, file)),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Three Independent Wheels Contextual Capability Generators
 // ---------------------------------------------------------------------------
 
 /// Generate contextual items for the Conversion Wheel (Shift + Drag).
 /// Displays target output formats supported for the dragged files.
-pub fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
+pub(crate) fn conversion_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
     if files.is_empty() {
         return Vec::new();
     }
@@ -1125,7 +1239,7 @@ fn is_zip_office_mime(mime: &str) -> bool {
 
 /// Generate contextual items for the Processing Tools Wheel (Ctrl + Drag).
 /// Displays operations such as compression, resizing, cropping, trimming, and PDF organization.
-pub fn processing_tools_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
+pub(crate) fn processing_tools_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
     if files.is_empty() {
         return Vec::new();
     }
@@ -1403,7 +1517,7 @@ pub fn processing_tools_wheel_items(files: &[DetectedFile]) -> Vec<WheelItem> {
 
 /// Generate contextual items for the File Actions Wheel (Alt + Drag).
 /// Displays operations such as copying, moving, duplicating, copying paths, and other file-management actions.
-pub fn file_actions_wheel_items(_files: &[DetectedFile]) -> Vec<WheelItem> {
+pub(crate) fn file_actions_wheel_items(_files: &[DetectedFile]) -> Vec<WheelItem> {
     vec![
         WheelItem {
             action: WheelAction::FileAction(FileManagementAction::Share),
@@ -1480,11 +1594,17 @@ pub struct HiddenWheelAction {
 
 /// Return the wheel items for the given category and selection, minus any
 /// action the user hid for a file kind present in the selection.
+///
+/// A selection of more than one format yields no items in every category:
+/// this is the single boundary through which all frontends obtain wheel items.
 pub fn wheel_items_for_category(
     category: WheelCategory,
     files: &[DetectedFile],
     hidden: &[HiddenWheelAction],
 ) -> Vec<WheelItem> {
+    if !selection_formats_compatible(files) {
+        return Vec::new();
+    }
     let mut items = match category {
         WheelCategory::Conversion => conversion_wheel_items(files),
         WheelCategory::ProcessingTools => processing_tools_wheel_items(files),
@@ -1980,7 +2100,7 @@ mod tests {
     }
 
     #[test]
-    fn hidden_actions_apply_only_to_their_kind_and_any_kind_in_mixed_selection() {
+    fn hidden_actions_apply_to_their_kind_and_mixed_formats_get_no_wheel() {
         let copy = WheelAction::FileAction(FileManagementAction::Copy);
         let hidden = [HiddenWheelAction {
             kind: FileKind::Image,
@@ -1995,7 +2115,207 @@ mod tests {
         };
         assert!(!has_copy(std::slice::from_ref(&img)));
         assert!(has_copy(std::slice::from_ref(&pdf)));
-        assert!(!has_copy(&[img, pdf]), "hidden for any kind present");
+        assert!(!has_copy(&[img.clone(), img]), "hidden for the image kind");
+        assert!(has_copy(&[pdf.clone(), pdf]));
+    }
+
+    fn detected(kind: FileKind, name: &str, mime: &str) -> DetectedFile {
+        DetectedFile {
+            path: PathBuf::from(name),
+            kind,
+            mime: mime.to_owned(),
+            size: 1024,
+        }
+    }
+
+    const CATEGORIES: [WheelCategory; 3] = [
+        WheelCategory::Conversion,
+        WheelCategory::ProcessingTools,
+        WheelCategory::FileActions,
+    ];
+
+    fn assert_no_wheel(files: &[DetectedFile]) {
+        assert!(!selection_formats_compatible(files), "{files:?}");
+        for category in CATEGORIES {
+            assert!(
+                wheel_items_for_category(category, files, &[]).is_empty(),
+                "{category:?} offered items for {files:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn different_formats_get_no_wheel_in_any_category_in_both_orders() {
+        let png = detected(FileKind::Image, "a.png", "image/png");
+        let jpeg = detected(FileKind::Image, "b.jpg", "image/jpeg");
+        let pdf = detected(FileKind::Pdf, "c.pdf", "application/pdf");
+        let mp4 = detected(FileKind::Video, "d.mp4", "video/mp4");
+        let webm = detected(FileKind::Video, "e.webm", "video/webm");
+        let wav = detected(FileKind::Audio, "f.wav", "audio/wav");
+        let mp3 = detected(FileKind::Audio, "g.mp3", "audio/mpeg");
+        for (a, b) in [
+            (&png, &jpeg),
+            (&mp4, &webm),
+            (&mp4, &wav),
+            (&wav, &mp3),
+            (&png, &pdf),
+            (&png, &mp4),
+        ] {
+            assert_no_wheel(&[a.clone(), b.clone()]);
+            assert_no_wheel(&[b.clone(), a.clone()]);
+        }
+        // One odd file among otherwise identical ones also blocks the wheel.
+        assert_no_wheel(&[png.clone(), png.clone(), jpeg]);
+        assert_no_wheel(&[make_file(FileKind::Image), make_file(FileKind::Audio)]);
+        assert_no_wheel(&[make_file(FileKind::Pdf), make_file(FileKind::Unknown)]);
+    }
+
+    #[test]
+    fn several_files_of_one_format_keep_the_single_file_items_and_order() {
+        for (kind, mime) in [
+            (FileKind::Image, "image/png"),
+            (FileKind::Image, "image/jpeg"),
+            (FileKind::Video, "video/mp4"),
+            (FileKind::Audio, "audio/wav"),
+            (FileKind::Pdf, "application/pdf"),
+            (FileKind::Archive, "application/zip"),
+            (FileKind::Directory, "inode/directory"),
+        ] {
+            let one = detected(kind, "one", mime);
+            let many = [one.clone(), detected(kind, "two", mime), one.clone()];
+            assert!(selection_formats_compatible(&many), "{mime}");
+            for category in CATEGORIES {
+                let single = wheel_items_for_category(category, std::slice::from_ref(&one), &[]);
+                let multi = wheel_items_for_category(category, &many, &[]);
+                if category == WheelCategory::FileActions || kind == FileKind::Image {
+                    assert!(!single.is_empty(), "{mime} {category:?}");
+                }
+                // The only batch-only action is Merge, offered for several PDFs
+                // right after the first Tools item.
+                let mut expected: Vec<_> = single.iter().map(|i| i.action).collect();
+                if kind == FileKind::Pdf && category == WheelCategory::ProcessingTools {
+                    expected.insert(1, WheelAction::Tool(OperationId::Merge));
+                }
+                assert_eq!(
+                    expected,
+                    multi.iter().map(|i| i.action).collect::<Vec<_>>(),
+                    "{mime} {category:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn format_aliases_are_one_format() {
+        for (a, b) in [
+            ("image/jpeg", "image/jpg"),
+            ("image/jpeg", "image/pjpeg"),
+            ("image/tiff", "image/tif"),
+            ("image/tiff", "image/x-tiff"),
+            ("image/bmp", "image/x-ms-bmp"),
+            ("image/heic", "image/heif"),
+            ("audio/mpeg", "audio/mp3"),
+            ("audio/wav", "audio/x-wav"),
+            ("video/x-msvideo", "video/avi"),
+            ("application/gzip", "application/x-gzip"),
+            ("image/jpeg", "IMAGE/JPEG; charset=binary"),
+        ] {
+            let kind = if a.starts_with("audio") {
+                FileKind::Audio
+            } else if a.starts_with("video") {
+                FileKind::Video
+            } else if a.starts_with("application") {
+                FileKind::Archive
+            } else {
+                FileKind::Image
+            };
+            let files = [detected(kind, "first", a), detected(kind, "second", b)];
+            assert!(selection_formats_compatible(&files), "{a} vs {b}");
+            assert!(selection_formats_compatible(&[
+                files[1].clone(),
+                files[0].clone()
+            ]));
+            assert!(
+                !wheel_items_for_category(WheelCategory::Conversion, &files, &[]).is_empty(),
+                "{a} vs {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn content_mime_decides_not_the_extension() {
+        // PNG bytes named like a JPEG next to a real JPEG: different formats.
+        let png_named_jpg = detected(FileKind::Image, "photo.jpg", "image/png");
+        let jpeg = detected(FileKind::Image, "real.jpg", "image/jpeg");
+        assert_no_wheel(&[png_named_jpg.clone(), jpeg]);
+        // PNG bytes under two different extensions: one format.
+        let png = detected(FileKind::Image, "plain.png", "image/png");
+        assert!(selection_formats_compatible(&[png_named_jpg, png]));
+    }
+
+    #[test]
+    fn undetermined_format_fails_closed_but_a_lone_file_keeps_file_actions() {
+        let blob = detected(FileKind::Unknown, "a.bin", "application/octet-stream");
+        let ole = detected(FileKind::Unknown, "b.dat", "application/x-ole-storage");
+        let empty_mime = detected(FileKind::Unknown, "c", "");
+        assert_no_wheel(&[blob.clone(), blob.clone()]);
+        assert_no_wheel(&[ole.clone(), ole]);
+        assert_no_wheel(&[empty_mime.clone(), empty_mime]);
+        assert_no_wheel(&[blob.clone(), make_file(FileKind::Image)]);
+        assert!(
+            !wheel_items_for_category(WheelCategory::FileActions, std::slice::from_ref(&blob), &[])
+                .is_empty()
+        );
+        // A concrete but unsupported MIME shared by every file is one format.
+        let psd = detected(FileKind::Unknown, "x.psd", "image/vnd.adobe.photoshop");
+        assert!(selection_formats_compatible(&[psd.clone(), psd]));
+    }
+
+    #[test]
+    fn distinct_office_formats_are_not_aliases() {
+        const PPTX: &str =
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+        const PPSX: &str = "application/vnd.openxmlformats-officedocument.presentationml.slideshow";
+        const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+        const XLTX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.template";
+        const XLSM: &str = "application/vnd.ms-excel.sheet.macroEnabled.12";
+        let slides = |name: &str, mime: &str| detected(FileKind::Slide, name, mime);
+        let sheets = |name: &str, mime: &str| detected(FileKind::Spreadsheet, name, mime);
+        let (a, b) = (slides("a.pptx", PPTX), slides("b.ppsx", PPSX));
+        assert_no_wheel(&[a.clone(), b.clone()]);
+        assert_no_wheel(&[b, a]);
+        for (a, b) in [
+            (sheets("a.xlsx", XLSX), sheets("b.xltx", XLTX)),
+            (sheets("a.xlsx", XLSX), sheets("c.xlsm", XLSM)),
+            (sheets("b.xltx", XLTX), sheets("c.xlsm", XLSM)),
+        ] {
+            assert_no_wheel(&[a.clone(), b.clone()]);
+            assert_no_wheel(&[b, a]);
+        }
+        // Identical formats still match.
+        assert!(selection_formats_compatible(&[
+            slides("a.pptx", PPTX),
+            slides("b.pptx", PPTX)
+        ]));
+        assert!(selection_formats_compatible(&[
+            sheets("a.xlsx", XLSX),
+            sheets("b.xlsx", XLSX)
+        ]));
+    }
+
+    #[test]
+    fn folders_match_only_folders_and_plain_text_needs_one_extension() {
+        let dir = detected(FileKind::Directory, "a", "inode/directory");
+        let other_dir = detected(FileKind::Directory, "b", "inode/directory");
+        let file = detected(FileKind::Document, "c.txt", "text/plain");
+        assert!(selection_formats_compatible(&[dir.clone(), other_dir]));
+        assert_no_wheel(&[dir, file.clone()]);
+        let text = detected(FileKind::Document, "d.TEXT", "text/plain");
+        let log = detected(FileKind::Document, "e.log", "text/plain");
+        let bare = detected(FileKind::Document, "README", "text/plain");
+        assert!(selection_formats_compatible(&[file.clone(), text]));
+        assert_no_wheel(&[file.clone(), log]);
+        assert_no_wheel(&[file, bare]);
     }
 
     #[test]
@@ -2046,46 +2366,6 @@ mod tests {
     }
 
     #[test]
-    fn mixed_conversion_targets_are_the_exact_intersection_in_both_orders() {
-        let image = make_file(FileKind::Image);
-        let pdf = make_file(FileKind::Pdf);
-        for files in [[image.clone(), pdf.clone()], [pdf, image]] {
-            let formats: std::collections::HashSet<_> = conversion_wheel_items(&files)
-                .into_iter()
-                .map(|item| item.action)
-                .collect();
-            assert_eq!(
-                formats,
-                std::collections::HashSet::from([
-                    WheelAction::Convert(ConvertFormat::Jpeg),
-                    WheelAction::Convert(ConvertFormat::Png),
-                ])
-            );
-        }
-        assert!(
-            conversion_wheel_items(&[make_file(FileKind::Image), make_file(FileKind::Audio),])
-                .is_empty()
-        );
-        assert!(
-            conversion_wheel_items(&[make_file(FileKind::Pdf), make_file(FileKind::Unknown),])
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn mixed_tools_never_offer_an_operation_unsupported_by_one_input() {
-        let files = [make_file(FileKind::Image), make_file(FileKind::Video)];
-        let tools = processing_tools_wheel_items(&files);
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].action, WheelAction::Tool(OperationId::Compress));
-        assert!(
-            !processing_tools_wheel_items(&[make_file(FileKind::Pdf), make_file(FileKind::Image),])
-                .iter()
-                .any(|item| item.action == WheelAction::Tool(OperationId::OrganizePdf))
-        );
-    }
-
-    #[test]
     fn content_loss_and_selection_loss_do_not_depend_on_first_file() {
         let pdf_items = conversion_wheel_items(&[make_file(FileKind::Pdf)]);
         assert!(pdf_items.iter().all(|item| item.loss == LossClass::Lossy));
@@ -2105,18 +2385,19 @@ mod tests {
         );
         let mut webp = make_file(FileKind::Image);
         webp.mime = "image/webp".into();
-        for files in [[jpeg.clone(), webp.clone()], [webp, jpeg]] {
+        for files in [[jpeg.clone(), webp.clone()], [webp, jpeg.clone()]] {
             let rotate = common_capabilities(&files)
                 .into_iter()
                 .find(|cap| cap.operation == OperationId::Rotate)
                 .unwrap();
             assert_eq!(rotate.loss, LossClass::Lossy);
-            let wheel_rotate = processing_tools_wheel_items(&files)
+        }
+        let wheel_rotate =
+            wheel_items_for_category(WheelCategory::ProcessingTools, &[jpeg.clone(), jpeg], &[])
                 .into_iter()
                 .find(|item| item.action == WheelAction::Tool(OperationId::Rotate))
                 .unwrap();
-            assert_eq!(wheel_rotate.loss, rotate.loss);
-        }
+        assert_eq!(wheel_rotate.loss, LossClass::Lossless);
     }
 
     #[test]

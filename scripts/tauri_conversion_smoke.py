@@ -3,7 +3,7 @@
 
 Run only through smoke-tauri-wheel.py --convert-kinds (10 homogeneous routes), --convert-images
 (PNG -> 7 targets and 7 real input formats -> PNG) or
---convert-mixed (separate failing mixed PNG+PDF diagnostic) (private nonzero display, private
+--convert-mixed (different-format selections: native no-wheel eligibility, with a same-format positive control) (private nonzero display, private
 bus, ENTROPY_INSTALL_ROOT pointing at the verified private bundle). Each scenario puts
 one generated fixture (or a mixed pair) in its own directory, navigates real Dolphin
 there, selects everything, holds Shift, moves the pointer to the wedge found through
@@ -18,8 +18,11 @@ A selection of several files offers the intersection of those lists (PNG + PDF: 
 A missing wedge fails with the offered labels; nothing is skipped.
 """
 import csv
+import gzip
 import hashlib
+import importlib.util
 import html.parser
+import io
 import json
 import re
 import subprocess
@@ -38,7 +41,191 @@ SOURCE_SRT = [("00:00:01,000", "00:00:02,500", "First cue"), ("00:00:03,000", "0
 ARCHIVE_MEMBERS = {"a.txt": b"alpha\n", "dir/b.bin": bytes(range(256)) * 4}
 
 
-def _run_conversion_scenarios(xdo, wait_for, environment, source_window, wheel, app_pid, scratch, mixed, images=False):
+NO_WHEEL_SECONDS = 1.5
+WHEEL_TITLE = "Entropy Wheel"
+# Shift = convert formats, Ctrl = file tools, Alt = file actions (every wheel category).
+HOLD_MODIFIERS = ("Shift_L", "Control_L", "Alt_L")
+
+
+def _map_observer():
+    """Reuse the X11 MapNotify observer of benchmark-wheel-map.py (polling cannot prove a first flash)."""
+    path = Path(__file__).with_name("benchmark-wheel-map.py")
+    spec = importlib.util.spec_from_file_location("benchmark_wheel_map", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module, module.MapObserver()
+
+
+def _wheel_mapped(module, observer, app_pid):
+    """True when any queued X MapNotify belongs to the app's wheel client window."""
+    while observer.x.XPending(observer.display):
+        event = module.Event()
+        observer.x.XNextEvent(observer.display, module.C.byref(event))
+        if event.type == 19 and observer.client(event.mapped.window, app_pid, WHEEL_TITLE):
+            return True
+    return False
+
+
+def _directory_state(directory):
+    files = sorted(path for path in directory.iterdir() if not path.name.startswith("."))
+    return {path: hashlib.sha256(path.read_bytes()).digest() for path in files}
+
+
+def _observe_no_wheel(xdo, module, observer, app_pid, seconds, description, step=None):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        assert not _wheel_mapped(module, observer, app_pid), f"{description}: the wheel was mapped"
+        assert not xdo("search", "--onlyvisible", "--name", f"^{WHEEL_TITLE}$"), f"{description}: the wheel is visible"
+        if step is not None:
+            step()
+        time.sleep(0.02)
+    assert not _wheel_mapped(module, observer, app_pid), f"{description}: the wheel was mapped"
+
+
+def assert_no_wheel_for_selection(xdo, source_window, app_pid, directory, description, seconds=NO_WHEEL_SECONDS):
+    """Select everything in the already-open Dolphin directory and hold each modifier long enough for
+    the wheel to map; fail on any MapNotify of the wheel client, any output or any changed byte."""
+    module, observer = _map_observer()
+    state = _directory_state(directory)
+    try:
+        for modifier in HOLD_MODIFIERS:
+            xdo("windowactivate", "--sync", source_window)
+            xdo("key", "Escape")
+            xdo("key", "ctrl+a")
+            xdo("mousemove", "400", "300")
+            time.sleep(0.2)
+            observer.discard()
+            xdo("keydown", modifier)
+            try:
+                moved = [False]
+
+                def step():
+                    if not moved[0]:
+                        moved[0] = True
+                        xdo("mousemove", "420", "220")  # where a wedge would be
+
+                _observe_no_wheel(xdo, module, observer, app_pid, seconds, f"{description} {modifier}", step)
+            finally:
+                xdo("keyup", modifier)
+            time.sleep(0.4)
+            assert not _wheel_mapped(module, observer, app_pid), f"{description} {modifier}: the wheel mapped on release"
+            assert _directory_state(directory) == state, f"{description} {modifier}: outputs appeared or bytes changed"
+        assert not xdo("search", "--onlyvisible", "--name", f"^{WHEEL_TITLE}$")
+        if observer.errors:
+            raise RuntimeError(f"native observer X errors: {observer.errors}")
+    finally:
+        observer.close()
+
+
+def assert_cli_no_wheel(xdo, environment, binary, app_pid, directory, paths, description):
+    """Explicit `--overlay` launches (every category and the default) over a selection must not map the wheel."""
+    module, observer = _map_observer()
+    state = _directory_state(directory)
+    try:
+        for category in ("conversion", "tools", "actions", None):
+            command = [str(binary), "--overlay"] + ([f"--wheel={category}"] if category else []) + ["--", *[p.name for p in paths]]
+            observer.discard()
+            subprocess.run(command, cwd=directory, env=environment, capture_output=True, timeout=8, check=False)
+            _observe_no_wheel(xdo, module, observer, app_pid, NO_WHEEL_SECONDS, f"{description} {category}")
+            time.sleep(0.4)
+            assert _directory_state(directory) == state, f"{description} {category}: outputs appeared or bytes changed"
+    finally:
+        observer.close()
+
+
+def _xdnd_pieces(environment):
+    from wheel_xdnd_security_smoke import ORIGIN, uri_list
+    from xdnd_source_fixture import URI_LIST, XdndSource, private_display_name
+    return ORIGIN, uri_list, URI_LIST, XdndSource, private_display_name(environment.get("DISPLAY"))
+
+
+def assert_xdnd_no_wheel(xdo, wait_for, environment, wheel, app_pid, directory, paths, description):
+    """A real XDND source dragging a different-format selection must never produce a wheel or accepted drop."""
+    origin, uri_list, uri_mime, source_class, display = _xdnd_pieces(environment)
+    module, observer = _map_observer()
+    state = _directory_state(directory)
+    try:
+        observer.discard()
+        with source_class(xdo, display) as source:
+            try:
+                target = source.start(origin, {uri_mime: uri_list(*paths)})
+            except RuntimeError as error:
+                # Destination never mapped at all: still no wheel, but say so; the positive control proves the fixture works.
+                assert "XdndAware destination" in str(error), error
+                print(f"NOTE: {description}: Entropy never mapped an XDND destination for this payload")
+                target = None
+            if target is not None:
+                source.enter(target)
+                deadline = time.monotonic() + NO_WHEEL_SECONDS + 0.5
+
+                def watch():
+                    assert not _wheel_mapped(module, observer, app_pid), f"{description}: the wheel was mapped"
+                    assert not xdo("search", "--onlyvisible", "--name", f"^{WHEEL_TITLE}$"), f"{description}: the wheel is visible"
+                    return time.monotonic() >= deadline
+
+                source.hover_until(target, source.anchor, watch, f"{description} observation", wait_for, seconds=NO_WHEEL_SECONDS + 5)
+                assert not source.accepted_since(0), f"{description}: accepted {source.statuses}"
+                source.drop(target)
+                source.pump(0.6)
+                if source.finished is not None:
+                    assert not source.finished.success, f"{description}: drop finished successfully"
+            source.release_button()
+        time.sleep(0.75)
+        assert not _wheel_mapped(module, observer, app_pid), f"{description}: the wheel was mapped"
+        assert not xdo("search", "--onlyvisible", "--name", f"^{WHEEL_TITLE}$")
+        assert _directory_state(directory) == state, f"{description}: outputs appeared or bytes changed"
+    finally:
+        observer.close()
+
+
+def assert_xdnd_same_format_pair_converts(xdo, wait_for, environment, wheel, app_pid, scratch):
+    """Positive XDND control: two PNGs show the wheel, accept Copy and drop on JPG to produce two decoded JPEGs."""
+    from wheel_accessibility_smoke import action_points
+    origin, uri_list, uri_mime, source_class, display = _xdnd_pieces(environment)
+    directory = Path(scratch) / "conv-xdnd-png-pair"
+    directory.mkdir()
+    paths = [directory / "a.png", directory / "b.png"]
+    for path, colour in zip(paths, ("#3157D5", "#D53157")):
+        Image.new("RGB", (64, 48), colour).save(path)
+    state = _directory_state(directory)
+
+    def visible():
+        return xdo("search", "--onlyvisible", "--name", f"^{WHEEL_TITLE}$").splitlines()
+
+    with source_class(xdo, display) as source:
+        target = source.start(origin, {uri_mime: uri_list(*paths)})
+        source.enter(target)
+        source.hover_until(
+            target, source.anchor,
+            lambda: source.accepted_quiescent() and visible() == [wheel],
+            "same-format drag wheel and accepting status", wait_for,
+        )
+        point = wait_for(lambda: action_points().get("JPG"), "accessible JPG wedge", 5)
+        xdo("mousemove", *point)
+        mark = len(source.statuses)
+        source.position(target, *point, "copy")
+        sent = time.monotonic()
+        wait_for(
+            source.polled(lambda: time.monotonic() - sent >= 0.4 and source.accepted_quiescent(mark)),
+            "accepting status on the JPG wedge", 8,
+        )
+        source.drop(target)
+        source.release_button()
+        wait_for(source.polled(lambda: source.finished is not None), "XdndFinished", 15)
+        assert source.finished == (True, "copy"), source.finished
+    wait_for(lambda: not visible(), "wheel hide", 5)
+    wait_for(lambda: len(set(directory.iterdir()) - set(state)) >= 2, "same-format XDND outputs", 30)
+    time.sleep(0.75)
+    created = sorted(set(directory.iterdir()) - set(state))
+    assert len(created) == 2 and all(p.name.endswith(".jpg") and "_converted_" in p.name for p in created), created
+    for output in created:
+        with Image.open(output) as image:
+            image.load()
+            assert image.format == "JPEG" and image.size == (64, 48), (image.format, image.size)
+    assert {path: hashlib.sha256(path.read_bytes()).digest() for path in paths} == state, "sources changed"
+
+
+def _run_conversion_scenarios(xdo, wait_for, environment, source_window, wheel, app_pid, scratch, mixed, images=False, text_archives=False, binary=None):
     display = environment.get("DISPLAY", "")
     number = display[1:].split(".")[0] if display.startswith(":") else ""
     if not number.isdecimal() or int(number) == 0:
@@ -99,6 +286,39 @@ def _run_conversion_scenarios(xdo, wait_for, environment, source_window, wheel, 
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
             for name, data in ARCHIVE_MEMBERS.items():
                 archive.writestr(name, data)
+
+    # ----- Text/archive fixtures (stdlib only; no engines involved) -----
+    DECOY_MEMBERS = {"decoy.txt": b"decoy member, must survive\n"}
+    TEXT_LINES = [text for _, _, text in SOURCE_SRT]
+
+    def build_tar_members(path, members, mode):
+        with tarfile.open(path, mode) as archive:
+            for name, data in members.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                info.mtime = 1700000000
+                archive.addfile(info, io.BytesIO(data))
+
+    def build_tar(path):
+        build_tar_members(path, ARCHIVE_MEMBERS, "w")
+        with tarfile.open(path) as archive:
+            assert {m.name for m in archive.getmembers()} == set(ARCHIVE_MEMBERS), "TAR fixture is not a genuine tar"
+
+    def build_targz(path):
+        build_tar_members(path, ARCHIVE_MEMBERS, "w:gz")
+        assert path.read_bytes()[:2] == b"\x1f\x8b", "TAR.GZ fixture has no gzip magic"
+        with tarfile.open(path, "r:gz") as archive:
+            assert {m.name for m in archive.getmembers()} == set(ARCHIVE_MEMBERS), "TAR.GZ fixture is not a genuine tar"
+
+    def build_decoy_zip(path):
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as archive:
+            for name, data in DECOY_MEMBERS.items():
+                archive.writestr(name, data)
+
+    def build_vtt(path):
+        path.write_text("WEBVTT\n\n" + "".join(
+            f"{start.replace(',', '.')} --> {end.replace(',', '.')}\n{text}\n\n" for start, end, text in SOURCE_SRT
+        ), encoding="utf-8")
 
     # ----- Independent validators: (source paths, outputs) -----
     def check_mp3(sources, output):
@@ -170,6 +390,50 @@ def _run_conversion_scenarios(xdo, wait_for, environment, source_window, wheel, 
             members = {m.name.lstrip("./"): archive.extractfile(m).read() for m in archive.getmembers() if m.isfile()}
         assert members == ARCHIVE_MEMBERS, sorted(members)
 
+    def zip_members(output):
+        with zipfile.ZipFile(output) as archive:
+            assert archive.testzip() is None, "ZIP CRC failure"
+            return {i.filename: archive.read(i) for i in archive.infolist() if not i.is_dir()}
+
+    def tar_members(archive):
+        return {m.name.lstrip("./"): archive.extractfile(m).read() for m in archive.getmembers() if m.isfile()}
+
+    def check_zip_members(sources, output):
+        assert zip_members(output) == ARCHIVE_MEMBERS, "ZIP members/bytes differ from the source archive"
+
+    def check_targz(sources, output):
+        assert output.name.endswith("_converted_tar_gz.tar.gz"), output.name
+        raw = output.read_bytes()
+        assert raw[:2] == b"\x1f\x8b", "GZIP target has no gzip magic"
+        with tarfile.open(fileobj=io.BytesIO(gzip.decompress(raw)), mode="r:") as archive:
+            assert tar_members(archive) == ARCHIVE_MEMBERS, "TAR.GZ members/bytes differ from the source archive"
+        with tarfile.open(output, "r:gz") as archive:
+            assert tar_members(archive) == ARCHIVE_MEMBERS
+
+    def parse_cues(text, separator):
+        """Independent cue parser: [(start, end, text, id-or-None)]; separator is the millisecond mark."""
+        timing = re.compile(rf"(\d\d:\d\d:\d\d{re.escape(separator)}\d{{3}}) --> (\d\d:\d\d:\d\d{re.escape(separator)}\d{{3}})")
+        cues = []
+        for block in re.split(r"\n\n+", text.replace("\r\n", "\n").strip()):
+            lines = block.split("\n")
+            if lines[0].startswith("WEBVTT"):
+                continue
+            cue_id = None
+            if "-->" not in lines[0]:
+                cue_id, lines = lines[0], lines[1:]
+            match = timing.fullmatch(lines[0].strip())
+            assert match, ("bad cue timing", lines[0])
+            cues.append((match.group(1), match.group(2), "\n".join(lines[1:]), cue_id))
+        return cues
+
+    def check_srt(sources, output):
+        cues = parse_cues(output.read_text(encoding="utf-8"), ",")
+        assert [c[:3] for c in cues] == list(SOURCE_SRT), cues
+        assert [c[3] for c in cues] == ["1", "2"], "SRT cue numbering"
+
+    def check_txt(sources, output):
+        assert output.read_text(encoding="utf-8") == "".join(f"{line}\n" for line in TEXT_LINES), output.read_text(encoding="utf-8")
+
     def check_jpeg(sources, output):
         with Image.open(output) as image:
             image.load()
@@ -223,7 +487,7 @@ def _run_conversion_scenarios(xdo, wait_for, environment, source_window, wheel, 
         wait_for(wheel_hidden, "wheel hide", 5)
         return names
 
-    def convert(label):
+    def convert(label, during_hold=None):
         points = hold_convert_wheel()
         try:
             try:
@@ -233,11 +497,13 @@ def _run_conversion_scenarios(xdo, wait_for, environment, source_window, wheel, 
                 raise
             xdo("mousemove", *point)
             time.sleep(0.08)
+            if during_hold:
+                during_hold()
         finally:
             xdo("keyup", "Shift_L")
         wait_for(wheel_hidden, "wheel hide", 5)
 
-    def scenario(name, files, label, suffix, validators, absent=()):
+    def scenario(name, files, label, suffix, validators, absent=(), preexisting=()):
         directory = Path(scratch) / f"conv-{name}"
         directory.mkdir()
         sources = []
@@ -246,23 +512,36 @@ def _run_conversion_scenarios(xdo, wait_for, environment, source_window, wheel, 
             build(path)
             sources.append(path)
         hashes = {path: digest(path) for path in sources}
+        protected = {}
+
+        def plant():
+            # The selection was captured natively when the wheel opened; these files only occupy destinations.
+            for filename, build in preexisting:
+                path = directory / filename
+                assert not path.exists(), path
+                build(path)
+                protected[path] = digest(path)
+
         navigate(directory)
         offered = offered_labels()
         assert label in offered, (name, label, sorted(offered))
         wrong = offered & set(absent)
         assert not wrong, (name, "unsupported targets offered", sorted(wrong), sorted(offered))
         assert visible_files(directory) == set(sources), "cancelled wheel changed the directory"
-        convert(label)
-        wait_for(lambda: len(visible_files(directory) - set(sources)) >= len(sources), f"{name} outputs", 60)
+        convert(label, plant if preexisting else None)
+        assert len(protected) == len(preexisting), (name, "preexisting files were not planted before the release")
+        baseline = set(sources) | set(protected)
+        wait_for(lambda: len(visible_files(directory) - baseline) >= len(sources), f"{name} outputs", 60)
         time.sleep(0.5)
-        created = sorted(visible_files(directory) - set(sources))
+        created = sorted(visible_files(directory) - baseline)
         assert len(created) == len(sources), (name, [p.name for p in created])
         for path in created:
-            assert path.suffix == f".{suffix}" and "_converted_" in path.name, path.name
+            assert path.name.endswith(f".{suffix}") and "_converted_" in path.name, path.name
             assert path.stat().st_size > 0, path.name
         for source, output, validate in zip(sources, created, validators):
             validate(sources if len(sources) == 1 else [source], output)
         assert hashes == {path: digest(path) for path in sources}, f"{name}: source bytes changed"
+        assert protected == {path: digest(path) for path in protected}, f"{name}: preexisting destination changed"
         print(f"PASS: native {name} {label} wedge produced independently validated .{suffix}; offered {sorted(offered)}; sources unchanged")
 
     def pdf_two_pages(path):
@@ -400,7 +679,50 @@ def _run_conversion_scenarios(xdo, wait_for, environment, source_window, wheel, 
         ):
             scenario(f"{source_name.split('.')[1]}-png", [(source_name, build)], "PNG", "png", [validator], absent=("TXT", "FLAC"))
         scenario("svg-png", [("logo.svg", build_svg)], "PNG", "png", [check_svg_png], absent=("TXT", "FLAC", "SVG"))
-        print("Image matrix: PNG -> JPG/WebP/HEIC/TIFF/AVIF/BMP/PDF and JPG/WebP/HEIC/TIFF/AVIF/BMP/SVG -> PNG passed; NOT complete conversion acceptance (mixed is a known defect)")
+        print("Image matrix: PNG -> JPG/WebP/HEIC/TIFF/AVIF/BMP/PDF and JPG/WebP/HEIC/TIFF/AVIF/BMP/SVG -> PNG passed; NOT complete conversion acceptance (mixed-format selections are NO-WHEEL by policy, covered by --convert-mixed)")
+        return
+
+    if text_archives:
+        # No host PATH engines: the app runs against the private bundle, and every validator here is stdlib.
+        app_environment = dict(
+            item.split(b"=", 1) for item in Path(f"/proc/{app_pid}/environ").read_bytes().split(b"\0") if b"=" in item
+        )
+        assert app_environment.get(b"ENTROPY_INSTALL_ROOT") == str(root).encode(), "app is not using the private bundle"
+        archive_absent = ("PDF", "JPG")
+        scenario("tar-zip", [("bundle.tar", build_tar)], "ZIP", "zip", [check_zip_members], absent=archive_absent)
+        scenario("tar-gzip", [("bundle.tar", build_tar)], "GZIP", "tar.gz", [check_targz], absent=archive_absent)
+        scenario("targz-zip", [("bundle.tar.gz", build_targz)], "ZIP", "zip", [check_zip_members], absent=archive_absent)
+        scenario("zip-gzip", [("bundle.zip", build_zip)], "GZIP", "tar.gz", [check_targz], absent=archive_absent)
+        scenario("srt-txt", [("subs.srt", build_srt)], "TXT", "txt", [check_txt], absent=("PDF", "JPG"))
+        scenario("vtt-srt", [("subs.vtt", build_vtt)], "SRT", "srt", [check_srt], absent=("PDF", "JPG"))
+        scenario("vtt-txt", [("subs.vtt", build_vtt)], "TXT", "txt", [check_txt], absent=("PDF", "JPG"))
+        # No overwrite: the decoy ZIP owns the name bundle.tar converts to. Different formats never show the
+        # wheel, so TAR+ZIP cannot be selected: only the two TARs exist while the wheel opens and its
+        # selection is captured, and the decoy is created while the wheel is shown, before the Shift release
+        # executes. It therefore preexists at execution and publication, stays byte-identical and both
+        # selected TARs publish distinct new archives.
+        OTHER_MEMBERS = {"other.txt": b"other member\n"}
+        published = []
+
+        def build_other_tar(path):
+            build_tar_members(path, OTHER_MEMBERS, "w")
+
+        def check_collision(sources, output):
+            members = zip_members(output)
+            assert members in (ARCHIVE_MEMBERS, OTHER_MEMBERS), sorted(members)
+            assert output.name != "bundle_converted_zip.zip", "published over the preexisting destination"
+            published.append(members)
+
+        scenario(
+            "tar-zip-collision",
+            [("bundle.tar", build_tar), ("other.tar", build_other_tar)],
+            "ZIP", "zip", [check_collision, check_collision], absent=archive_absent,
+            preexisting=[("bundle_converted_zip.zip", build_decoy_zip)],
+        )
+        assert len(published) == 2 and ARCHIVE_MEMBERS in published and OTHER_MEMBERS in published, published
+        decoy = Path(scratch) / "conv-tar-zip-collision" / "bundle_converted_zip.zip"
+        assert zip_members(decoy) == DECOY_MEMBERS, "preexisting ZIP destination changed"
+        print("Text/archive matrix: TAR->ZIP/GZIP(.tar.gz), TAR.GZ->ZIP, ZIP->GZIP(.tar.gz), SRT->TXT, VTT->SRT/TXT, same-format TAR pair no-overwrite with unselected preexisting ZIP passed")
         return
 
     if not mixed:
@@ -415,28 +737,58 @@ def _run_conversion_scenarios(xdo, wait_for, environment, source_window, wheel, 
         scenario("subtitle-vtt", [("subs.srt", build_srt)], "VTT", "vtt", [check_vtt], absent=("PDF", "JPG"))
         scenario("archive-tar", [("bundle.zip", build_zip)], "TAR", "tar", [check_tar], absent=("PDF", "JPG"))
         print(
-            "NOT complete conversion acceptance: 10 homogeneous routes only; the mixed PNG+PDF -> JPG "
-            "selection is a known defect (UnsupportedOperation), run separately with --convert-mixed"
+            "NOT complete conversion acceptance: 10 homogeneous routes only; mixed-format eligibility "
+            "(no wheel) is covered separately by --convert-mixed"
         )
         return
-    # Mixed selection: only targets both families offer (image: PNG/JPG/..., PDF: JPG/PNG/...).
-    # Known defect (preserved by user decision): this diagnostic is expected to keep failing.
-    print("Mixed PNG+PDF -> JPG diagnostic: known defect, not part of --convert-kinds acceptance")
+    # Eligibility policy: a selection of different formats (even the same kind) never shows the wheel.
+    # Positive control first (same-format PNG pair, different dimensions): the wheel opens and decodes
+    # real outputs, so the later no-wheel checks cannot pass merely because the trigger is broken.
+    print("Mixed-format eligibility: same-format PNG pair positive control, then PNG+PDF and PNG+JPEG must never map the wheel")
     scenario(
-        "mixed-png-pdf-jpg",
-        [("a_pic.png", build_png), ("b_paper.pdf", pdf_one_page)],
+        "same-png-pair-jpg",
+        [("a_pic.png", build_png), ("b_small.png", build_small_png)],
         "JPG", "jpg", [check_jpeg, check_jpeg],
-        absent=("TIFF", "BMP", "WebP", "TXT"),
+        absent=("TXT", "FLAC"),
     )
+
+    def build_jpg(path):
+        Image.new("RGB", (64, 48), "#3157D5").save(path, "JPEG")
+
+    mixed_cases = {
+        "png-pdf": [("a_pic.png", build_png), ("b_paper.pdf", pdf_one_page)],
+        "png-jpeg": [("a_pic.png", build_png), ("b_pic.jpg", build_jpg)],
+    }
+    for case, files in mixed_cases.items():
+        directory = Path(scratch) / f"conv-mixed-{case}"
+        directory.mkdir()
+        paths = []
+        for filename, build in files:
+            build(directory / filename)
+            paths.append(directory / filename)
+        navigate(directory)
+        assert_no_wheel_for_selection(xdo, source_window, app_pid, directory, f"hold {case}")
+        print(f"PASS: native hold {case}: Shift, Ctrl and Alt for {NO_WHEEL_SECONDS}s each never mapped the wheel (X MapNotify observer); no outputs, source hashes unchanged")
+        if binary is not None:
+            assert_cli_no_wheel(xdo, environment, binary, app_pid, directory, paths, f"cli {case}")
+            print(f"PASS: explicit CLI {case}: --overlay with conversion/tools/actions/default never mapped the wheel; no outputs, source hashes unchanged")
+        assert_xdnd_no_wheel(xdo, wait_for, environment, wheel, app_pid, directory, paths, f"xdnd {case}")
+        print(f"PASS: XDND {case}: real source never produced a visible wheel or an accepted drop; no outputs, source hashes unchanged")
+    assert_xdnd_same_format_pair_converts(xdo, wait_for, environment, wheel, app_pid, scratch)
+    print("PASS: XDND same-format PNG pair positive control showed the wheel and decoded two JPEG outputs")
 
 
 def check_conversion_kinds(xdo, wait_for, environment, source_window, wheel, app_pid, scratch):
     _run_conversion_scenarios(xdo, wait_for, environment, source_window, wheel, app_pid, scratch, mixed=False)
 
 
+def check_text_archive_conversions(xdo, wait_for, environment, source_window, wheel, app_pid, scratch):
+    _run_conversion_scenarios(xdo, wait_for, environment, source_window, wheel, app_pid, scratch, mixed=False, text_archives=True)
+
+
 def check_image_conversions(xdo, wait_for, environment, source_window, wheel, app_pid, scratch):
     _run_conversion_scenarios(xdo, wait_for, environment, source_window, wheel, app_pid, scratch, mixed=False, images=True)
 
 
-def check_mixed_conversion(xdo, wait_for, environment, source_window, wheel, app_pid, scratch):
-    _run_conversion_scenarios(xdo, wait_for, environment, source_window, wheel, app_pid, scratch, mixed=True)
+def check_mixed_conversion(xdo, wait_for, environment, source_window, wheel, app_pid, scratch, binary=None):
+    _run_conversion_scenarios(xdo, wait_for, environment, source_window, wheel, app_pid, scratch, mixed=True, binary=binary)

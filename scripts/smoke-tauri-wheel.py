@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
 import subprocess
 import tempfile
 import time
@@ -21,6 +22,24 @@ from PIL import Image
 import dbus
 from x11_smoke import request_window_close
 from wheel_accessibility_smoke import action_points
+
+
+ATSPI_PROBE_WALL_SECONDS = 5  # hard subprocess bound; the probe itself budgets 0.5 s and libAtspi calls 0.5 s each
+
+
+def run_atspi_probe(environment, dolphin_pid, check):
+    """Run probe-atspi-dolphin.py once, targeted at the known Dolphin PID; no retry. A hang raises a
+    RuntimeError naming the PID and the partial output instead of an anonymous TimeoutExpired."""
+    command = ["python3", str(Path(__file__).with_name("probe-atspi-dolphin.py")), "--json"]
+    if dolphin_pid is not None:
+        command += ["--pid", str(dolphin_pid)]
+    try:
+        return subprocess.run(command, env=environment, text=True, capture_output=True, timeout=ATSPI_PROBE_WALL_SECONDS, check=check)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(
+            f"AT-SPI probe exceeded {ATSPI_PROBE_WALL_SECONDS}s for Dolphin pid {dolphin_pid}; "
+            f"stdout={(error.stdout or '')[:300]!r} stderr={(error.stderr or '')[:300]!r}"
+        ) from error
 
 
 def main() -> int:
@@ -34,10 +53,12 @@ def main() -> int:
     parser.add_argument("--metadata-kinds", action="store_true", help="Exercise metadata editing and independent content preservation across JPEG, TIFF, PDF, MP3, FLAC and MP4")
     parser.add_argument("--file-actions", action="store_true", help="Exercise native Duplicate, Terminal, Move and Rename; alone, run only that focused scenario")
     parser.add_argument("--image-editor", action="store_true", help="Exercise only native single-image Crop, Resize and Rotate after initial conversion")
-    parser.add_argument("--convert-kinds", action="store_true", help="Exercise only the 10 homogeneous native Convert routes (video, audio, image, PDF, document, spreadsheet, subtitle, archive) after initial conversion; NOT complete conversion acceptance (mixed is a known defect)")
-    parser.add_argument("--convert-mixed", action="store_true", help="Separate diagnostic: native mixed PNG+PDF -> JPG Convert selection; known defect, expected to fail")
+    parser.add_argument("--convert-kinds", action="store_true", help="Exercise only the 10 homogeneous native Convert routes (video, audio, image, PDF, document, spreadsheet, subtitle, archive) after initial conversion; NOT complete conversion acceptance (mixed-format eligibility is --convert-mixed)")
+    parser.add_argument("--convert-text-archives", action="store_true", help="Exercise only native TAR/TAR.GZ/ZIP archive targets (ZIP, GZIP=.tar.gz) and subtitle SRT/VTT/TXT routes with no-overwrite; NOT complete conversion acceptance")
+    parser.add_argument("--convert-mixed", action="store_true", help="Native eligibility: PNG+PDF and PNG+JPEG selections must never map the wheel (hold Shift/Ctrl/Alt, explicit CLI and XDND), with same-format PNG pair positive controls")
+    parser.add_argument("--convert-media", action="store_true", help="Exercise only the native audio/video matrix (WAV to 7 audio targets, MP4 to 7 video/audio targets, same-format WAV pair control, and WAV+MP4 as a no-wheel mixed selection) after initial conversion; NOT complete conversion acceptance")
     parser.add_argument("--convert-images", action="store_true", help="Exercise only the native image matrix (PNG to JPG/WebP/HEIC/TIFF/AVIF/BMP/PDF; JPG/WebP/HEIC/TIFF/AVIF/BMP/SVG to PNG) after initial conversion; NOT complete conversion acceptance")
-    parser.add_argument("--convert-office", action="store_true", help="Exercise only the modern native office matrix (PPTX, two-slide PPTX, XLSX, ODS, two-sheet XLSX, DOCX, PDF; 13 routes); NOT complete conversion acceptance: legacy PPT/XLS are excluded and covered by --convert-office-legacy")
+    parser.add_argument("--convert-office", action="store_true", help="Exercise only the modern native office matrix (PPTX, two-slide PPTX, XLSX, ODS, two-sheet XLSX, DOCX, PDF; 23 routes); NOT complete conversion acceptance: legacy PPT/XLS are excluded and covered by --convert-office-legacy")
     parser.add_argument("--convert-office-legacy", action="store_true", help="Separate diagnostic: native legacy PPT/XLS conversion routes; known defects, expected to fail")
     parser.add_argument("--convert-office-routes", help="With --convert-office or --convert-office-legacy, comma-separated route names (e.g. slides-pdf,docx-txt) for a focused rerun; unknown names are an error")
     parser.add_argument("--pdf-organizer", action="store_true", help="Exercise only native PDF organizer actions after initial conversion")
@@ -183,23 +204,39 @@ def main() -> int:
                 check_office_conversions(xdo, wait_for, environment, window, wheel, app.pid, temporary,
                                          legacy=args.convert_office_legacy, routes=routes)
                 return 0
+            if args.convert_media:
+                from tauri_media_conversion_smoke import check_media_conversions
+                check_media_conversions(xdo, wait_for, environment, window, wheel, app.pid, temporary, binary=args.binary)
+                return 0
             if args.convert_images:
                 from tauri_conversion_smoke import check_image_conversions
                 check_image_conversions(xdo, wait_for, environment, window, wheel, app.pid, temporary)
+                return 0
+            if args.convert_text_archives:
+                from tauri_conversion_smoke import check_text_archive_conversions
+                check_text_archive_conversions(xdo, wait_for, environment, window, wheel, app.pid, temporary)
                 return 0
             if args.convert_kinds or args.convert_mixed:
                 from tauri_conversion_smoke import check_conversion_kinds, check_mixed_conversion
                 if args.convert_kinds:
                     check_conversion_kinds(xdo, wait_for, environment, window, wheel, app.pid, temporary)
                 if args.convert_mixed:
-                    check_mixed_conversion(xdo, wait_for, environment, window, wheel, app.pid, temporary)
+                    check_mixed_conversion(xdo, wait_for, environment, window, wheel, app.pid, temporary, binary=args.binary)
                 return 0
             if args.file_actions and not (args.drag_drop or args.clipboard or args.dialogs or args.metadata_kinds or args.category_selection or args.xdnd_security):
                 from tauri_file_actions_smoke import check_file_actions
                 check_file_actions(xdo, wait_for, environment, window, wheel, temporary)
                 return 0
 
+            # Policy: a selection of different formats never shows the wheel. Move the generated initial output
+            # (and, below, later outputs and the paste destination) out of the selected directory so every
+            # select-all in the cancellation, drag, and clipboard flows stays one format (sample.png only).
+            aside = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="entropy-wheel-aside-")))
+            for generated in sorted(Path(temporary).glob("sample_converted_*")):
+                shutil.move(str(generated), str(aside / generated.name))
+            time.sleep(0.5)
             expected_files = set(Path(temporary).iterdir())
+            assert expected_files == {fixture}, expected_files
             for cancellation in (
                 "short tap", "center release", "rapid motion to center",
                 "multiple modifiers", "Escape", "window close",
@@ -253,10 +290,7 @@ def main() -> int:
             if args.drag_drop:
                 xdo("windowfocus", "--sync", window)
                 xdo("key", "ctrl+a")
-                probe = subprocess.run(
-                    ["python3", str(Path(__file__).with_name("probe-atspi-dolphin.py")), "--json"],
-                    env=environment, text=True, capture_output=True, timeout=5, check=True,
-                )
+                probe = run_atspi_probe(environment, dolphin.pid, check=True)
                 selection = json.loads(probe.stdout)
                 assert set(selection["paths"]) == {str(path) for path in expected_files}, selection
                 extents = selection["anchor_extents"]
@@ -296,6 +330,10 @@ def main() -> int:
                 for path, digest in before.items():
                     assert hashlib.sha256(path.read_bytes()).digest() == digest, f"drop moved or changed {path}"
                 print("PASS: real Dolphin XDND produced decoded outputs, preserved every source and reused the wheel")
+                # Generated JPEGs would make the next select-all a mixed-format selection (no wheel by policy).
+                for path in created:
+                    shutil.move(str(path), str(aside / path.name))
+                time.sleep(0.5)
 
             if args.clipboard:
                 import urllib.parse
@@ -335,7 +373,7 @@ def main() -> int:
                 assert {urllib.parse.unquote_to_bytes(urllib.parse.urlsplit(uri).path) for uri in uris} == {os.fsencode(path) for path in sources}
                 assert clipboard("x-special/gnome-copied-files") == b"copy\n" + b"\n".join(uris)
                 assert clipboard("application/x-kde-cutselection") == b"0"
-                destination = Path(temporary) / "paste-target"
+                destination = aside / "paste-target"
                 destination.mkdir()
                 paste_dolphin = subprocess.Popen(
                     ["/usr/bin/dolphin", "--new-window", str(destination)],
@@ -383,11 +421,12 @@ def main() -> int:
             log.seek(0)
             print(log.read())
             print("Focused window:", xdo("getwindowfocus", "getwindowname"))
-            probe = subprocess.run(
-                ["python3", str(Path(__file__).with_name("probe-atspi-dolphin.py")), "--json"],
-                env=environment, text=True, capture_output=True, timeout=5, check=False,
-            )
-            print("Accessibility diagnostic:", probe.stdout, probe.stderr)
+            # Best-effort bounded diagnostic: a failing or hung probe is reported, never replaces the original error.
+            try:
+                probe = run_atspi_probe(environment, dolphin.pid if dolphin is not None else None, check=False)
+                print("Accessibility diagnostic:", probe.stdout[:4000], probe.stderr[:1000])
+            except Exception as diagnostic_error:
+                print(f"Accessibility diagnostic unavailable: {type(diagnostic_error).__name__}: {str(diagnostic_error)[:400]}")
             raise
         finally:
             xdo("keyup", "Shift_L")
