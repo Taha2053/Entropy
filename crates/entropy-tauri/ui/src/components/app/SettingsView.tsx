@@ -58,6 +58,30 @@ const clampInt = (value: string, min: number, max: number, fallback: number) => 
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
 };
 
+function NumberInput({ id, value, min, max, fallback = value, onValueChange }: {
+  id: string;
+  value: number;
+  min: number;
+  max: number;
+  fallback?: number;
+  onValueChange: (value: number) => void;
+}) {
+  // Keep the typed digits until blur; clamping each rendered character makes
+  // values such as 300 impossible to enter when the minimum is 150.
+  const [text, setText] = useState<string | null>(null);
+  return (
+    <Input
+      id={id} type="number" min={min} max={max}
+      value={text ?? value}
+      onChange={(event) => {
+        setText(event.target.value);
+        onValueChange(clampInt(event.target.value, min, max, fallback));
+      }}
+      onBlur={() => setText(null)}
+    />
+  );
+}
+
 const SHORTCUT_HINTS: Record<ShortcutSlot, string> = {
   wheel: "Opens the wheel on the last files, or asks for files if there are none yet.",
   open: "Choose files, then open the wheel on them.",
@@ -161,26 +185,26 @@ export function SettingsView({ id, info, backend, onPreview, notify }: Props) {
         <div className="settings-grid">
           <div className="field">
             <label htmlFor="hold-delay">Hold delay (ms)</label>
-            <Input
-              id="hold-delay" type="number" min={150} max={1000}
+            <NumberInput
+              id="hold-delay" min={150} max={1000}
               value={settings.hold_delay_ms}
-              onChange={(e) => set({ hold_delay_ms: clampInt(e.target.value, 150, 1000, settings.hold_delay_ms) })}
+              onValueChange={(hold_delay_ms) => set({ hold_delay_ms })}
             />
           </div>
           <div className="field">
             <label htmlFor="drag-distance">Drag distance (px)</label>
-            <Input
-              id="drag-distance" type="number" min={4} max={64}
+            <NumberInput
+              id="drag-distance" min={4} max={64}
               value={settings.drag_distance_threshold_px}
-              onChange={(e) => set({ drag_distance_threshold_px: clampInt(e.target.value, 4, 64, settings.drag_distance_threshold_px) })}
+              onValueChange={(drag_distance_threshold_px) => set({ drag_distance_threshold_px })}
             />
           </div>
           <div className="field">
             <label htmlFor="drag-delay">Drag hover delay (ms)</label>
-            <Input
-              id="drag-delay" type="number" min={100} max={1000}
+            <NumberInput
+              id="drag-delay" min={100} max={1000}
               value={settings.drag_hover_delay_ms}
-              onChange={(e) => set({ drag_hover_delay_ms: clampInt(e.target.value, 100, 1000, settings.drag_hover_delay_ms) })}
+              onValueChange={(drag_hover_delay_ms) => set({ drag_hover_delay_ms })}
             />
           </div>
         </div>
@@ -284,13 +308,13 @@ export function SettingsView({ id, info, backend, onPreview, notify }: Props) {
         <div className="settings-grid">
           <div className="field">
             <label htmlFor="concurrency">Parallel jobs</label>
-            <Input
+            <NumberInput
               id="concurrency"
-              type="number"
               min={1}
               max={64}
               value={settings.concurrency}
-              onChange={(e) => set({ concurrency: clampInt(e.target.value, 1, 64, 4) })}
+              fallback={4}
+              onValueChange={(concurrency) => set({ concurrency })}
             />
           </div>
           <div className="field">
@@ -360,13 +384,13 @@ export function SettingsView({ id, info, backend, onPreview, notify }: Props) {
         <div className="settings-grid">
           <div className="field">
             <label htmlFor="history-limit">History limit</label>
-            <Input
+            <NumberInput
               id="history-limit"
-              type="number"
               min={1}
               max={100000}
               value={settings.history_limit}
-              onChange={(e) => set({ history_limit: clampInt(e.target.value, 1, 100000, 1000) })}
+              fallback={1000}
+              onValueChange={(history_limit) => set({ history_limit })}
             />
           </div>
         </div>

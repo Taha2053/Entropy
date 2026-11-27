@@ -20,6 +20,7 @@ from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 from x11_smoke import request_window_close
 from status_notifier_smoke import StatusNotifierWatcher
+from tauri_settings_probe import SEED, SettingsProbe
 
 ITEM = "org.kde.StatusNotifierItem"
 PROPERTIES = "org.freedesktop.DBus.Properties"
@@ -121,7 +122,7 @@ def check_settings(xdotool: Path, main_window: str, reopen, startup_home: Path, 
     wait_for(lambda: not checked("Open on modifier hold"), "draft hold setting")
     activate("Save")
     wait_for(
-        lambda: config.is_file() and tomllib.loads(config.read_text())["select_hold_enabled"] is False,
+        lambda: config.is_file() and tomllib.loads(config.read_text()).get("select_hold_enabled") is False,
         "saved Rust configuration",
     )
     assert startup_bytes() == initial_startup, "unrelated settings save rewrote login startup"
@@ -193,22 +194,27 @@ def check_settings(xdotool: Path, main_window: str, reopen, startup_home: Path, 
     activate("Open on modifier hold", True)
     choose_font("Body font", "Sans")
     wait_for(lambda: checked("Open on modifier hold"), "unsaved change before close")
-    request_window_close(main_window)
-    wait_for(
-        lambda: subprocess.run(
-            [str(xdotool), "search", "--onlyvisible", "--name", "^Entropy$"],
-            text=True, capture_output=True, check=False,
-        ).returncode != 0,
-        "main window close-to-tray",
-    )
-    reopen()
-    wait_for(
-        lambda: subprocess.run(
-            [str(xdotool), "search", "--onlyvisible", "--name", "^Entropy$"],
-            text=True, capture_output=True, check=False,
-        ).stdout.strip().splitlines() == [main_window],
-        "same main window reopening",
-    )
+
+    def close_and_reopen():
+        request_window_close(main_window)
+        wait_for(
+            lambda: subprocess.run(
+                [str(xdotool), "search", "--onlyvisible", "--name", "^Entropy$"],
+                text=True, capture_output=True, check=False,
+            ).returncode != 0,
+            "main window close-to-tray",
+        )
+        reopen()
+        wait_for(
+            lambda: subprocess.run(
+                [str(xdotool), "search", "--onlyvisible", "--name", "^Entropy$"],
+                text=True, capture_output=True, check=False,
+            ).stdout.strip().splitlines() == [main_window],
+            "same main window reopening",
+        )
+
+    close_and_reopen()
+
     wait_for(lambda: not checked("Open on modifier hold"), "close discards unsaved draft")
     wait_for(lambda: font_selected("Body font", "Mono"), "close discards unsaved font")
     assert config.read_bytes() == before, "closing persisted an unsaved draft"
@@ -243,6 +249,7 @@ def check_settings(xdotool: Path, main_window: str, reopen, startup_home: Path, 
     else:
         wait_for(lambda: not startup_entry.exists(), "removal of per-user startup")
     print("PASS: login startup draft/Cancel, native enable/disable and unrelated-save preservation in an isolated HOME")
+    SettingsProbe(xdotool, config, wait_for, close_and_reopen, startup_home).run()
     print("PASS: settings and font Save/Cancel/Reset, per-kind visibility, close discard and native folder cancellation")
 
 
@@ -276,10 +283,15 @@ def main() -> int:
         environment["HOME"] = home
         environment.pop("APPIMAGE", None)
         environment.pop("APPDIR", None)
-        app = subprocess.Popen([str(args.binary)], env=environment, stdout=log, stderr=log)
+        if args.check_settings:
+            config_directory = Path(os.environ["XDG_CONFIG_HOME"]) / "entropy"
+            config_directory.mkdir(parents=True, exist_ok=True)
+            (config_directory / "settings.toml").write_text(SEED)
+        # Tray/windowless startup is explicit: a bare launch opens Welcome or Settings.
+        app = subprocess.Popen([str(args.binary), "--daemon"], env=environment, stdout=log, stderr=log)
 
         def tick():
-            nonlocal phase, menu
+            nonlocal phase, menu, started
             try:
                 if time.monotonic() - started > 30:
                     raise RuntimeError(f"timed out during {phase}")
@@ -319,6 +331,7 @@ def main() -> int:
                                 ),
                                 Path(home), args.binary,
                             )
+                            started = time.monotonic()
                         _, layout = menu.GetLayout(0, -1, [])
                         quit_id = menu_id(layout, "Quit Entropy")
                         if quit_id < 0:
@@ -327,7 +340,7 @@ def main() -> int:
                         phase = "quit"
                 return True
             except Exception as error:
-                failure.append(str(error))
+                failure.append(error)
                 loop.quit()
                 return False
 
@@ -345,7 +358,7 @@ def main() -> int:
             watcher.remove_from_connection()
         if failure:
             log.seek(0)
-            raise RuntimeError(f"{failure[0]}\n{log.read()}")
+            raise RuntimeError(f"{failure[0]}\n{log.read()}") from failure[0]
     return 0
 
 

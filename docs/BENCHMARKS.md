@@ -324,3 +324,52 @@ clock result. It does not establish FPS, paint/GPU idleness or hold latency.
 Default-feature check, diagnostics-feature warnings-denied Linux and Windows
 GNU-target Clippy and the exclusive-output preservation test passed. Windows
 compilation is not native Windows runtime acceptance.
+
+### Comparable native wheel-map probe
+
+Run both retained GTK and Tauri binaries in the same private session:
+
+```sh
+ENTROPY_INSTALL_ROOT=/opt/entropy/usr \
+LD_LIBRARY_PATH="$PWD/.sysroot/root/usr/lib/x86_64-linux-gnu:/opt/entropy/usr/runtime/lib" \
+python3 scripts/with-private-display.py --xvfb "$PWD/.sysroot/root/usr/bin/Xvfb" -- \
+  python3 scripts/benchmark-wheel-map.py \
+  --gtk-binary /opt/entropy/usr/bin/entropy \
+  --tauri-binary /tmp/entropy-tauri-validation.E6R7mN/release/entropy \
+  --xdotool "$PWD/.sysroot/root/usr/bin/xdotool" \
+  --window-manager /usr/bin/kwin_x11 --samples 3
+```
+
+The probe warms each daemon for eight seconds, selects a real PNG in Dolphin
+and injects Shift. It listens for native root/frame map notifications, resolves
+bounded descendants by application PID and exact wheel title, and confirms
+viewability. Each show is cancelled with Escape; original bytes, no output and
+reuse of the client window ID are checked. It reports first and warm shows,
+injection-command duration and each binary's SHA-256.
+
+`press_command_to_map_observed_ms` includes XTest delivery and observation
+overhead. Subtracting the configured 350 ms hold yields only a conservative
+post-configured-hold observation bound. Neither number measures the actual
+internal state-machine threshold, first painted frame, transparency or FPS.
+Do not mark threshold-to-visible or human visual acceptance from these values.
+
+The isolated `--frontend tauri` release probe passed with unchanged source bytes,
+no output on cancellation and one reused wheel XID:
+
+| Show | Press-command → native-map observation (ms) | Post-configured-hold observation bound (ms) | Injection command (ms) |
+|---|---:|---:|---:|
+| First | 447.52 | 97.52 | 14.54 |
+| Warm 1 | 474.37 | 124.37 | 15.05 |
+| Warm 2 | 462.02 | 112.02 | 15.06 |
+
+Tested release SHA-256:
+`74ed3cdcee677017426fd3ea1e6cd0ca142b1266179b7658ccf4c0264f4593ce`.
+Raw evidence: `local://tauri-wheel-map.json` (the session's accessibility daemon
+adds a diagnostic line before the JSON).
+
+The installed GTK baseline did not show a wheel in this private session despite
+registered tray, warmup, focused local Dolphin and an independently confirmed
+selection. Only its native group-leader window was found. The comparator fails
+explicitly instead of substituting a startup measurement or reporting a partial
+comparison as success. GTK/Tauri threshold-to-visible parity and the under-50-ms
+aim remain unaccepted; these observation bounds do not establish either.

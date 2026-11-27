@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api, errorMessage } from "@/lib/api";
-import { withDefaultShortcuts } from "@/lib/shortcuts";
+import { sameShortcuts, withDefaultShortcuts } from "@/lib/shortcuts";
 import type { Settings } from "@/lib/types";
 
-/** `triggers_paused` is changed live by its own command and the tray, so it is not part of the draft. */
-const live = (s: Settings): Omit<Settings, "triggers_paused"> => {
-  const { triggers_paused: _paused, ...rest } = s;
+/** Pause changes live; shortcut maps are compared by entries, not Rust HashMap wire order. */
+const live = (s: Settings): Omit<Settings, "triggers_paused" | "shortcuts"> => {
+  const { triggers_paused: _paused, shortcuts: _shortcuts, ...rest } = s;
   return rest;
 };
-const same = (a: Settings, b: Settings) => JSON.stringify(live(a)) === JSON.stringify(live(b));
+const same = (a: Settings, b: Settings) =>
+  sameShortcuts(a.shortcuts, b.shortcuts) && JSON.stringify(live(a)) === JSON.stringify(live(b));
 
 /**
  * Explicit Save / Cancel / Reset over a draft, as in the GTK settings window.

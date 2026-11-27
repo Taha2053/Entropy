@@ -31,6 +31,7 @@ def main() -> int:
     parser.add_argument("--drag-drop", action="store_true", help="Also exercise real Dolphin XDND copy/drop")
     parser.add_argument("--clipboard", action="store_true", help="Also exercise native Copy, Dolphin paste and Copy Path")
     parser.add_argument("--dialogs", action="store_true", help="Also exercise metadata editing and typed batch Resize")
+    parser.add_argument("--metadata-kinds", action="store_true", help="Exercise metadata editing and independent content preservation across JPEG, TIFF, PDF, MP3, FLAC and MP4")
     parser.add_argument("--file-actions", action="store_true", help="Exercise native Duplicate, Terminal, Move and Rename; alone, run only that focused scenario")
     parser.add_argument("--image-editor", action="store_true", help="Exercise only native single-image Crop, Resize and Rotate after initial conversion")
     parser.add_argument("--pdf-organizer", action="store_true", help="Exercise only native PDF organizer actions after initial conversion")
@@ -166,7 +167,7 @@ def main() -> int:
                 from tauri_image_editor_smoke import check_image_editor
                 check_image_editor(xdo, wait_for, environment, window, wheel, app.pid, temporary)
                 return 0
-            if args.file_actions and not (args.drag_drop or args.clipboard or args.dialogs or args.category_selection or args.xdnd_security):
+            if args.file_actions and not (args.drag_drop or args.clipboard or args.dialogs or args.metadata_kinds or args.category_selection or args.xdnd_security):
                 from tauri_file_actions_smoke import check_file_actions
                 check_file_actions(xdo, wait_for, environment, window, wheel, temporary)
                 return 0
@@ -345,6 +346,9 @@ def main() -> int:
             if args.dialogs:
                 from tauri_dialog_smoke import check_dialogs
                 check_dialogs(xdo, wait_for, environment, window, wheel, app.pid, temporary)
+            if args.metadata_kinds:
+                from tauri_metadata_kinds_smoke import check_metadata_kinds
+                check_metadata_kinds(xdo, wait_for, environment, window, wheel, app.pid, temporary)
             if args.file_actions:
                 from tauri_file_actions_smoke import check_file_actions
                 check_file_actions(xdo, wait_for, environment, window, wheel, temporary)
