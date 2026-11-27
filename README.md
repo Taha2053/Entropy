@@ -159,6 +159,14 @@ do not replace an installed GTK application with this build. Both crates name
 their executable `entropy`, so build them separately into distinct target directories.
 The application version remains 0.2.0.
 
+Architecture: conversion core and engine processing are reused unchanged by both
+frontends. `entropy-desktop` contains the native orchestration (gestures, XDND, file
+actions, sharing, startup) extracted from GTK and shared by GTK and Tauri.
+Known shared-backend limits—older PPT/XLS detection and XLSX→ODS `mimetype`
+compression—are not frontend migration defects;
+they are tracked separately in `docs/ACCEPTANCE.md` and are not waived. Mixed-format
+selections follow a no-wheel policy in every category and trigger.
+
 Ubuntu build prerequisites additionally include WebKitGTK 4.1, GTK 3 and the tray runtime:
 
 ```bash
@@ -169,10 +177,27 @@ CARGO_TARGET_DIR=/tmp/entropy-tauri-build cargo build --locked -p entropy-tauri 
 ENTROPY_INSTALL_ROOT=/absolute/path/to/verified/bundle/usr /tmp/entropy-tauri-build/debug/entropy
 ```
 
-The daemon starts with its main window hidden; open it from the tray.
+Normal launches open Welcome until onboarding is completed, then Settings.
+Pass `--daemon` to keep the main window hidden and open it from the tray.
 `custom-protocol` embeds the built local frontend instead of requiring a dev server.
 No engine resolution falls back to system PATH. The target directory above is
 temporary; choose a persistent directory for a retained build.
+
+Focused native diagnostics run on a private display via the wrapper, with explicit paths and no screenshots (never the user's display):
+
+```bash
+export ENTROPY_INSTALL_ROOT=/absolute/verified/bundle/usr
+# Image diagnostic; swap in --convert-media or --convert-office
+# (focused Office rerun: --convert-office --convert-office-routes pdf-pages,pdf-md)
+python3 scripts/with-private-display.py --xvfb /absolute/path/to/Xvfb -- \
+  python3 scripts/smoke-tauri-wheel.py --binary /absolute/path/to/entropy \
+  --xdotool /absolute/path/to/xdotool --window-manager /usr/bin/kwin_x11 --convert-images
+# Settings diagnostic
+python3 scripts/with-private-display.py --xvfb /absolute/path/to/Xvfb -- \
+  python3 scripts/smoke-tauri.py --binary /absolute/path/to/entropy \
+  --xdotool /absolute/path/to/xdotool --window-manager /usr/bin/kwin_x11 \
+  --check-settings --check-native-pickers
+```
 
 On a **native Windows** developer machine with the Rust MSVC toolchain, Visual
 Studio C++ build tools, Node/npm and an already installed WebView2 runtime:
@@ -264,8 +289,11 @@ retains the unchanged license and engine notices even in minimal images that
 filter other documentation.
 
 **Still unverified:** no package above has been installed on a clean Ubuntu machine with a
-desktop session; the NSIS installer, its WebView2 prerequisite check and the app have never been
-run on native Windows; and the human visual/interaction acceptance gates are open. The
+desktop session; the NSIS installer, its WebView2 prerequisite check and the app have not yet
+been run on native Windows; and the human visual/interaction acceptance gates are open. The
+Windows runtime, DPI, clipboard, drop and visual checks are user-owned and deferred; they are
+neither passed nor missing implementation. No release, push or install is made now; later
+builds or releases happen only on the user's explicit start and authorization. The
 `test-tauri-deb-clean.sh` check proves dependency resolution, file layout, library resolution
 and removal only, not that the wheel, tray, WebKit rendering or conversions work. No Tauri
 install/replacement command is provided until packaging and feature parity pass.

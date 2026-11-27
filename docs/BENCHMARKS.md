@@ -470,3 +470,79 @@ Scope and limits:
 
 Reproduction is the bg116 command above (same wrapper, binaries and flags), run
 with no other jobs active on the host.
+
+### Linux WebContext cache-model trial (bg6, removed)
+
+A parent trial set the WebKitGTK `WebContext` cache model to `DocumentViewer`
+on Linux, using the existing locked `webkit2gtk` 2.0.2. The WebKitGTK
+[`set_cache_model`](https://webkitgtk.org/reference/webkit2gtk/stable/method.WebContext.set_cache_model.html)
+reference documents the default as the web-browser (cache-heavy) policy and
+`DocumentViewer` as the cache-only, non-browser policy.
+
+Parent bg6 optimized custom-protocol trial (1 exec-to-tray run):
+
+| Metric | Value |
+| --- | --- |
+| Exec to tray | 883.506132 ms |
+| Warmup / idle window | 8 s / 1 s |
+| Processes | 3 |
+| Median RSS | 425396 KiB |
+| Median PSS | 238244 KiB |
+| PSS coverage | 8 of 8 samples complete |
+| CPU | 0.999335% of one CPU |
+
+Historical baseline for reference: PSS 217758 KiB, RSS 425220 KiB, 9 of 9
+samples. The two runs were not a same-time controlled A/B.
+
+Scope and limits:
+
+- No causal change, speedup, regression or floor claim is made from these
+  numbers. No saving was demonstrated.
+- The trial was removed: the `wheel.rs` and `Cargo.toml` changes, its
+  logging/env hooks and the locked dependency edge are gone.
+- The parent's first final release build and measurement results were lost to
+  an interruption; they were re-run, see the final release measurement below.
+- Earlier memory audit of wheel assets: 13 KB JS, 10.7 KB format, 223 KB shared
+  React/Tauri chunk, 26 KB CSS, 32 KB fonts. Settings is deferred; one wheel
+  WebView plus its NetworkProcess already exist. No obviously unused asset
+  bloat was found.
+- PSS non-regression remains UNMET until actual evidence exists.
+
+### Final release measurement after trial removal (bg3)
+
+Build: `--locked --release -p entropy-tauri --features custom-protocol`, PASS.
+Binary `/tmp/entropy-tauri-validation.E6R7mN/release/entropy`, 43,215,928 bytes,
+SHA256 `edc671f7e000c490bd282de59d83fe2d5321d211b329b00e75ebaacd4e62a427`.
+The run took 10.08 s with no other owned jobs: eight seconds warmup, one second
+idle, one iteration, daemon surface (main WebView not created).
+
+| Metric | Observed single sample |
+|---|---:|
+| Exec-to-native-tray | 499.219807 ms |
+| Processes | 3 (`entropy`, `WebKitWebProcess`, `WebKitNetworkProcess`) |
+| RSS median / peak | 440,780 / 440,780 KiB |
+| PSS median / peak | 236,285 / 236,289 KiB (230.75 MiB) |
+| PSS coverage | 8 of 8 complete |
+| CPU, one core | 0.975221990748335% |
+
+Native RAF run bg2 passed: latest 23 -> 55 then pending 0 over visible idle
+one-second spans, and the six clock tests passed.
+
+```bash
+PIPEWIRE_REMOTE=entropy-validation-no-audio \
+LD_LIBRARY_PATH="$PWD/.sysroot/root/usr/lib/x86_64-linux-gnu:/opt/entropy/usr/runtime/lib" \
+python3 scripts/benchmark-desktop.py \
+  --binary /tmp/entropy-tauri-validation.E6R7mN/release/entropy \
+  --engine-root /opt/entropy/usr \
+  --xvfb "$PWD/.sysroot/root/usr/bin/Xvfb" \
+  --xdotool "$PWD/.sysroot/root/usr/bin/xdotool" \
+  --frontend tauri --surface daemon \
+  --iterations 1 --idle-seconds 1 --idle-warmup-seconds 8
+```
+
+Verdict: adverse on memory. Current PSS 230.75 MiB is larger than the
+historical GTK 102.13 MiB (104,581 KiB); that GTK figure is not paired with
+this run, so PSS non-regression stays UNMET and no floor claim is made. This
+single coarse sample is not evidence of startup improvement, first paint,
+hold-threshold latency, FPS or leak absence. The cache-model trial stays
+removed. Windows visual checks remain deferred to the user.
