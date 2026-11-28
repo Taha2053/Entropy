@@ -23,3 +23,4 @@ __pycache__/
 /crates/entropy-tauri/ui/dist/
 /crates/entropy-tauri/dist/
 /crates/entropy-tauri/gen/
+ui-audit/
