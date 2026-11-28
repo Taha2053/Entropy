@@ -25,6 +25,8 @@
 
 mod geometry;
 mod item;
+
+pub(crate) use item::decode_thumbnail;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(windows)]
@@ -873,7 +875,10 @@ pub async fn shelf_thumbnail(
         shelf.thumbnails += 1;
         path
     };
-    let decoded = tauri::async_runtime::spawn_blocking(move || item::decode_thumbnail(&path)).await;
+    let decoded = tauri::async_runtime::spawn_blocking(move || {
+        item::decode_thumbnail(&path, item::TILE_PX * 2)
+    })
+    .await;
     {
         let mut shelf = state(&app).lock();
         shelf.thumbnails = shelf.thumbnails.saturating_sub(1);

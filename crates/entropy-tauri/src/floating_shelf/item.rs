@@ -110,12 +110,13 @@ fn is_thumbnail_candidate(path: &Path) -> bool {
     )
 }
 
-/// Bounded decode to a small RGBA thumbnail, serialized as
-/// `width: u32 LE, height: u32 LE, RGBA bytes`. `None` keeps the format icon.
+/// Bounded decode to an RGBA thumbnail no larger than `edge` on either side,
+/// serialized as `width: u32 LE, height: u32 LE, RGBA bytes`. `None` keeps the
+/// format icon.
 ///
-/// The path is revalidated first: the cached entry may have changed since it
-/// joined the shelf.
-pub fn decode_thumbnail(path: &Path) -> Option<Vec<u8>> {
+/// The path is revalidated first: a cached shelf entry or wheel selection may
+/// have changed since it was chosen.
+pub fn decode_thumbnail(path: &Path, edge: u32) -> Option<Vec<u8>> {
     let validated = validate_local_paths(&[path.to_path_buf()]).ok()?;
     let path = validated.first()?;
     let metadata = std::fs::symlink_metadata(path).ok()?;
@@ -131,7 +132,7 @@ pub fn decode_thumbnail(path: &Path) -> Option<Vec<u8>> {
     limits.max_image_height = Some(16_384);
     limits.max_alloc = Some(512 * 1024 * 1024);
     reader.limits(limits);
-    let thumbnail = reader.decode().ok()?.thumbnail(TILE_PX * 2, TILE_PX * 2);
+    let thumbnail = reader.decode().ok()?.thumbnail(edge, edge);
     let rgba = thumbnail.to_rgba8();
     let mut bytes = Vec::with_capacity(8 + rgba.as_raw().len());
     bytes.extend_from_slice(&rgba.width().to_le_bytes());
@@ -197,7 +198,7 @@ mod tests {
         image::RgbaImage::from_pixel(400, 200, image::Rgba([10, 20, 30, 255]))
             .save(&path)
             .unwrap();
-        let bytes = decode_thumbnail(&path).expect("decodes");
+        let bytes = decode_thumbnail(&path, TILE_PX * 2).expect("decodes");
         let width = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
         let height = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
         assert_eq!((width, height), (TILE_PX * 2, TILE_PX));
