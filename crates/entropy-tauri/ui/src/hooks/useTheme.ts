@@ -47,9 +47,7 @@ export function useAppearance(settings: Settings) {
   }, [settings.accent_color]);
 
   useLayoutEffect(() => {
-    const root = document.documentElement.style;
-    const text = settings.text_color.toUpperCase();
-    root.setProperty("--ink", text === "#171A23" || text === "#ECEEF5" ? (dark ? "#ECEEF5" : "#171A23") : settings.text_color);
+    document.documentElement.style.setProperty("--ink", readableInk(settings.text_color, dark));
   }, [dark, settings.text_color]);
 
   useLayoutEffect(() => {
@@ -61,6 +59,36 @@ export function useAppearance(settings: Settings) {
   useLayoutEffect(() => {
     document.documentElement.dataset.motion = settings.animations_enabled ? "full" : "reduced";
   }, [settings.animations_enabled]);
+}
+
+const INK_LIGHT = "#171A23";
+const INK_DARK = "#ECEEF5";
+/** Surfaces the text sits on, matching the darkest/lightest `--win-bg` stops in tokens.css. */
+const SURFACE_LIGHT = "#E9EAFA";
+const SURFACE_DARK = "#1B1F31";
+
+function luminance(hex: string): number {
+  const v = parseInt(hex.slice(1), 16);
+  const lin = (c: number) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * lin((v >> 16) & 255) + 0.7152 * lin((v >> 8) & 255) + 0.0722 * lin(v & 255);
+}
+
+function contrast(a: string, b: string): number {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+/**
+ * The saved text colour when it stays readable (WCAG 4.5:1) on the effective theme, otherwise
+ * that theme's default. "System" can flip the theme under a colour chosen for the other one.
+ */
+function readableInk(saved: string, dark: boolean): string {
+  const fallback = dark ? INK_DARK : INK_LIGHT;
+  if (!/^#[0-9a-f]{6}$/i.test(saved)) return fallback;
+  return contrast(saved, dark ? SURFACE_DARK : SURFACE_LIGHT) >= 4.5 ? saved : fallback;
 }
 
 type WindowMaterial = "mica" | "none";
