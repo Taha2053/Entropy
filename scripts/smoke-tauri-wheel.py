@@ -156,13 +156,14 @@ def main() -> int:
             precreated = [wheel]
             geometry = dict(line.split("=", 1) for line in xdo("getwindowgeometry", "--shell", wheel).splitlines() if "=" in line)
             assert abs(int(geometry["X"]) + int(geometry["WIDTH"]) / 2 - 400) <= 2, geometry
-            # The wheel centre sits 410 design units below the window top (340 px wheel = 608 units).
-            assert abs(int(geometry["Y"]) + round(410 * 340 / 608) - 300) <= 2, geometry
+            # At the default size, the 400 × 480 logical box centres the ring at (200, 225).
+            assert (int(geometry["WIDTH"]), int(geometry["HEIGHT"])) == (400, 480), geometry
+            assert abs(int(geometry["Y"]) + 225 - 300) <= 2, geometry
             focused = xdo("getwindowfocus", "getwindowname")
             assert "Dolphin" in focused, f"wheel stole focus: {focused}"
             # Native slice zero is centred on twelve o'clock. This point is inside
             # it, outside the hub, for the PNG conversion wheel (at most ten wedges).
-            xdo("mousemove", "400", "150")
+            xdo("mousemove", "400", "195")
             xdo("keyup", "Shift_L")
             output = wait_for(lambda: next(Path(temporary).glob("sample_converted_*"), None), "converted output", 30)
             wait_for(lambda: not xdo("search", "--onlyvisible", "--name", "^Entropy Wheel$"), "wheel hide", 5)
@@ -256,10 +257,10 @@ def main() -> int:
                     ).splitlines()
                     assert reopened == precreated, "wheel surface was recreated"
                     if cancellation == "rapid motion to center":
-                        for x, y in ((400, 150), (550, 300), (400, 450), (250, 300), (50, 50), (400, 300)):
+                        for x, y in ((400, 195), (505, 300), (400, 405), (295, 300), (50, 50), (400, 300)):
                             xdo("mousemove", str(x), str(y))
                     if cancellation == "multiple modifiers":
-                        xdo("mousemove", "400", "150")
+                        xdo("mousemove", "400", "195")
                         xdo("keydown", "Control_L")
                         wait_for(
                             lambda: not xdo("search", "--onlyvisible", "--name", "^Entropy Wheel$"),
@@ -267,12 +268,12 @@ def main() -> int:
                         )
                         xdo("keyup", "Control_L")
                     if cancellation == "Escape":
-                        xdo("mousemove", "400", "150")
+                        xdo("mousemove", "400", "195")
                         xdo("keydown", "Escape")
                         time.sleep(0.08)
                         xdo("keyup", "Escape")
                     if cancellation == "window close":
-                        xdo("mousemove", "400", "150")
+                        xdo("mousemove", "400", "195")
                         request_window_close(wheel)
                         wait_for(
                             lambda: not xdo("search", "--onlyvisible", "--name", "^Entropy Wheel$"),

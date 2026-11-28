@@ -2,6 +2,7 @@
 @import "tailwindcss";
 @import "./tokens.css";
 @import "./glass.css";
+@import "./controls.css";
 
 *,
 *::before,
@@ -16,7 +17,7 @@ body {
 }
 
 html {
-  background: var(--canvas);
+  background: transparent;
   color: var(--ink);
   font-family: var(--font-body);
   -webkit-text-size-adjust: 100%;
@@ -31,6 +32,21 @@ body {
   /* No text selection in the app; form fields stay selectable. */
   -webkit-user-select: none;
   user-select: none;
+  isolation: isolate;
+}
+
+body::before {
+  content: "";
+  position: fixed;
+  z-index: -1;
+  inset: 0;
+  background: var(--win-bg);
+  pointer-events: none;
+  border-radius: var(--win-radius);
+}
+
+html:not([data-material="mica"]):not([data-material="acrylic"]) body::before {
+  background: var(--noise-texture), var(--win-bg);
 }
 
 input,
@@ -45,12 +61,17 @@ select {
 }
 
 :focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 3px;
+  outline: var(--focus-width) solid var(--accent-ring);
+  outline-offset: var(--focus-offset);
 }
 
 ::selection {
   background: var(--selection);
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--track-off) transparent;
 }
 
 /* Zero specificity: component press states (buttons, switch, glass) win. */

@@ -1,44 +1,48 @@
-/* Wheel window: transparent, frameless. Presentation only; values come from tokens.css. */
-@import "tailwindcss";
+/* Shared by the transparent native wheel and the settings preview. */
 @import "./tokens.css";
 @import "./glass.css";
 
-html,
-body,
-#root {
+.wheel-window,
+.wheel-window body,
+.wheel-window #root,
+.wheel-root {
   height: 100%;
   margin: 0;
   background: transparent;
   overflow: hidden;
 }
 
-body {
-  font-family: var(--font-body);
-  -webkit-font-smoothing: antialiased;
-  user-select: none;
-  -webkit-user-select: none;
-}
-
 .wheel-root {
   position: relative;
-  width: 100%;
-  height: 100%;
-  background: transparent;
+  outline: none;
+  user-select: none;
 }
 
-/* Everything is laid out in design units and scaled to the window (payload `unit`). */
 .wl-design {
   position: absolute;
-  left: 0;
-  top: 0;
+  inset: 0 auto auto 0;
   width: var(--wl-width);
   height: var(--wl-height);
+  transform: scale(var(--wl-unit));
   transform-origin: 0 0;
+  font-family: var(--font-body);
+  user-select: none;
+}
+
+.wl-preview {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  height: calc(var(--wl-height) * var(--wl-unit));
+}
+
+.wl-preview .wl-design {
+  left: calc((100% - var(--wl-width) * var(--wl-unit)) / 2);
 }
 
 .wheel-pills {
   position: absolute;
-  top: var(--wl-bar-top);
+  top: calc(var(--wl-center-y) - var(--wheel-diameter) * .5px - var(--wl-bar-gap) - var(--wbar-height));
   left: 50%;
   width: var(--wbar-width);
   transform: translateX(-50%);
@@ -46,137 +50,259 @@ body {
 
 .wheel-stage {
   position: absolute;
-  left: calc(var(--wl-width) / 2 - var(--wheel-view) * 0.5px);
-  top: calc(var(--wl-center-y) - var(--wheel-view) * 0.5px);
-  width: calc(var(--wheel-view) * 1px);
-  height: calc(var(--wheel-view) * 1px);
+  left: calc(50% - var(--wheel-diameter) * .5px);
+  top: calc(var(--wl-center-y) - var(--wheel-diameter) * .5px);
+  width: calc(var(--wheel-diameter) * 1px);
+  height: calc(var(--wheel-diameter) * 1px);
 }
 
-/* Hub content over the SVG hub; the wheel keeps the pointer. */
+.gwheel {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  outline: none;
+}
+
+.gwheel:focus-visible {
+  outline: var(--wheel-focus);
+  border-radius: 50%;
+}
+
+.gw-wedge-top { stop-color: var(--wl-wedge-color); stop-opacity: var(--wl-wedge-top); }
+.gw-wedge-bottom { stop-color: var(--wl-wedge-color); stop-opacity: var(--wl-wedge-bottom); }
+.gw-rim-top { stop-color: var(--wl-rim-highlight); }
+.gw-rim-bottom { stop-color: var(--wl-rim); }
+.gw-hub-top { stop-color: var(--wl-hub-top); }
+.gw-hub-bottom { stop-color: var(--wl-hub-bottom); }
+.gw-accent-core { stop-color: var(--accent); }
+.gw-accent-edge { stop-color: var(--accent-hover); }
+.gw-glow {
+  fill: var(--accent-glow);
+  pointer-events: none;
+  will-change: transform;
+}
+
+.gw-wedge, .gw-hub {
+  stroke-width: var(--wheel-rim-width);
+}
+
+.gw-active .gw-wedge { stroke: var(--wl-sel-rim); }
+.gw-hub { stroke: var(--wl-hub-rim); }
+.gw-content { color: var(--wl-ink); pointer-events: none; }
+.gw-active .gw-content { color: var(--on-accent); }
+
+.gw-label {
+  font: var(--wheel-label-font);
+  fill: currentColor;
+  text-anchor: middle;
+  dominant-baseline: central;
+}
+
+.gw-opening {
+  animation: wheel-enter var(--wl-open-duration) ease-out both;
+}
+
+@keyframes wheel-enter {
+  from { opacity: 0; transform: scale(var(--wl-open-scale)); }
+  to { opacity: 1; transform: scale(1); }
+}
+
 .wl-hub {
   position: absolute;
-  left: 50%;
-  top: var(--wl-center-y);
-  width: 0;
-  height: 0;
+  inset: var(--wl-center-y) auto auto 50%;
   pointer-events: none;
-  color: var(--wl-icon);
+  color: var(--wl-ink);
 }
-.wl-thumb,
-.wl-hub-icon {
+
+.wl-thumb, .wl-hub-icon {
   position: absolute;
-  left: 0;
   top: var(--wl-thumb-y);
   transform: translate(-50%, -50%);
 }
+
 .wl-thumb {
-  width: var(--wl-thumb-width);
-  height: var(--wl-thumb-height);
+  width: var(--wl-thumb-size);
+  height: var(--wl-thumb-size);
   border-radius: var(--wl-thumb-radius);
   box-shadow: var(--wl-thumb-shadow);
 }
+
 .wl-hub-icon {
   width: var(--wl-hub-icon-size);
   height: var(--wl-hub-icon-size);
-  stroke-width: var(--wheel-icon-stroke);
 }
+
 .wl-hub-text {
   position: absolute;
-  left: 0;
   top: var(--wl-hub-text-y);
+  width: max-content;
   max-width: var(--wl-hub-text-max);
-  transform: translate(-50%, -50%);
+  transform: translateX(-50%);
+  display: flex;
+  gap: var(--wl-hub-text-gap);
   font: var(--wl-hub-font);
-  color: var(--wl-ink-soft);
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+}
+
+.wl-hub-text span:last-child:not(:only-child) {
+  font-family: var(--font-mono);
+  max-width: var(--wl-hub-size-max);
+  flex-shrink: 0;
 }
 
 .wl-caption {
   position: absolute;
+  top: calc(var(--wl-center-y) + var(--wheel-diameter) * .5px + var(--wl-caption-gap));
   left: 50%;
-  top: var(--wl-caption-y);
-  max-width: var(--wl-caption-max);
-  transform: translate(-50%, -50%);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  pointer-events: none;
-  font: var(--wl-caption-font);
+  transform: translateX(-50%);
+  width: var(--wbar-width);
+  display: grid;
+  justify-items: center;
+  gap: var(--wl-chip-gap);
   color: var(--wl-ink);
 }
 
-/* Category bar: same Seg motion, the reference's glass look. */
+.wl-action, .wl-filename-text, .wl-hub-text span, .wheel-bar .seg-tab-label {
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.wl-action {
+  font: var(--wl-caption-font);
+  letter-spacing: var(--wl-caption-tracking);
+}
+
+.wl-filename {
+  position: relative;
+  display: grid;
+  align-items: center;
+  box-sizing: border-box;
+  height: var(--wl-chip-height);
+  max-width: var(--wl-chip-max);
+  padding-inline: var(--wl-chip-pad);
+  border-radius: var(--wbar-radius);
+  border: var(--wbar-border);
+  background: var(--wbar-bg);
+  box-shadow: var(--wbar-shadow);
+  font: var(--wl-chip-font);
+}
+
+.wl-tooltip {
+  position: absolute;
+  z-index: 1;
+  left: 50%;
+  bottom: calc(100% + var(--wl-chip-gap));
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: var(--wbar-width);
+  box-sizing: border-box;
+  padding: var(--wl-tooltip-pad);
+  border-radius: var(--wl-tooltip-radius);
+  background: var(--wl-tooltip-bg);
+  color: var(--wl-tooltip-fg);
+  overflow-wrap: anywhere;
+  font: var(--wl-tooltip-font);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.wl-filename:hover .wl-tooltip {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity var(--wl-tooltip-duration) var(--wl-tooltip-delay) ease-out,
+              visibility 0s var(--wl-tooltip-delay);
+}
+
 .seg.wheel-bar {
   width: 100%;
   height: var(--wbar-height);
-  padding: var(--wbar-pad);
   box-sizing: border-box;
+  grid-auto-columns: minmax(0, 1fr);
   background: var(--wbar-bg);
   border: var(--wbar-border);
   box-shadow: var(--wbar-shadow);
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
   --seg-pad: var(--wbar-pad);
+  --seg-radius: var(--wbar-radius);
+  --seg-response: var(--wbar-response);
+  --seg-stretch: 0;
+  --seg-press: 1;
+  --seg-zeta: 1;
 }
-.seg.wheel-bar .sel {
+
+.wheel-bar .sel {
   box-shadow: var(--wbar-sel-shadow);
   border: var(--wbar-sel-border);
   box-sizing: border-box;
   background: var(--wbar-sel-bg);
 }
-.seg.wheel-bar .sel::before,
-.seg.wheel-bar .sel::after,
-.seg.wheel-bar .sel .glow {
+
+.wheel-bar .sel::before, .wheel-bar .sel::after, .wheel-bar .sel .glow {
   display: none;
 }
+
 .seg.wheel-bar button {
+  min-width: 0;
   font: var(--wbar-font);
-  color: var(--wbar-label);
+  color: var(--wl-ink);
   text-shadow: none;
-  padding: 0;
+  padding: 0 var(--wbar-tab-pad);
   gap: var(--wbar-gap);
+  transition: none;
 }
-.seg.wheel-bar button.on {
-  color: var(--wbar-label-on);
-}
+
+.seg.wheel-bar button:disabled { cursor: default; }
+.seg.wheel-bar button.on { color: var(--accent); }
+
 .seg.wheel-bar .ic {
   display: block;
   width: var(--wbar-icon-size);
   height: var(--wbar-icon-size);
-  stroke-width: var(--wbar-icon-stroke);
+  stroke-width: var(--wheel-icon-stroke);
 }
-.seg.wheel-bar button.on .ic {
-  color: var(--wbar-icon-on);
-}
-.seg.wheel-bar .badge,
-.seg.wheel-bar button:not(.on) .badge {
+
+.wheel-bar .badge,
+.wheel-bar button:not(.on) .badge {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  height: var(--wbar-badge-height);
+  min-width: var(--wbar-badge-min);
+  box-sizing: border-box;
   font: var(--wbar-badge-font);
-  line-height: 1;
-  padding: var(--wbar-badge-pad);
+  padding: 0 var(--wbar-badge-pad);
   border-radius: var(--wbar-badge-radius);
   background: var(--wbar-badge-bg);
   color: var(--wbar-badge-fg);
 }
-.seg.wheel-bar button.on .badge {
-  background: var(--wbar-badge-bg-on);
-  color: var(--wbar-badge-fg-on);
-}
-/* Dividers only between two unselected tabs. */
-.seg.wheel-bar .sep {
+
+.wheel-bar button.on .badge { background: var(--accent-soft); color: var(--wbar-badge-fg-on); }
+
+.wheel-bar .sep {
   display: block;
   position: absolute;
   left: 0;
   top: 50%;
-  width: 1px;
+  width: var(--wheel-rim-width);
   height: var(--wbar-divider-height);
   transform: translateY(-50%);
   background: var(--wbar-divider);
-  transition: opacity var(--seg-label-dur) ease;
 }
-.seg.wheel-bar button:first-of-type .sep,
-.seg.wheel-bar button.on .sep,
-.seg.wheel-bar button.on + button .sep {
+
+.wheel-bar button:first-of-type .sep,
+.wheel-bar button.on .sep,
+.wheel-bar button.on + button .sep {
   opacity: 0;
+}
+
+html[data-motion="reduced"] .gw-opening { animation: none; }
+html[data-motion="reduced"] .wl-tooltip { transition: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .gw-opening { animation: none; }
+  .wl-tooltip { transition: none; }
 }

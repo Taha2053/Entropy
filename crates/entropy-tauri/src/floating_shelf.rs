@@ -471,6 +471,7 @@ fn create_window(app: &AppHandle) -> Result<(), String> {
         .title(TITLE)
         .inner_size(WIDTH, height)
         .min_inner_size(WIDTH, MIN_HEIGHT)
+        .decorations(false)
         .resizable(true)
         .always_on_top(true)
         .skip_taskbar(true)

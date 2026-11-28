@@ -26,25 +26,22 @@ use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, Webvie
 
 use crate::state::AppState;
 
-/// Wheel window layout in design units (`design-refrence/wheel-*.png`, a
-/// 608-unit wheel). Mirrored by the `--wl-*` and `--wheel-*` tokens in
-/// `ui/src/styles/tokens.css`; the renderer scales its design box by `unit`.
-const DESIGN_WIDTH: f64 = 700.0;
-const DESIGN_HEIGHT: f64 = 840.0;
-const DESIGN_CENTER: (f64, f64) = (350.0, 410.0);
-const DESIGN_WHEEL_DIAMETER: f64 = 608.0;
-/// The hub is the cancel zone.
-const DESIGN_HUB_RADIUS: f64 = 138.0;
-/// Outer rim plus the selected slice's lift.
-const DESIGN_HIT_RADIUS: f64 = 314.0;
-/// The default size setting (320) draws a 340 px wheel.
-const WHEEL_DIAMETER_PER_SIZE: f64 = 340.0 / 320.0;
-/// Longest edge of the hub preview, in pixels (the hub frame is 137 units).
-const THUMBNAIL_EDGE: u32 = 320;
+/// Wheel window in logical design units at the default size setting.
+/// Mirrored by `--wl-*` and `--wheel-*` in `ui/src/styles/tokens.css`.
+const DESIGN_WIDTH: f64 = 400.0;
+const DESIGN_HEIGHT: f64 = 480.0;
+const DESIGN_CENTER: (f64, f64) = (200.0, 225.0);
+const DESIGN_WHEEL_DIAMETER: f64 = 300.0;
+/// The ring starts here; the entire interior cancels.
+const DESIGN_HUB_RADIUS: f64 = 60.0;
+/// Outer rim plus the selected slice's radial pop.
+const DESIGN_HIT_RADIUS: f64 = DESIGN_WHEEL_DIAMETER / 2.0 + 7.0;
+/// Longest decoded edge for the 64-unit hub thumbnail.
+const THUMBNAIL_EDGE: u32 = 256;
 
 /// Window pixels per design unit for a wheel size setting.
 fn layout_unit(size: u32) -> f64 {
-    f64::from(size) * WHEEL_DIAMETER_PER_SIZE / DESIGN_WHEEL_DIAMETER
+    f64::from(size) / 320.0
 }
 
 /// Logical window size for a wheel size setting.
@@ -1163,8 +1160,8 @@ mod tests {
                 for offset in [-0.45, 0.0, 0.45] {
                     let angle = -std::f64::consts::FRAC_PI_2 + (index as f64 + offset) * slice;
                     let point = (
-                        anchor.0 + (150.0 * angle.cos()).round() as i32,
-                        anchor.1 + (150.0 * angle.sin()).round() as i32,
+                        anchor.0 + (105.0 * angle.cos()).round() as i32,
+                        anchor.1 + (105.0 * angle.sin()).round() as i32,
                     );
                     assert_eq!(state.zone_at(point.0, point.1, 1.0), HitZone::Wedge(index));
                 }
@@ -1299,11 +1296,11 @@ mod tests {
     #[test]
     fn release_hit_testing_follows_cursor_centered_placement() {
         for (scale, physical_size) in [
-            (1.0, (392, 470)),
-            (1.25, (490, 588)),
-            (1.5, (588, 705)),
-            (1.75, (686, 823)),
-            (2.0, (784, 940)),
+            (1.0, (400, 480)),
+            (1.25, (500, 600)),
+            (1.5, (600, 720)),
+            (1.75, (700, 840)),
+            (2.0, (800, 960)),
         ] {
             for anchor in [(840, 620), (-420, 380)] {
                 let mut state = WheelState {
@@ -1316,17 +1313,39 @@ mod tests {
                 assert_eq!(state.zone_at(anchor.0, anchor.1, scale), HitZone::Center);
                 // Straight up is the middle of slice 0; the hub cancels.
                 assert_eq!(
-                    state.zone_at(anchor.0, anchor.1 - (150.0 * scale).round() as i32, scale),
+                    state.zone_at(anchor.0, anchor.1 - (105.0 * scale).round() as i32, scale),
                     HitZone::Wedge(0)
                 );
                 assert_eq!(
-                    state.zone_at(anchor.0, anchor.1 - (60.0 * scale).round() as i32, scale),
+                    state.zone_at(anchor.0, anchor.1 - (58.0 * scale).round() as i32, scale),
                     HitZone::Center
                 );
                 assert_eq!(
-                    state.zone_at(anchor.0 + (260.0 * scale).round() as i32, anchor.1, scale),
+                    state.zone_at(anchor.0 + (159.0 * scale).round() as i32, anchor.1, scale),
                     HitZone::Outside
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_layout_scales_with_size_and_includes_the_selected_pop() {
+        for (size, width, height) in [(240, 300, 360), (320, 400, 480), (440, 550, 660)] {
+            let unit = layout_unit(size);
+            assert_eq!(window_size(size), (width, height));
+            let state = WheelState {
+                entries: vec![WheelEntry::MoreActions; 8],
+                size,
+                ..WheelState::default()
+            };
+            let (x, y) = DESIGN_CENTER;
+            for (radius, expected) in [
+                (59.0, HitZone::Center),
+                (61.0, HitZone::Wedge(0)),
+                (156.0, HitZone::Wedge(0)),
+                (158.0, HitZone::Outside),
+            ] {
+                assert_eq!(state.zone_at_local(x * unit, (y - radius) * unit), expected);
             }
         }
     }
@@ -1370,8 +1389,8 @@ mod tests {
         let in_wedge = |index: usize| {
             let angle = index as f64 * std::f64::consts::FRAC_PI_2;
             (
-                center.0 + 150.0 * angle.sin(),
-                center.1 - 150.0 * angle.cos(),
+                center.0 + 105.0 * angle.sin(),
+                center.1 - 105.0 * angle.cos(),
             )
         };
         let (x, y) = in_wedge(2);

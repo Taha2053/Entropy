@@ -1201,11 +1201,15 @@ fn build_window(app: &AppHandle, id: &str, op: OperationId) -> Result<(), String
         .title(operation_label(op))
         .inner_size(480.0, 620.0)
         .min_inner_size(400.0, 420.0)
+        .decorations(false)
+        .transparent(true)
+        .shadow(true)
         .minimizable(false)
         .maximizable(false)
         .center()
         .visible(false)
         .build()
+        .inspect(crate::native_window::initialize_material)
         .map_err(|error| error.to_string())?;
 
     // Native close, Escape-driven close and destruction all revoke the session.

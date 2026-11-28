@@ -1183,12 +1183,16 @@ fn build_window(app: &AppHandle, id: &str) -> Result<(), String> {
         .title("Organize PDF")
         .inner_size(980.0, 720.0)
         .min_inner_size(560.0, 420.0)
+        .decorations(false)
+        .transparent(true)
+        .shadow(true)
         .center()
         .visible(false)
         // Page reordering uses HTML5 drag and drop, which WebView2 only
         // delivers when Tauri's own file-drop handler is disabled.
         .disable_drag_drop_handler()
         .build()
+        .inspect(crate::native_window::initialize_material)
         .map_err(|error| error.to_string())?;
 
     // Native close, Escape-driven close and destruction all revoke the session;

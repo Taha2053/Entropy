@@ -1,10 +1,4 @@
-/*
- * Entropy site design tokens. Every visual value lives here.
- * Placeholders until the app's DESIGN_TOKENS.md is applied; applying it
- * should only require editing this file.
- */
-
-/* Self-hosted from @fontsource (latin subset, woff2). Two weights max per family. */
+/* Entropy desktop design tokens (DESIGN.md). Fonts are self-hosted latin woff2. */
 @font-face {
   font-family: "Instrument Serif";
   src: url("/fonts/instrument-serif-latin-400-normal.woff2") format("woff2");
@@ -20,16 +14,30 @@
   font-display: swap;
 }
 @font-face {
-  font-family: "Instrument Sans";
-  src: url("/fonts/instrument-sans-latin-400-normal.woff2") format("woff2");
+  font-family: "Inter";
+  src: url("/fonts/inter-latin-400-normal.woff2") format("woff2");
   font-weight: 400;
   font-style: normal;
   font-display: swap;
 }
 @font-face {
-  font-family: "Instrument Sans";
-  src: url("/fonts/instrument-sans-latin-500-normal.woff2") format("woff2");
+  font-family: "Inter";
+  src: url("/fonts/inter-latin-500-normal.woff2") format("woff2");
   font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Inter";
+  src: url("/fonts/inter-latin-600-normal.woff2") format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Inter";
+  src: url("/fonts/inter-latin-700-normal.woff2") format("woff2");
+  font-weight: 700;
   font-style: normal;
   font-display: swap;
 }
@@ -49,11 +57,12 @@
 }
 /* Metric-matched fallbacks (size-adjust from the woff2 files vs Arial/Times/Courier metrics) so the swap does not shift layout. */
 @font-face {
-  font-family: "Instrument Sans Fallback";
+  font-family: "Inter Fallback";
   src: local("Arial"), local("Liberation Sans"), local("Helvetica");
-  size-adjust: 103.24%;
-  ascent-override: 93.96%;
-  descent-override: 24.22%;
+  /* Approximate metric match against Arial; local fallback metrics vary. */
+  size-adjust: 107%;
+  ascent-override: 90.5%;
+  descent-override: 22.5%;
   line-gap-override: 0%;
 }
 @font-face {
@@ -89,100 +98,34 @@
   /* Fonts */
   /* Font stacks: stable aliases. The saved heading/body choice (html[data-heading-font], html[data-body-font]) picks one below. */
   --font-stack-serif: "Instrument Serif", "Instrument Serif Fallback", ui-serif, Georgia, serif;
-  --font-stack-sans: "Instrument Sans", "Instrument Sans Fallback", system-ui, sans-serif;
+  --font-stack-sans: "Inter", "Inter Fallback", system-ui, sans-serif;
   --font-stack-mono: "DM Mono", "DM Mono Fallback", ui-monospace, monospace;
   --font-display: var(--font-stack-serif);
   --font-body: var(--font-stack-sans);
   --font-mono: var(--font-stack-mono);
-  --weight-regular: 400;
-  --weight-medium: 500;
-  --weight-strong: 500; /* site sans: 400 and 500 only */
-
-  /* Type scale */
-  --text-xs: 12px;
-  --text-sm: 13.5px;
-  --text-md: 15px;
-  --text-body: 17px;
-  --text-lede: clamp(18px, 1.5vw, 21px);
-  --text-title: clamp(32px, 4.8vw, 68px);
-  --text-display: clamp(38px, 7.2vw, 104px);
   --leading-tight: 1;
   --leading-snug: 1.25;
-  --leading-body: 1.55;
-  --leading-display: 1.04;
-  --tracking-display: -0.02em;
-  --tracking-title: -0.015em;
   --measure: 34ch;
-  --wordmark-size: 26px;
   --wordmark-logo: 28px;
 
-  /* Colour: warm beige canvas, near-black ink, one royal blue. */
-  --blue: oklch(50.7% 0.258 266.4); /* #2447F5 */
-  --blue-press: oklch(45% 0.24 266.4);
-  --on-blue: oklch(100% 0 0);
-  --canvas: oklch(96.4% 0.014 82);
-  --surface: oklch(98.6% 0.008 82);
-  --wash: oklch(93.8% 0.018 80);
-  --ink: oklch(19% 0.012 70);
-  --ink-2: oklch(34% 0.014 70);
-  --muted: oklch(47% 0.018 70);
-  --error: oklch(50% 0.19 27);
-  --line: rgb(60 40 10 / 0.12);
-  --line-strong: rgb(60 40 10 / 0.22);
-  --selection: color-mix(in oklch, var(--blue) 18%, transparent);
-  --focus: var(--blue);
-  /* File-type colours in the demo. Lightness 50% keeps white labels at AA. */
-  --tint-images: oklch(50% 0.12 195);
-  --tint-video: oklch(50% 0.16 300);
-  --tint-audio: oklch(50% 0.16 350);
-  --tint-pdf: oklch(50% 0.19 27);
-  --tint-documents: oklch(50% 0.18 262);
-  --tint-slides: oklch(50% 0.15 58);
-  --tint-spreadsheets: oklch(50% 0.13 150);
-  --tint-subtitles: oklch(50% 0.04 260);
-  --tint-archives: oklch(50% 0.11 85);
   /* Demo desktop (dark wallpaper) */
   --desk-ink: oklch(97% 0.01 80);
-  --desk-muted: rgb(255 255 255 / 0.66);
   --desk-line: rgb(255 255 255 / 0.12);
-  --desk-fill: rgb(255 255 255 / 0.06);
-  --desk-hover: rgb(255 255 255 / 0.1);
   --desk-toast: rgb(20 18 14 / 0.84);
-  --paper-file: oklch(98% 0.006 80);
-  --dwheel-size: 260px;
 
   /* Spacing (4px scale) */
-  --s-1: 4px;
-  --s-2: 8px;
-  --s-3: 12px;
-  --s-4: 16px;
-  --s-5: 20px;
-  --s-6: 24px;
-  --s-8: 32px;
   --s-10: 40px;
   --s-14: 56px;
   --s-16: 64px;
-  --gutter: clamp(16px, 4.5vw, 72px);
-  --header-h: 72px;
-  --content-max: 600px;
   /* Pinned wheel: radius, and hub x as a fraction of the radius (crop by the left edge). */
   --wheel-r: min(62dvh, 34vw);
   --wheel-cx: 0.46;
 
   /* Radii */
-  --r-xs: 4px;
-  --r-sm: 6px;
-  --r-md: 10px;
-  --r-lg: 20px;
-  --r-pill: 999px;
-
-  /* Shadows and highlights */
-  --shadow-soft: 0 30px 60px -30px rgb(60 40 10 / 0.35);
   --shadow-desk: 0 0 0 1px rgb(0 0 0 / 0.08), 0 30px 60px -36px rgb(40 30 10 / 0.55);
   --shadow-wheel: 0 26px 60px -14px rgb(0 0 0 / 0.65);
   --shadow-file: 0 4px 8px rgb(0 0 0 / 0.4);
   --shadow-text-on-photo: 0 1px 2px rgb(0 0 0 / 0.6);
-  --highlight-inset: inset 0 1px 0 rgb(255 255 255 / 0.9);
 
   /* Retained GTK image-editor canvas (image_editor.rs); not wheel overrides. */
   --ie-margin: 16px;
@@ -204,39 +147,18 @@
   --kbd-shadow: inset 0 -1px 0 var(--line);
 
   /* Glow (pre-rendered gradients, never blur filters) */
-  --glow: color-mix(in oklch, var(--blue) 22%, transparent);
-  --glow-soft: color-mix(in oklch, var(--blue) 9%, transparent);
-  --glow-sky: color-mix(in oklch, oklch(82% 0.08 250) 55%, transparent);
-  --glow-peach: color-mix(in oklch, oklch(84% 0.08 60) 50%, transparent);
-  --glow-slice: oklch(60% 0.24 266 / 0.55);
-  --glow-result: oklch(70% 0.2 266 / 0.55);
+  --glow: var(--accent-soft);
+  --glow-soft: var(--accent-soft);
+  --glow-sky: oklch(82% 0.08 250 / .55);
+  --glow-peach: oklch(84% 0.08 60 / .5);
   --rings-opacity: 0.07;
-
-  /* Glass controls */
-  --glass-track: linear-gradient(180deg in oklch, rgb(255 255 255 / 0.72), rgb(255 255 255 / 0.42));
-  --glass-track-border: rgb(255 255 255 / 0.85);
-  --glass-track-shadow: var(--highlight-inset), 0 10px 30px -14px color-mix(in oklch, var(--blue) 35%, transparent), 0 1px 2px rgb(60 40 10 / 0.08);
-  --glass-blur: blur(14px) saturate(1.4);
-  --glass-selector: linear-gradient(180deg in oklch, rgb(255 255 255 / 0.96), rgb(255 255 255 / 0.7));
-  --glass-selector-rim: inset 0 0 0 1px rgb(255 255 255 / 0.95), 0 2px 8px -2px color-mix(in oklch, var(--blue) 30%, transparent);
-  --glass-label: var(--muted);
-  --glass-label-active: var(--ink);
-  --glass-accent: var(--blue);
-  --glass-pad: 4px;
-  --glass-slot-h: 36px;
 
   /* Motion */
   --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-pop: cubic-bezier(0.2, 0.9, 0.3, 1.15);
-  --dur-fast: 0.16s;
-  --dur-mid: 0.3s;
   --dur-fade: 0.45s;
-  --dur-pulse: 9s;
   /* Springs (read by JS): angular frequency; higher = faster settle. */
   --spring-wheel: 11;
-  --spring-glass: 15;
-  --glass-stretch: 0.06;
-  --press-scale: 0.97;
 }
 
 /* Saved typeface choices (set by useAppearance). Heading and body resolve independently; defaults are serif / sans. */
@@ -282,7 +204,6 @@
   --seg-track-shadow:
     inset 0 1px 0 rgba(196, 214, 255, 0.65), inset 0 -8px 14px -8px rgba(160, 186, 255, 0.3),
     0 1px 2px rgba(20, 30, 80, 0.08), 0 16px 34px -12px rgba(49, 87, 213, 0.45);
-  --seg-track-blur: blur(14px) saturate(1.4);
   --seg-sel-shadow:
     inset 0 1px 0 rgba(176, 198, 255, 0.9), inset 0 0 0 1px rgba(120, 152, 246, 0.55),
     0 6px 16px -4px rgba(49, 87, 213, 0.38), 0 1px 2px rgba(20, 30, 80, 0.14);
@@ -309,145 +230,126 @@
   --seg-badge-bg: rgba(255, 255, 255, 0.22);
   --seg-badge-fg: rgba(255, 255, 255, 0.9);
   --seg-focus: 2px solid var(--glass-accent);
-
-  /* Wheel: springs */
-  --wheel-response: 0.16;
-  --wheel-zeta: 1;
-  --wheel-press-response: 0.12;
-  --wheel-open-response: 0.18;
-  --wheel-open-scale: 0.94;
-  --glow-color: #2447f5; /* royal blue; the saved accent replaces it at runtime */
-  --wheel-focus: 2px solid var(--glass-accent);
 }
 
-/*
- * Wheel window: design-refrence/wheel-{light,dark}.png. Values are mockup pixels
- * (608-unit wheel); the whole window is scaled to the wheel size setting.
- * Glass surfaces are 90% opaque. Numbers without units are read by JS.
- */
+/* Wheel window (DESIGN.md; mockups 32–34). Native layout is mirrored in wheel.rs. */
 :root {
-  /* Layout, origin at the window's top-left; mirrored by WHEEL_DESIGN_* in src/wheel.rs */
-  --wl-width: 700px;
-  --wl-height: 840px;
-  --wl-center-y: 410px;
-  --wl-bar-top: 16px;
-  --wl-caption-y: 753px; /* centre line */
+  --wl-width: 400px;
+  --wl-height: 480px;
+  --wl-center-y: 225px;
+  --wl-default-size: 320;
+  --wl-max-size: 440;
+  --wl-bar-gap: 15px;
+  --wl-caption-gap: 12px;
+  --wl-caption-font: 600 15px/20px var(--font-body);
+  --wl-caption-tracking: -0.005em;
+  --wl-chip-gap: 8px;
+  --wl-chip-height: 26px;
+  --wl-chip-max: 240px;
+  --wl-chip-pad: 12px;
+  --wl-chip-font: 500 12px/16px var(--font-body);
+  --wl-tooltip-delay: 500ms;
+  --wl-tooltip-duration: 140ms;
+  --wl-tooltip-pad: 4px 8px;
+  --wl-tooltip-radius: 6px;
+  --wl-tooltip-bg: rgba(29, 31, 42, .92);
+  --wl-tooltip-fg: #fff;
+  --wl-tooltip-font: 500 12px/16px var(--font-body);
+  --wl-open-duration: 120ms;
+  --wl-open-scale: 0.94;
 
-  /* Wheel geometry (SVG units, centred viewBox 680 wide) */
-  --wheel-view: 680;
-  --wheel-r-in: 145;
-  --wheel-r-out: 304;
-  --wheel-hub-r: 138;
-  --wheel-gap: 3; /* half of the parallel gap between slices */
-  --wheel-corner: 14; /* slice corner radius */
-  --wheel-lift: 10; /* selected slice reaches past the rim */
-  --wheel-press-lift: 4;
-  --wheel-content-r: 215; /* icon + label stack centre */
-  --wheel-icon-dy: -25; /* icon centre above the stack centre */
-  --wheel-label-dy: 25; /* label centre below it */
-  --wheel-icon-size: 52;
-  --wheel-icon-stroke: 1.35; /* in the 24-unit icon grid */
-  --wheel-label-size: 21;
-  --wheel-label-line: 23;
-  --wheel-label-font: 500 21px var(--glass-font);
-  --wheel-rim-width: 1.5;
+  /* SVG design units, centred on its viewBox origin. */
+  --wheel-diameter: 300;
+  --wheel-r-in: 60;
+  --wheel-hub-r: 54;
+  --wheel-gap: 3.5;
+  --wheel-outer-fillet: 10;
+  --wheel-inner-fillet: 6;
+  --wheel-pop: 7;
+  --wheel-response: .12;
+  --wheel-content-r: 107;
+  --wheel-icon-dy: -11;
+  --wheel-icon-size: 22;
+  --wheel-icon-stroke: 1.5;
+  --wheel-label-dy: 12;
+  --wheel-label-line: 14;
+  --wheel-label-wrap: 9;
+  --wheel-label-font: 600 13px/14px var(--font-body);
+  --wheel-rim-width: 1px;
+  --wheel-focus: 2px solid var(--accent);
 
-  /* Glass surfaces (wedges, hub, bar, file pill) */
-  --wl-alpha: 0.9;
-  --wl-wedge-top: #eef1fe;
-  --wl-wedge-bottom: #e1e6fc;
-  --wl-rim: rgba(255, 255, 255, 0.95);
-  --wl-shadow-color: rgba(60, 80, 170, 0.16);
-  --wl-shadow-dy: 9;
-  --wl-shadow-blur: 12; /* SVG stdDeviation */
-  --wl-hub-top: #eef1fe;
-  --wl-hub-bottom: #e2e8fc;
-  --wl-hub-rim: #ffffff;
-  --wl-ink: #27345c;
-  --wl-icon: #4a5a85;
-  --wl-ink-soft: #4a5880;
-  --wl-ink-on: #ffffff;
+  /* Static glass, with the single accent blur only on the selected wedge. */
+  --wl-wedge-color: #fff;
+  --wl-wedge-top: .78;
+  --wl-wedge-bottom: .58;
+  --wl-rim-highlight: rgba(255, 255, 255, .98);
+  --wl-rim: rgba(255, 255, 255, .86);
+  --wl-hub-top: rgba(255, 255, 255, .84);
+  --wl-hub-bottom: rgba(235, 237, 253, .78);
+  --wl-hub-rim: rgba(255, 255, 255, .94);
+  --wl-ink: var(--ink);
+  --wl-sel-rim: rgba(255, 255, 255, .8);
+  --wl-sel-glow-blur: 18;
 
-  /* Selected slice: the accent, lighter at the top-left, with a soft glow */
-  --wl-sel-top: color-mix(in oklab, var(--glow-color) 72%, white);
-  --wl-sel-bottom: var(--glow-color);
-  --wl-sel-rim: rgba(255, 255, 255, 0.4);
-  --wl-sel-glow: color-mix(in oklab, var(--glow-color) 55%, transparent);
-  --wl-sel-glow-blur: 14;
+  --wl-thumb-size: 64px;
+  --wl-thumb-radius: 14px;
+  --wl-thumb-y: -6px;
+  --wl-thumb-shadow: 0 2px 8px rgba(24, 28, 64, .16);
+  --wl-hub-icon-size: 20px;
+  --wl-hub-text-y: 31px;
+  --wl-hub-text-max: 88px;
+  --wl-hub-text-gap: 2px;
+  --wl-hub-size-max: 60%;
+  --wl-hub-font: 500 11px/13px var(--font-body);
 
-  /* Hub content */
-  --wl-thumb-width: 137px;
-  --wl-thumb-height: 125px;
-  --wl-thumb-radius: 16px;
-  --wl-thumb-y: -13px; /* centre offset from the wheel centre */
-  --wl-thumb-shadow: 0 6px 16px rgba(30, 40, 90, 0.22);
-  --wl-hub-icon-size: 84px;
-  --wl-hub-text-y: 81px;
-  --wl-hub-text-max: 236px;
-  --wl-hub-font: 400 18px var(--glass-font);
-
-  /* Caption */
-  --wl-caption-font: 500 27px var(--glass-font);
-  --wl-caption-max: 640px;
-
-  /* Category bar */
-  --wbar-width: 669px;
-  --wbar-height: 64px;
-  --wbar-pad: 5px;
-  --wbar-bg: linear-gradient(180deg, rgba(240, 243, 254, 0.9), rgba(226, 232, 253, 0.9));
-  --wbar-border: 1px solid rgba(255, 255, 255, 0.95);
-  --wbar-shadow: 0 8px 24px rgba(60, 80, 170, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.9);
-  --wbar-sel-bg: linear-gradient(180deg, rgba(252, 253, 255, 0.95), rgba(232, 237, 254, 0.95));
-  --wbar-sel-border: 1px solid rgba(255, 255, 255, 0.95);
-  --wbar-sel-shadow: 0 4px 14px rgba(50, 80, 200, 0.2), 0 1px 2px rgba(30, 40, 90, 0.1);
-  --wbar-label: #33416a;
-  --wbar-label-on: #1b2c8a;
-  --wbar-icon-on: var(--glow-color);
-  --wbar-font: 500 19px var(--glass-font);
-  --wbar-gap: 10px;
-  --wbar-icon-size: 25px;
-  --wbar-icon-stroke: 2;
-  --wbar-badge-font: 500 14px var(--glass-font);
-  --wbar-badge-pad: 4px 7px;
-  --wbar-badge-radius: 7px;
-  --wbar-badge-bg: rgba(205, 212, 236, 0.75);
-  --wbar-badge-fg: #5a6788;
-  --wbar-badge-bg-on: rgba(196, 209, 246, 0.9);
-  --wbar-badge-fg-on: #3c4e7f;
-  --wbar-divider: #cfd6f0;
-  --wbar-divider-height: 30px;
+  --wbar-width: 340px;
+  --wbar-height: 40px;
+  --wbar-pad: 3px;
+  --wbar-radius: 999px;
+  --wbar-response: .26;
+  --wbar-bg: linear-gradient(180deg, rgba(246, 247, 255, .82), rgba(229, 234, 252, .74));
+  --wbar-border: 1px solid rgba(255, 255, 255, .84);
+  --wbar-shadow: 0 4px 12px rgba(60, 80, 170, .14), inset 0 1px 0 rgba(255, 255, 255, .7);
+  --wbar-sel-bg: #fff;
+  --wbar-sel-border: 1px solid rgba(255, 255, 255, .94);
+  --wbar-sel-shadow: 0 1px 3px rgba(24, 28, 64, .16), 0 0 0 .5px rgba(24, 28, 64, .06);
+  --wbar-font: 500 13px/16px var(--font-body);
+  --wbar-gap: 3px;
+  --wbar-tab-pad: 1px;
+  --wbar-icon-size: 16px;
+  --wbar-badge-font: 500 11px/1 var(--font-mono);
+  --wbar-badge-height: 18px;
+  --wbar-badge-min: 28px;
+  --wbar-badge-pad: 2px;
+  --wbar-badge-radius: 5px;
+  --wbar-badge-bg: rgba(196, 205, 232, .7);
+  --wbar-badge-fg: #394569;
+  --wbar-badge-fg-on: #394569;
+  --wbar-divider: rgba(24, 28, 64, .08);
+  --wbar-divider-height: 18px;
 }
 
 [data-theme="dark"] {
-  --wl-wedge-top: #2f3955;
-  --wl-wedge-bottom: #212a42;
-  --wl-rim: rgba(150, 170, 220, 0.28);
-  --wl-shadow-color: rgba(0, 0, 0, 0.4);
-  --wl-hub-top: #29324b;
-  --wl-hub-bottom: #1f283e;
-  --wl-hub-rim: rgba(130, 150, 200, 0.45);
-  --wl-ink: #e3eaf8;
-  --wl-icon: #cfd9ee;
-  --wl-ink-soft: #c6d2ea;
-  --wl-sel-top: color-mix(in oklab, var(--glow-color) 85%, white);
-  --wl-sel-bottom: color-mix(in oklab, var(--glow-color) 82%, black);
-  --wl-sel-rim: rgba(160, 185, 255, 0.45);
-  --wl-sel-glow: color-mix(in oklab, var(--glow-color) 70%, transparent);
-  --wl-thumb-shadow: 0 6px 16px rgba(0, 0, 0, 0.45);
-  --wbar-bg: linear-gradient(180deg, rgba(36, 45, 70, 0.9), rgba(28, 37, 61, 0.9));
-  --wbar-border: 1px solid rgba(150, 170, 220, 0.22);
-  --wbar-shadow: 0 8px 24px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  --wbar-sel-bg: linear-gradient(180deg, rgba(54, 71, 128, 0.95), rgba(36, 51, 105, 0.95));
-  --wbar-sel-border: 1px solid rgba(120, 150, 255, 0.55);
-  --wbar-sel-shadow: 0 0 18px color-mix(in oklab, var(--glow-color) 35%, transparent), 0 2px 6px rgba(0, 0, 0, 0.35);
-  --wbar-label: #e6ebf6;
-  --wbar-label-on: #ffffff;
-  --wbar-icon-on: #ffffff;
-  --wbar-badge-bg: rgba(64, 74, 100, 0.75);
-  --wbar-badge-fg: #d2d9ea;
-  --wbar-badge-bg-on: rgba(72, 88, 140, 0.9);
-  --wbar-badge-fg-on: #e6ebff;
-  --wbar-divider: #4e5b76;
+  --wl-wedge-color: #7887be;
+  --wl-wedge-top: .30;
+  --wl-wedge-bottom: .18;
+  --wl-rim-highlight: rgba(225, 234, 255, .56);
+  --wl-rim: rgba(187, 204, 249, .38);
+  --wl-hub-top: rgba(124, 144, 203, .46);
+  --wl-hub-bottom: rgba(74, 88, 136, .42);
+  --wl-hub-rim: rgba(188, 202, 245, .6);
+  --wl-tooltip-bg: rgba(236, 238, 245, .96);
+  --wl-tooltip-fg: #1d1f2a;
+  --wl-thumb-shadow: 0 2px 8px rgba(0, 0, 0, .38);
+  --wbar-bg: linear-gradient(180deg, rgba(70, 84, 123, .8), rgba(41, 53, 86, .78));
+  --wbar-border: 1px solid rgba(150, 170, 220, .4);
+  --wbar-shadow: 0 4px 12px rgba(0, 0, 0, .32), inset 0 1px 0 rgba(255, 255, 255, .06);
+  --wbar-sel-bg: linear-gradient(180deg, rgba(239, 243, 255, .96), rgba(203, 214, 249, .97));
+  --wbar-sel-border: 1px solid rgba(239, 244, 255, .8);
+  --wbar-sel-shadow: 0 1px 3px rgba(0, 0, 0, .45);
+  --wbar-badge-bg: rgba(124, 142, 184, .32);
+  --wbar-badge-fg: #eceef5;
+  --wbar-divider: rgba(255, 255, 255, .08);
 }
 
 /*
@@ -558,17 +460,302 @@
   --tgl-ghost-color: rgba(150, 170, 240, 0.5);
   --btn-page-bg: #14172a;
 
-  /* Site surfaces and text in dark mode (page background from the button spec). */
   color-scheme: dark;
-  --canvas: #14172a;
-  --surface: #1d2034;
-  --wash: #24283f;
-  --ink: #eceef8;
-  --ink-2: #c9cde2;
-  --muted: #9aa0bd;
-  --line: rgb(255 255 255 / 0.1);
-  --line-strong: rgb(255 255 255 / 0.2);
-  --selection: color-mix(in oklch, var(--blue) 40%, transparent);
-  --glow-sky: color-mix(in oklch, oklch(55% 0.12 262) 40%, transparent);
-  --glow-peach: color-mix(in oklch, oklch(45% 0.08 40) 30%, transparent);
+  --glow-sky: oklch(55% 0.12 262 / .4);
+  --glow-peach: oklch(45% 0.08 40 / .3);
+}
+
+/* Desktop surfaces and shared controls. Legacy callers use aliases at the end. */
+:root {
+  --win-bg: linear-gradient(160deg, #F1F1FC 0%, #E9EAFA 55%, #E4E7FB 100%);
+  --sidebar-bg: rgba(226, 228, 250, .72);
+  --material-mica: rgba(233, 234, 250, .54);
+  --material-acrylic: rgba(233, 234, 250, .46);
+  --sidebar-material: rgba(226, 228, 250, .42);
+  --titlebar-bg: transparent;
+  --group-bg: rgba(255, 255, 255, .55);
+  --group-border: rgba(255, 255, 255, .75);
+  --group-edge: rgba(24, 28, 64, .06);
+  --group-shadow: 0 1px 2px rgba(24, 28, 64, .04);
+  --field-bg: rgba(255, 255, 255, .88);
+  --field-border: rgba(24, 28, 64, .10);
+  --hairline: rgba(24, 28, 64, .08);
+  --ink: #1D1F2A;
+  --ink-2: #5E6273;
+  --ink-3: #8A8E9F;
+  --track: rgba(24, 28, 64, .07);
+  --track-off: #CFD0E2;
+  --seg-thumb: #FFFFFF;
+  --seg-thumb-ink: #1D1F2A;
+  --btn-secondary-bg: rgba(255, 255, 255, .78);
+  --hover-tint: rgba(24, 28, 64, .04);
+  --popover-bg: rgba(250, 250, 255, .97);
+  --tooltip-bg: rgba(29, 31, 42, .92);
+  --tooltip-ink: #FFFFFF;
+  --error: #E5484D;
+  --error-text: #C8282E;
+  --error-bg: rgba(229, 72, 77, .08);
+  --success: #2E9E62;
+  --success-bg: #E2F6EA;
+  --warning: #D98A00;
+  --running-bg: var(--accent-soft);
+  --white: #FFFFFF;
+  --black: #000000;
+  --key-on-accent-bg: rgba(255, 255, 255, .18);
+  --accent: #2447F5;
+  --accent-hover: #3656F6;
+  --accent-pressed: #203ED8;
+  --accent-soft: rgba(36, 71, 245, .14);
+  --accent-ring: rgba(36, 71, 245, .45);
+  --accent-glow: rgba(36, 71, 245, .55);
+  --on-accent: var(--white);
+  --preset-blue: #2447F5;
+  --preset-purple: #9B5CF6;
+  --preset-pink: #E0559E;
+  --preset-red: #EF4A45;
+  --preset-orange: #F68A2C;
+  --preset-yellow: #F5C02B;
+  --preset-green: #35C759;
+  --preset-teal: #1FBFAE;
+  --preset-cyan: #2CC6E8;
+  --preset-graphite: #8E92A0;
+  --hue-ramp: linear-gradient(to right, #FF0000, #FFFF00, #00FF00, #00FFFF, #0000FF, #FF00FF, #FF0000);
+  --noise-texture: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.83' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='.035'/%3E%3C/svg%3E");
+
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+  --hairline-width: 1px;
+  --win-radius: 12px;
+  --titlebar-height: 48px;
+  --win-control-width: 32px;
+  --win-control-height: 28px;
+  --win-control-radius: 6px;
+  --win-control-icon: 14px;
+  --sidebar-width: 208px;
+  --sidebar-padding: var(--sp-3);
+  --sidebar-item-height: 34px;
+  --sidebar-item-radius: 8px;
+  --sidebar-item-gap: 10px;
+  --content-padding-x: var(--sp-6);
+  --content-padding-top: var(--sp-5);
+  --settings-max-width: 640px;
+  --settings-preview-width: 320px;
+  --group-radius: 12px;
+  --group-padding: 14px;
+  --group-gap: var(--sp-5);
+  --section-gap: 6px;
+  --row-height: 44px;
+  --row-padding: var(--sp-2);
+  --control-height: 28px;
+  --control-height-lg: 34px;
+  --control-radius: 7px;
+  --pill-radius: 999px;
+  --segmented-radius: 8px;
+  --segmented-thumb-radius: 6px;
+  --segmented-inset: 2px;
+  --switch-width: 38px;
+  --switch-height: 22px;
+  --switch-knob: 18px;
+  --switch-travel: 16px;
+  --switch-inset: 2px;
+  --slider-rail: 4px;
+  --slider-thumb: 18px;
+  --slider-value-width: 64px;
+  --slider-width: 160px;
+  --stepper-width: 18px;
+  --stepper-icon: 12px;
+  --color-well: 22px;
+  --color-ring: 2px;
+  --color-ring-gap: 2px;
+  --preset-dot: 18px;
+  --preset-gap: 10px;
+  --color-square: 130px;
+  --key-height: 18px;
+  --key-height-lg: 24px;
+  --key-pad: 6px;
+  --key-radius: 5px;
+  --popover-radius: 12px;
+  --popover-padding: 6px;
+  --popover-content-padding: 14px;
+  --popover-arrow: 8px;
+  --popover-gap: 8px;
+  --popover-gutter: 8px;
+  --popover-width: 280px;
+  --menu-item-radius: 6px;
+  --toast-width: 320px;
+  --toast-radius: 12px;
+  --toast-icon: 22px;
+  --progress-height: 6px;
+  --progress-radius: 3px;
+  --progress-segment: 30%;
+  --status-height: 24px;
+  --status-icon: 14px;
+  --job-thumbnail: 40px;
+  --icon-sm: 16px;
+  --icon-md: 18px;
+  --icon-lg: 20px;
+  --icon-stroke: 1.5;
+  --focus-width: 3px;
+  --focus-offset: 2px;
+  --focus-shadow: 0 0 0 var(--focus-width) var(--accent-ring);
+  --ctl-disabled-opacity: .45;
+  --ctl-disabled-ink: rgba(255, 255, 255, .70);
+  --overlay-z: 50;
+  --toast-z: 40;
+
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-strong: 600;
+  --weight-bold: 700;
+  --wordmark-size: 20px;
+  --wordmark-weight: 700;
+  --wordmark-leading: 1.2;
+  --wordmark-tracking: -.01em;
+  --page-title-size: 17px;
+  --page-title-weight: 650;
+  --page-title-leading: 1.2;
+  --page-title-tracking: -.01em;
+  --hero-size: 26px;
+  --hero-weight: 700;
+  --hero-leading: 1.15;
+  --hero-tracking: -.015em;
+  --lead-size: 18px;
+  --lead-weight: 500;
+  --lead-leading: 1.45;
+  --lead-tracking: -.005em;
+  --section-size: 11px;
+  --section-weight: 600;
+  --section-leading: 1.2;
+  --section-tracking: .06em;
+  --label-size: 13px;
+  --label-leading: 1.35;
+  --hint-size: 12px;
+  --hint-leading: 1.35;
+  --control-size: 13px;
+  --control-weight: 500;
+  --button-lg-size: 14px;
+  --button-lg-weight: 600;
+  --error-size: 12px;
+  --error-weight: 500;
+  --key-size: 11px;
+  --key-weight: 500;
+  --key-tracking: .01em;
+  --tech-size: 12px;
+  --tech-weight: 400;
+
+  --sh-1: 0 1px 2px rgba(24, 28, 64, .05);
+  --sh-thumb: 0 1px 3px rgba(24, 28, 64, .16), 0 0 0 .5px rgba(24, 28, 64, .06);
+  --sh-btn: 0 1px 1.5px rgba(24, 28, 64, .10), inset 0 .5px 0 rgba(255, 255, 255, .9);
+  --sh-primary: 0 1px 2px var(--accent-shadow, rgba(36, 71, 245, .30));
+  --sh-pop: 0 12px 32px rgba(24, 28, 64, .16), 0 2px 6px rgba(24, 28, 64, .08);
+  --sh-window: none;
+  --sh-edge: inset 0 1px 0 rgba(255, 255, 255, .7);
+  --sh-pressed: inset 0 1px 2px var(--hairline);
+  --motion-hover: 120ms;
+  --motion-pop-in: 140ms;
+  --motion-pop-out: 100ms;
+  --motion-toast: 180ms;
+  --motion-switch: 160ms;
+  --motion-tooltip-delay: 500ms;
+  --motion-progress: 1.2s;
+  --motion-pop-offset: 4px;
+  --motion-toast-offset: 8px;
+  --motion-press-scale: .98;
+  --motion-segmented-response: .22;
+  --progress-travel: 333.333%;
+  --motion-segmented-rest: .001;
+}
+
+[data-theme="dark"] {
+  --win-bg: linear-gradient(160deg, #1E2236 0%, #1B1F31 55%, #1A1D2E 100%);
+  --sidebar-bg: rgba(36, 40, 72, .72);
+  --material-mica: rgba(27, 31, 49, .58);
+  --material-acrylic: rgba(27, 31, 49, .50);
+  --sidebar-material: rgba(36, 40, 72, .44);
+  --group-bg: rgba(255, 255, 255, .035);
+  --group-border: rgba(255, 255, 255, .08);
+  --group-edge: transparent;
+  --group-shadow: var(--sh-1);
+  --field-bg: rgba(255, 255, 255, .06);
+  --field-border: rgba(255, 255, 255, .10);
+  --hairline: rgba(255, 255, 255, .08);
+  --ink: #ECEEF5;
+  --ink-2: #A6ABBD;
+  --ink-3: #7E8397;
+  --track: rgba(255, 255, 255, .08);
+  --track-off: #3A3E52;
+  --seg-thumb: #D9DAE4;
+  --btn-secondary-bg: rgba(255, 255, 255, .10);
+  --hover-tint: rgba(255, 255, 255, .04);
+  --popover-bg: rgba(44, 49, 68, .98);
+  --tooltip-bg: rgba(236, 238, 245, .92);
+  --tooltip-ink: #1D1F2A;
+  --error: #FF6369;
+  --error-text: var(--error);
+  --error-bg: rgba(255, 99, 105, .10);
+  --success: #4CC38A;
+  --success-bg: rgba(76, 195, 138, .16);
+  --sh-1: 0 1px 2px rgba(0, 0, 0, .25);
+  --sh-thumb: 0 1px 3px rgba(0, 0, 0, .45);
+  --sh-btn: 0 1px 1.5px rgba(0, 0, 0, .35), inset 0 .5px 0 rgba(255, 255, 255, .08);
+  --sh-pop: 0 16px 40px rgba(0, 0, 0, .45), 0 2px 6px rgba(0, 0, 0, .3);
+  --sh-edge: inset 0 1px 0 rgba(255, 255, 255, .06);
+}
+
+html[data-material="mica"] { --win-bg: var(--material-mica); }
+html[data-material="acrylic"] { --win-bg: var(--material-acrylic); }
+html:is([data-material="mica"], [data-material="acrylic"]) {
+  --sidebar-bg: var(--sidebar-material);
+  --win-radius: 0px;
+}
+
+/* Aliases for existing entry styles and legacy glass/controls. */
+:root, [data-theme="dark"] {
+  --blue: var(--accent);
+  --blue-press: var(--accent-pressed);
+  --on-blue: var(--on-accent);
+  --btn-accent: var(--accent);
+  --glass-accent: var(--accent);
+  --focus: var(--accent);
+  --canvas: var(--win-bg);
+  --surface: var(--field-bg);
+  --wash: var(--track);
+  --muted: var(--ink-2);
+  --line: var(--hairline);
+  --line-strong: var(--field-border);
+  --selection: var(--accent-soft);
+  --highlight-inset: var(--sh-edge);
+  --shadow-soft: var(--sh-pop);
+  --s-1: var(--sp-1);
+  --s-2: var(--sp-2);
+  --s-3: var(--sp-3);
+  --s-4: var(--sp-4);
+  --s-5: var(--sp-5);
+  --s-6: var(--sp-6);
+  --s-8: var(--sp-8);
+  --r-sm: var(--win-control-radius);
+  --r-md: var(--control-radius);
+  --r-lg: var(--group-radius);
+  --r-pill: var(--pill-radius);
+  --gutter: var(--content-padding-x);
+  --header-h: var(--titlebar-height);
+  --content-max: var(--settings-max-width);
+  --text-xs: var(--hint-size);
+  --text-sm: var(--label-size);
+  --text-md: var(--control-size);
+  --text-body: var(--label-size);
+  --text-lede: var(--lead-size);
+  --text-title: var(--page-title-size);
+  --text-display: var(--hero-size);
+  --leading-body: var(--label-leading);
+  --leading-display: var(--hero-leading);
+  --tracking-title: var(--page-title-tracking);
+  --tracking-display: var(--hero-tracking);
+  --dur-fast: var(--motion-switch);
+  --press-scale: var(--motion-press-scale);
 }

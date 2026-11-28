@@ -1592,6 +1592,7 @@ dependencies = [
  "tempfile",
  "tokio-util",
  "widestring",
+ "window-vibrancy",
  "windows",
  "windows-core",
  "x11rb",

@@ -1,4 +1,6 @@
+import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useLayoutEffect, useState } from "react";
+import { applyAccent } from "@/lib/accent";
 import type { Settings, ThemeMode } from "@/lib/types";
 import "@/styles/preferences.css";
 
@@ -22,7 +24,7 @@ export function cacheThemeMode(mode: ThemeMode) {
  * Apply the effective settings (saved, or the unsaved draft being previewed) to the document:
  * light/dark (following the OS live when the mode is "system"), accent and text colour, and the
  * heading/body typeface (data attributes resolved by tokens.css).
- * The text colour applies in both themes; the core's contrast validation decides what can be saved.
+ * Preserve custom text colours; the stock light and dark values follow the effective theme.
  */
 export function useAppearance(settings: Settings) {
   const [systemDark, setSystemDark] = useState(() => matchMedia(DARK_QUERY).matches);
@@ -40,14 +42,14 @@ export function useAppearance(settings: Settings) {
   }, [dark]);
 
   useLayoutEffect(() => {
+    applyAccent(settings.accent_color);
+  }, [settings.accent_color]);
+
+  useLayoutEffect(() => {
     const root = document.documentElement.style;
-    root.setProperty("--blue", settings.accent_color);
-    root.setProperty("--btn-accent", settings.accent_color);
-    root.setProperty("--glow-color", settings.accent_color);
-    root.setProperty("--glass-accent", settings.accent_color);
-    root.setProperty("--focus", settings.accent_color);
-    root.setProperty("--ink", settings.text_color);
-  }, [settings.accent_color, settings.text_color]);
+    const text = settings.text_color.toUpperCase();
+    root.setProperty("--ink", text === "#171A23" || text === "#ECEEF5" ? (dark ? "#ECEEF5" : "#171A23") : settings.text_color);
+  }, [dark, settings.text_color]);
 
   useLayoutEffect(() => {
     const root = document.documentElement.dataset;
@@ -58,4 +60,21 @@ export function useAppearance(settings: Settings) {
   useLayoutEffect(() => {
     document.documentElement.dataset.motion = settings.animations_enabled ? "full" : "reduced";
   }, [settings.animations_enabled]);
+}
+
+type WindowMaterial = "mica" | "acrylic" | "none";
+let materialRequest: Promise<WindowMaterial> | undefined;
+
+export function useWindowMaterial() {
+  useEffect(() => {
+    materialRequest ??= invoke<string>("window_material").then<WindowMaterial, WindowMaterial>(
+      (material) => material === "mica" || material === "acrylic" ? material : "none",
+      () => "none",
+    );
+    let active = true;
+    void materialRequest.then((material) => {
+      if (active) document.documentElement.dataset.material = material;
+    });
+    return () => { active = false; };
+  }, []);
 }

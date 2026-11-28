@@ -324,11 +324,15 @@ fn build_window(app: &AppHandle, id: &str, first: &DetectedFile, many: bool) -> 
         .title("Edit Metadata")
         .inner_size(480.0, 560.0)
         .min_inner_size(400.0, 360.0)
+        .decorations(false)
+        .transparent(true)
+        .shadow(true)
         .minimizable(false)
         .maximizable(false)
         .center()
         .visible(false)
         .build()
+        .inspect(crate::native_window::initialize_material)
         .map_err(|error| error.to_string())?;
 
     let (handle, window_session) = (app.clone(), id.to_owned());

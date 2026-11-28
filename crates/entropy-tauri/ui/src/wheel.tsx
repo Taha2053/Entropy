@@ -1,48 +1,29 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
-import { Seg, type SegTab } from "./components/glass/Seg";
+import { WheelFace, WHEEL_CATEGORIES } from "./components/wheel/WheelPreview";
 import { api } from "./lib/api";
 import { MODIFIER_LABEL } from "./lib/format";
 import type { Settings } from "./lib/types";
 import { useAppearance } from "./hooks/useTheme";
 import { sendStandaloneInput, useStandaloneWheel } from "./hooks/useStandaloneWheel";
-import { GlassWheel, type GlassWheelHandle } from "./components/glass/GlassWheel";
-import { LUCIDE } from "./components/glass/lucide";
+import type { WheelCategory } from "./lib/wheelTypes";
 import { hubIconFor, iconFor } from "./lib/icons-map";
-import "./styles/wheel.css";
 
-type CoreItem = {
-  label: string;
-  icon: string;
-  description: string;
-  loss: string;
-  action: unknown;
-};
-
+const EMPTY_ITEMS: readonly { label: string }[] = [];
 type WheelPayload = {
-  category: string;
-  items: CoreItem[];
+  category: WheelCategory;
+  items: { label: string }[];
   selected: number;
   hub_title: string;
   hub_sub: string | null;
-  size: number;
   /** Window pixels per design unit (see `--wl-*` in tokens.css). */
   unit: number;
   opacity: number;
   animate: boolean;
-  drag: boolean;
   /** Set only for an explicitly launched wheel; echoed on every input. */
   standalone_token?: string | null;
 };
-
-type Category = "Conversion" | "ProcessingTools" | "FileActions";
-
-const CATEGORIES = [
-  { id: "Conversion", label: "Convert", icon: "arrow-left-right", enabled: "conversion_enabled", modifier: "conversion_modifier" },
-  { id: "ProcessingTools", label: "Tools", icon: "wrench", enabled: "tools_enabled", modifier: "tools_modifier" },
-  { id: "FileActions", label: "Actions", icon: "zap", enabled: "actions_enabled", modifier: "actions_modifier" },
-] as const;
 
 function WheelAppearance({ settings }: { settings: Settings }) {
   useAppearance(settings);
@@ -69,40 +50,36 @@ function drawThumbnail(canvas: HTMLCanvasElement, buffer: ArrayBuffer): boolean 
   return true;
 }
 
-/** Preview of the session's first file, drawn into the hub; false keeps the file-type icon. */
-function useHubThumbnail(showId: number, canvas: React.RefObject<HTMLCanvasElement | null>) {
+/** The native window is shown before its payload is emitted; decode once per open. */
+function HubThumbnail({ name }: { name: string }) {
+  const canvas = useRef<HTMLCanvasElement>(null);
   const [shown, setShown] = useState(false);
+  const Icon = hubIconFor(name);
   useEffect(() => {
-    setShown(false);
-    if (showId === 0) return;
     let live = true;
-    invoke<ArrayBuffer>("wheel_thumbnail")
+    void invoke<ArrayBuffer>("wheel_thumbnail")
       .then((buffer) => {
         if (live && canvas.current) setShown(drawThumbnail(canvas.current, buffer));
       })
       .catch(() => {
-        /* no preview for this file: keep the icon */
+        // Files without a preview keep their file-type icon.
       });
-    return () => {
-      live = false;
-    };
-  }, [showId, canvas]);
-  return shown;
-}
-
-function captionFor(category: string, label: string): string {
-  return category === "Conversion" ? `Convert to ${label}` : label;
+    return () => { live = false; };
+  }, []);
+  return (
+    <>
+      <canvas ref={canvas} className="wl-thumb" width={192} height={192} hidden={!shown} />
+      {!shown && <Icon className="wl-hub-icon" strokeWidth={1.5} />}
+    </>
+  );
 }
 
 export function WheelApp() {
   const [payload, setPayload] = useState<WheelPayload | null>(null);
   const [showId, setShowId] = useState(0);
   const [selected, setSelected] = useState(0);
-  const wheel = useRef<GlassWheelHandle>(null);
   const root = useRef<HTMLDivElement>(null);
-  const thumb = useRef<HTMLCanvasElement>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
-  const hasThumb = useHubThumbnail(showId, thumb);
 
   useEffect(() => {
     let mounted = true;
@@ -112,7 +89,7 @@ export function WheelApp() {
       setShowId((id) => id + 1);
     });
     const hover = listen<number>("wheel:hover", (event) => {
-      if (event.payload >= 0) wheel.current?.select(event.payload);
+      if (event.payload >= 0) setSelected(event.payload);
     });
     const hide = listen("wheel:hide", () => setPayload(null));
     const changed = listen<Settings>("settings:changed", (event) => setSettings(event.payload));
@@ -135,78 +112,38 @@ export function WheelApp() {
 
   const token = payload?.standalone_token ?? null;
   useStandaloneWheel(token, root);
-
-  if (!payload || !settings) return null;
-
-  const items = payload.items.map((item) => ({
-    label: item.label,
-    icon: iconFor(item.label),
-  }));
-  const tabs: SegTab<Category>[] = CATEGORIES
-    .filter((category) => settings[category.enabled])
-    .map((category) => ({
-      id: category.id,
-      label: category.label,
-      icon: category.icon,
-      badge: MODIFIER_LABEL[settings[category.modifier]],
-    }));
-  const current = payload.items[selected];
-  const hubLine = [payload.hub_title, payload.hub_sub].filter(Boolean).join(" · ");
+  const entries = payload?.items ?? EMPTY_ITEMS;
+  const items = useMemo(() => entries.map(({ label }) => ({ label, icon: iconFor(label) })), [entries]);
+  const tabs = useMemo(() => settings
+    ? WHEEL_CATEGORIES.filter(({ enabled }) => settings[enabled]).map(({ id, label, icon, modifier }) => ({
+        id, label, icon, badge: MODIFIER_LABEL[settings[modifier]],
+      }))
+    : [], [settings]);
 
   return (
-    <div
-      ref={root}
-      tabIndex={token ? -1 : undefined}
-      className="wheel-root"
-      style={{ opacity: payload.opacity, outline: "none" }}
-    >
-      <WheelAppearance settings={settings} />
-      <div className="wl-design" style={{ transform: `scale(${payload.unit})` }}>
-        <div className="wheel-pills">
-          {tabs.length > 0 && (
-            <Seg
-              tabs={tabs}
-              value={payload.category as Category}
-              onChange={(category) => {
-                if (token) void sendStandaloneInput(token, { kind: "category", category });
-                else void invoke("change_wheel_category", { category }).catch(console.error);
-              }}
-              label="Wheel category"
-              className="wheel-bar"
-              icons={LUCIDE}
-            />
-          )}
+    <>
+      {settings && <WheelAppearance settings={settings} />}
+      {payload && settings && (
+        <div ref={root} tabIndex={token ? -1 : undefined} className="wheel-root" style={{ opacity: payload.opacity }}>
+          <WheelFace
+            unit={payload.unit}
+            items={items}
+            tabs={tabs}
+            category={payload.category}
+            selected={selected}
+            name={payload.hub_title}
+            sizeText={payload.hub_sub}
+            hubMedia={<HubThumbnail key={payload.hub_title} name={payload.hub_title} />}
+            label="Entropy actions"
+            version={showId}
+            animateOpen={payload.animate && settings.animations_enabled}
+            onCategory={(category) => {
+              if (token) void sendStandaloneInput(token, { kind: "category", category });
+              else void invoke("change_wheel_category", { category }).catch(console.error);
+            }}
+          />
         </div>
-        <div className="wheel-stage">
-          {items.length > 0 && (
-            <GlassWheel
-              key={showId}
-              ref={wheel}
-              items={items}
-              start={payload.selected}
-              onSelect={setSelected}
-              label="Entropy actions"
-              animateOpen={payload.animate && settings.animations_enabled}
-            />
-          )}
-        </div>
-        <div className="wl-hub" aria-hidden="true">
-          <canvas ref={thumb} className="wl-thumb" width={274} height={250} hidden={!hasThumb} />
-          {!hasThumb && (
-            <svg
-              className="wl-hub-icon"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              dangerouslySetInnerHTML={{ __html: LUCIDE[hubIconFor(payload.hub_title)] }}
-            />
-          )}
-          {hubLine && <span className="wl-hub-text">{hubLine}</span>}
-        </div>
-        {current && <div className="wl-caption">{captionFor(payload.category, current.label)}</div>}
-      </div>
-    </div>
+      )}
+    </>
   );
 }

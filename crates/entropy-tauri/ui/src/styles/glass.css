@@ -12,8 +12,6 @@
   background: var(--seg-track);
   border: var(--seg-track-border);
   box-shadow: var(--seg-track-shadow);
-  -webkit-backdrop-filter: var(--seg-track-blur);
-  backdrop-filter: var(--seg-track-blur);
   font-family: var(--glass-font);
   line-height: 1.5;
   touch-action: pan-y;
@@ -139,66 +137,3 @@
   }
 }
 
-/* Wheel (design-refrence/wheel-*.png): glass slices, one gliding accent slice, glass hub. No backdrop-filter. */
-.gwheel {
-  width: 100%;
-  height: 100%;
-  display: block;
-  overflow: visible;
-  touch-action: none;
-  cursor: pointer;
-  outline: none;
-  -webkit-tap-highlight-color: transparent;
-  font-family: var(--glass-font);
-}
-.gwheel:focus-visible {
-  outline: var(--wheel-focus);
-  outline-offset: 6px;
-  border-radius: 50%;
-}
-.gw-stop-wedge-top { stop-color: var(--wl-wedge-top); }
-.gw-stop-wedge-bottom { stop-color: var(--wl-wedge-bottom); }
-.gw-stop-hub-top { stop-color: var(--wl-hub-top); }
-.gw-stop-hub-bottom { stop-color: var(--wl-hub-bottom); }
-.gw-stop-sel-top { stop-color: var(--wl-sel-top); }
-.gw-stop-sel-bottom { stop-color: var(--wl-sel-bottom); }
-.gw-shadow { flood-color: var(--wl-shadow-color); }
-.gw-wedge {
-  fill-opacity: var(--wl-alpha);
-  stroke: var(--wl-rim);
-  stroke-width: var(--wheel-rim-width);
-}
-.gw-glow {
-  fill: var(--wl-sel-glow);
-}
-.gw-sel {
-  stroke: var(--wl-sel-rim);
-  stroke-width: var(--wheel-rim-width);
-}
-.gw-hub {
-  fill-opacity: var(--wl-alpha);
-  stroke: var(--wl-hub-rim);
-  stroke-width: calc(var(--wheel-rim-width) * 1.5);
-}
-.gw-label {
-  font: var(--wheel-label-font);
-  fill: var(--wl-ink);
-  text-anchor: middle;
-  dominant-baseline: central;
-  transition: fill var(--seg-label-dur) ease;
-  pointer-events: none;
-  user-select: none;
-  -webkit-user-select: none;
-}
-.gw-label.on {
-  fill: var(--wl-ink-on);
-}
-.gw-icon {
-  color: var(--wl-icon);
-  stroke-width: var(--wheel-icon-stroke);
-  transition: color var(--seg-label-dur) ease;
-  pointer-events: none;
-}
-.gw-icon.on {
-  color: var(--wl-ink-on);
-}

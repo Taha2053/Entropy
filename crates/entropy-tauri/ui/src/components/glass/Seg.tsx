@@ -1,14 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { clamp, coeffs, kick, num, reducedMotion, register, SUBSTEP } from "@/lib/glassLoop";
-import { GLASS_ICONS } from "./icons";
+import type { LucideIcon } from "lucide-react";
 import "@/styles/glass.css";
 
-export type SegTab<T extends string> = { id: T; label: ReactNode; icon?: string; badge?: string };
+export type SegTab<T extends string> = { id: T; label: ReactNode; icon?: LucideIcon; badge?: string };
 
 type Props<T extends string> = {
   tabs: readonly SegTab<T>[];
   value: T;
-  onChange: (id: T) => void;
+  onChange?: (id: T) => void;
   label: string;
   small?: boolean;
   /** Lay the tabs out on this many lines (site addition; the spec bar is one line). */
@@ -16,8 +16,6 @@ type Props<T extends string> = {
   controls?: string;
   /** Extra class on the track, e.g. the wheel window's bar. */
   className?: string;
-  /** Icon markup by key; defaults to the glass icon set. */
-  icons?: Record<string, string>;
 };
 
 type Params = {
@@ -187,7 +185,7 @@ class SegController {
   }
 }
 
-export function Seg<T extends string>({ tabs, value, onChange, label, small, rows = 1, controls, className, icons = GLASS_ICONS }: Props<T>) {
+export function Seg<T extends string>({ tabs, value, onChange, label, small, rows = 1, controls, className }: Props<T>) {
   const root = useRef<HTMLDivElement>(null);
   const sel = useRef<HTMLDivElement>(null);
   const ctrl = useRef<SegController | null>(null);
@@ -197,11 +195,14 @@ export function Seg<T extends string>({ tabs, value, onChange, label, small, row
 
   useLayoutEffect(() => {
     const el = root.current!;
-    const c = new SegController(el, sel.current!, index, (i) => latest.current.onChange(latest.current.tabs[i].id), rows);
+    const c = new SegController(el, sel.current!, index, (i) => latest.current.onChange?.(latest.current.tabs[i].id), rows);
     ctrl.current = c;
     const off = register(c);
     const ro = new ResizeObserver(() => c.resize());
     ro.observe(el);
+    if (!onChange) return () => {
+      off(); ro.disconnect(); ctrl.current = null;
+    };
     const down = (e: PointerEvent) => c.onDown(e);
     const move = (e: PointerEvent) => c.onMove(e);
     const up = (e: PointerEvent) => c.onUp(e, false);
@@ -219,7 +220,7 @@ export function Seg<T extends string>({ tabs, value, onChange, label, small, row
       ctrl.current = null;
     };
     // The controller is rebuilt only when the set of tabs changes; value changes go through setTarget.
-  }, [tabs.length, rows]);
+  }, [tabs.length, rows, Boolean(onChange)]);
 
   // Controlled value: external changes move the selector without re-notifying.
   useEffect(() => {
@@ -229,7 +230,7 @@ export function Seg<T extends string>({ tabs, value, onChange, label, small, row
 
   const onKey = (e: React.KeyboardEvent) => {
     const c = ctrl.current;
-    if (!c) return;
+    if (!c || !onChange) return;
     let i = c.idx;
     if (e.key === "ArrowRight") i += 1;
     else if (e.key === "ArrowLeft") i -= 1;
@@ -257,7 +258,7 @@ export function Seg<T extends string>({ tabs, value, onChange, label, small, row
       <div className="sel" aria-hidden="true" ref={sel}>
         <i className="glow" />
       </div>
-      {tabs.map((t, i) => (
+      {tabs.map(({ icon: Icon, ...t }, i) => (
         <button
           key={t.id}
           type="button"
@@ -265,13 +266,12 @@ export function Seg<T extends string>({ tabs, value, onChange, label, small, row
           className="seg-tab"
           aria-selected={i === index}
           aria-controls={controls}
+          disabled={!onChange}
           tabIndex={i === index ? 0 : -1}
           onClick={(e) => e.detail === 0 && ctrl.current?.setTarget(i)}
         >
-          {t.icon && (
-            <svg className="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" dangerouslySetInnerHTML={{ __html: icons[t.icon] ?? "" }} />
-          )}
-          {t.label}
+          {Icon && <Icon className="ic" strokeWidth={1.5} aria-hidden="true" />}
+          <span className="seg-tab-label">{t.label}</span>
           {t.badge && <span className="badge">{t.badge}</span>}
           <i className="sep" aria-hidden="true" />
         </button>

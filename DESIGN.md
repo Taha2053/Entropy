@@ -1,64 +1,231 @@
-# Entropy Tauri design system
+# Entropy design system
 
-## Authority
+Extracted from every image in `design-refrence/` (1–37, 40, `wheel-light.png`, `wheel-dark.png`) and bound by the user's design decisions. The mockups are a **style** reference: features they show that Entropy lacks (CPU/GPU mode, hardware acceleration, sidebar density, tooltips toggle, highlight style, window material, reduce transparency, preview size, check for updates, play sounds, search shortcuts, Space-to-spin, folder breadcrumb popover, crop presets list beyond the real editor, date picker) are **not** built. macOS chrome in the mockups (traffic lights, menu bar, ⌘/⌥/⌃ glyphs, SF Pro) is replaced as listed under "Overrides".
 
-The current `../entropy-website/src/styles/tokens.css` is copied into `crates/entropy-tauri/ui/src/styles/tokens.css`. `design-tokens.json` exports its 252 effective light declarations, 23 dark overrides and ten font-face declarations verbatim, with a source SHA-256. Dark values override the light map. The supplied `../design-tokens.json` is retained under `suppliedReference` as historical context, not a second runtime theme.
+All values live in `crates/entropy-tauri/ui/src/styles/tokens.css`. Components reference tokens only.
 
-`website-reference/` is absent. The available source is `../entropy-website/`; no replacement website or guessed design has been introduced. The supplied `../DESIGN.md` and `../ENTROPY_GLASS_SPEC.md` describe the approved components. Current website tokens explicitly override the historical steel-blue glow with royal blue and use Instrument Sans/DM Mono rather than the older lab's Geist. Preserve those source values; do not reinterpret them.
+## Overrides (beat the mockups)
 
-`docs/DESIGN.md` describes the retained GTK frontend. It is not the Tauri visual source of truth.
+| Mockup | Entropy |
+|---|---|
+| SF Pro Display/Text | **Inter** 400/500/600/700, bundled woff2. DM Mono 400/500 for technical values only (sizes, paths, key badges, hex). |
+| Traffic lights, macOS menu bar | Frameless window (`decorations: false`), custom title bar, neutral controls (minimize, maximize/restore, close) on the **right** on Linux and Windows. |
+| ⌘ ⌥ ⌃ ⇧ glyphs | Text key badges: `Ctrl`, `Alt`, `Shift`, `Super`. |
+| Back/forward arrows, layers/info icons in toolbar | Toolbar = page icon + page title, plus page actions only (Reset on settings pages, Clear/Cancel all/Refresh on Jobs). |
+| Selected sidebar item in several styles (tint, solid) | One style everywhere: **solid accent pill, white text and icon**. |
+| Save/Cancel on settings | Settings apply instantly; invalid input shows an inline red message and is not applied; Reset asks in a confirmation popover. |
+| Tools shown as pages under Processing (21–29, 40) | Tools are their own small windows launched from the wheel; buttons fixed bottom-right. |
+| Accent fixed blue | Every accent use follows the user's accent (default **#2447F5**). |
 
-## Palette and material
+## Surfaces and material
 
-Light canvas, surface, ink, lines, royal-blue accent, error colours, gradients and every shadow are exported as CSS expressions, not approximate sRGB conversions. `[data-theme="dark"]` changes surfaces, text and button/switch materials without recolouring the blue glass. Runtime appearance must preserve light/dark/system settings and explicitly apply saved accent and text customization.
+Windows are one rounded slab: sidebar on the left, content on the right, separated by a 1px hairline. The mockups' frosted look is:
 
-Glass is painted: tinted gradients, an inner top highlight, blue rim and contact/drop shadows. No backdrop filter on the wheel. The category track alone uses the approved backdrop filter. Transparent wedge gaps have no disc, outer ring or seam. The selected light is drawn once through an SVG mask, never overlapping translucent fill and stroke.
+- **Linux:** a static pre-composed gradient plus a subtle noise texture (data-URI SVG `feTurbulence`, opacity ≈ 0.035, painted once). No backdrop blur.
+- **Windows:** real Mica (Windows 11) or Acrylic (Windows 10) through `window-vibrancy`; the CSS base then becomes translucent (`html[data-material="mica"]`).
 
-## Typography and assets
+### Light ("pearl")
 
-Display: Instrument Serif 400 normal/italic. Body and controls: Instrument Sans 400/500. Keys and metadata: DM Mono 400/500. No serif inside the selector or wheel. Font sizes, line heights, tracking and fallback metrics are in the token export. All six woff2 files and their licences are bundled in `ui/public/fonts`; no runtime font requests to a CDN.
+| Token | Value | Source |
+|---|---|---|
+| `--win-bg` | `linear-gradient(160deg, #F1F1FC 0%, #E9EAFA 55%, #E4E7FB 100%)` | 1, 3, 13 content ≈ #E9E9F8 / #E5E9FD |
+| `--sidebar-bg` | `rgba(226, 228, 250, 0.72)` over win-bg | 1 sidebar #E6E7FA |
+| `--titlebar-bg` | transparent (part of content) with bottom hairline | 3 toolbar #DFE3FC |
+| `--group-bg` | `rgba(255,255,255,0.55)` | 1 group #ECECFB |
+| `--group-border` | `rgba(255,255,255,0.75)` outer + `rgba(24,28,64,0.06)` hairline | |
+| `--group-shadow` | `0 1px 2px rgba(24,28,64,0.04)` | |
+| `--field-bg` | `rgba(255,255,255,0.88)` | 40 inputs white |
+| `--field-border` | `rgba(24,28,64,0.10)` | |
+| `--hairline` | `rgba(24,28,64,0.08)` | 1 divider #E5E5F2 |
+| `--ink` | `#1D1F2A` (graphite) | |
+| `--ink-2` (secondary/hints) | `#5E6273` | |
+| `--ink-3` (section headers, placeholders) | `#8A8E9F` | 1 header #808088 |
+| `--track` (segmented/switch off/slider rail) | `rgba(24,28,64,0.07)` / switch off `#CFD0E2` | 1 #E0E0EC, #CECFE2, #D3D4E3 |
+| `--seg-thumb` | `#FFFFFF` | 1 #F5F3FC |
+| `--btn-secondary-bg` | `rgba(255,255,255,0.78)` | 1 Reset #E5E6F2 |
+| `--popover-bg` | `rgba(250,250,255,0.97)` | 7, 18 |
+| `--error` | `#E5484D`, text `#C8282E`, field bg `rgba(229,72,77,0.08)` | 4, 25, 40 |
+| `--success` | `#2E9E62`, bg `#E2F6EA` | 30 |
+| `--warning` | `#D98A00` | 7 (traffic yellow used only as hue) |
+| `--running-bg` | accent 14% | 30 |
 
-Typeface customization is the one deliberate extension of the copied `tokens.css`: it adds stable aliases `--font-stack-serif/-sans/-mono` (the website's exact stacks) and `:root[data-heading-font]` / `:root[data-body-font]` selectors that retarget `--font-display` / `--font-body`. Defaults are unchanged (serif headings, sans body). Settings fields `heading_font` (`serif|sans|mono`) and `body_font` (`sans|mono`) are applied by `useAppearance`; serif is not offered for body so the selector, wheel and buttons never use it. Only the bundled fonts are selectable.
+### Dark ("smoky navy")
 
-The main frontend reuses the website's `Seg`, `GlowButton`, `PlainButton`, `ThemeSwitch` and shadcn-style `Input`. The wheel reuses `GlassWheel`, its SVG icons, geometry and glass stylesheet. All assets are local. Main-window content is settings, history and onboarding, not a conversion drop workspace.
+| Token | Value | Source |
+|---|---|---|
+| `--win-bg` | `linear-gradient(160deg, #1E2236 0%, #1B1F31 55%, #1A1D2E 100%)` | 2 content #1B1F31 |
+| `--sidebar-bg` | `rgba(36, 40, 72, 0.72)` | 2 #212443, 17 #333E5F |
+| `--group-bg` | `rgba(255,255,255,0.035)` | 2 #202533 |
+| `--group-border` | `rgba(255,255,255,0.08)` | |
+| `--field-bg` | `rgba(255,255,255,0.06)` | 2 field #2B303F |
+| `--field-border` | `rgba(255,255,255,0.10)` | |
+| `--hairline` | `rgba(255,255,255,0.08)` | 2 #42445D |
+| `--ink` | `#ECEEF5` | |
+| `--ink-2` | `#A6ABBD` | |
+| `--ink-3` | `#7E8397` | |
+| `--track` | `rgba(255,255,255,0.08)`; switch off `#3A3E52` | 2 #3A3E49 |
+| `--seg-thumb` | `#D9DAE4` with dark ink, per 2/4 ("selected = light pill") | 2 #CDCDD8 |
+| `--btn-secondary-bg` | `rgba(255,255,255,0.10)` | 2 #424658 |
+| `--popover-bg` | `rgba(44,49,68,0.98)` | 17 #49536D |
+| `--error` | `#FF6369`, field bg `rgba(255,99,105,0.10)` | 17 |
+| `--success` | `#4CC38A`, bg `rgba(76,195,138,0.16)` | |
 
-## Geometry and motion
+Text colour setting: the default switches with the theme (light `#171A23`, dark `#ECEEF5`). When the user changes theme while the text colour is the other theme's default, the UI writes the new theme's default so the backend contrast check never fails.
 
-The website wheel has a −170…170 viewBox, inner/outer radii 58/152, label radius 109, hub radius 50, inset 4, tangential gap 5 and rounded stroke width 8. The highlight uses response 0.16 s, damping ratio 1 and no stretch. Opening uses response 0.18 s and scale 0.94 to 1. Selected lift is 3, plus 2 while pressed.
+## Accent
 
-The selector uses response 0.28 s, damping ratio 0.82, maximum 5% stretch, vertical share 0.45, press scale 1.06, glow 0.6, transparency 0.35, rubber-band factor 0.55 and release lookahead 0.15 s. Retargeting retains position and velocity. The shared spring/RAF implementation is reused from the website; the frame loop must stop at rest. Reduced motion jumps to targets.
+Default `#2447F5`. Derived in JS (no `color-mix`, which rendered black in the wheel on WebKitGTK):
 
-Native release selection remains immediate and independent of animated highlight position. Native and rendered geometry must be checked together before acceptance; copying the web SVG alone does not prove hit-zone equivalence.
+| Token | Derivation | Use |
+|---|---|---|
+| `--accent` | user value | primary buttons, switches on, slider fill, sidebar pill, selector text in bars, focus ring, wedge highlight, badges |
+| `--accent-hover` | lighten 8% | hover |
+| `--accent-pressed` | darken 12% | pressed |
+| `--accent-soft` | accent at 14% alpha | running chip bg, selected list row tint, number badge |
+| `--accent-ring` | accent at 45% alpha | 3px focus ring |
+| `--accent-glow` | accent at 55% alpha | wedge glow, Get-started glow (dark) |
+| `--on-accent` | `#FFFFFF` (or `#111` if accent luminance > 0.6) | text/icons on accent |
 
-Native placement and release mapping retain the WebView's fractional surface scale;
-125%, 150% and 175% DPI are not rounded to integer multiples. Physical window
-dimensions and origins are rounded only at the OS boundary. GTK supplies its
-existing integer scale as a float, preserving the retained frontend's geometry.
+Preset dots (1, 13, 15, 18): blue `#2447F5`, purple `#9B5CF6`, pink `#E0559E`, red `#EF4A45`, orange `#F68A2C`, yellow `#F5C02B`, green `#35C759`, teal `#1FBFAE`, cyan `#2CC6E8`, graphite `#8E92A0`.
 
-On Windows, WebView2's native Copy-only file drop is forwarded to the armed Rust
-session. Its client coordinates are converted using the actual physical window
-origin, with non-finite/overflowing points rejected. The same bounded local-path
-validation and exact armed-selection match used for XDND apply before dispatch.
-Native Windows runtime acceptance is still required.
+## Typography
 
-## Interaction states
+Inter everywhere ("sans"). The heading/body font settings still switch families: heading serif → Instrument Serif, sans → Inter, mono → DM Mono; body sans → Inter, mono → DM Mono. Mono never changes control metrics: bars, badges, buttons and wheel labels keep fixed heights and use `text-overflow: ellipsis`.
 
-Exact component recipes live in `ui/src/styles/glass.css` and `ui/src/components/controls/controls.css`, referencing the shared tokens:
+| Role | Size / weight / line | Tracking | Mockup |
+|---|---|---|---|
+| App wordmark (sidebar) | 20 / 700 / 1.2 | -0.01em | "Entropy" |
+| Page title (toolbar) | 17 / 650 / 1.2 | -0.01em | "Appearance", "Wheel" |
+| Hero (Welcome) | 26 / 700 / 1.15 | -0.015em | 12 "Get started with Entropy" |
+| Welcome lead lines | 18 / 500 / 1.45 | -0.005em | 3 |
+| Section header (in-group, uppercase) | 11 / 600 / 1.2 | 0.06em, uppercase | 13–19 "THEME", "ACCENT" |
+| Row label | 13 / 400 / 1.35 | 0 | |
+| Row hint | 12 / 400 / 1.35, `--ink-2` | 0 | |
+| Control text | 13 / 500 | 0 | |
+| Sidebar item | 13 / 500 | 0 | |
+| Button | 13 / 500 (large 14 / 600) | 0 | |
+| Inline error | 12 / 500, `--error` | 0 | 4, 17, 40 |
+| Key badge | DM Mono 11 / 500, height 18 | 0.01em | |
+| Tech values (paths, sizes, hex, px/ms) | DM Mono 12 / 400 | 0 | |
+| Wheel label | 13 / 600 | 0 | |
+| Wheel action label | 15 / 600 | -0.005em | 32 "Convert to WebP" |
 
+## Spacing, size, radius
 
-The desktop wheel supplies a half-slice angular offset to the reused SVG component:
-the retained native hit-test starts each clockwise interval at twelve o'clock,
-whereas the website centers its first slice there. Labels, icons, slice paths
-and the moving light all receive the same offset. Native hit-testing is unchanged;
-this is an orientation adapter, not a change to the approved geometry or springs.
-The wheel category bar now uses the shared `Seg` component, with enabled categories
-and modifier badges from saved settings. Saved accent and motion settings apply
-to both webviews; disabling animations also disables the shared spring loop's motion.
-- Selector: white unselected label; dark selected label; approved blue modifier badge; keyboard roving tabs; visible focus ring; press/drag/release spring.
-- Buttons: approved rest material and inset rim; hover lift; press scale; instant focus outline. Disabled controls cannot dispatch.
-- Inputs: surface/line tokens, normal ink, visible focus ring; validation errors use the error token and accessible messages.
-- Wheel: one moving selected light, selected label/icon state, press lift and reduced-motion fallback. The native window is created once, initially hidden and transparent.
+4-px base grid: `--sp-1` 4, `--sp-2` 8, `--sp-3` 12, `--sp-4` 16, `--sp-5` 20, `--sp-6` 24, `--sp-8` 32.
 
-## Acceptance still required
+| Element | Value |
+|---|---|
+| Window radius (Linux, frameless) | 12 (Windows: system-rounded) |
+| Title bar height | 48; drag region = whole bar minus controls |
+| Window control buttons | 32×28, radius 6, icon 14, hover `--track`, close hover `--error` bg + white icon |
+| Sidebar width | 208; padding 12; item height 34, radius 8, icon 18, gap 10 |
+| Content padding | 24 horizontal, 20 top; max content width 640 for settings |
+| Group | radius 12, padding 0 14, gap between groups 20 |
+| Section header | inside the group top (13–19 style) at 12 top / 6 bottom padding; or above the group (1–4, 36–37 style). Entropy uses **above-group** headers: 11 uppercase, 0 4 6 |
+| Row | min-height 44, padding 8 0, label left, control right, hairline between rows (inset 0) |
+| Control height | 28 (fields, selects, segmented, small buttons); large buttons 34 |
+| Control radius | 7 (fields/selects/buttons), segmented track 8 / thumb 6, pills 999 |
+| Switch | 38×22, knob 18, travel 16 |
+| Slider | rail 4, thumb 18, value field 64 wide |
+| Stepper | field + 18-wide chevron column (up/down) |
+| Color well | 22 circle with 2px ring when selected (ring = accent, gap 2) |
+| Preset dot | 18, gap 10 |
+| Key badge | height 18 (welcome table 24), padding 0 6, radius 5 |
+| Popover | radius 12, padding 6 (menu) / 14 (confirm), arrow 8 |
+| Toast | radius 12, 320 wide, icon 22 |
+| Progress bar | height 6, radius 3 |
+| Status chip (Jobs) | height 24, radius 999, icon 14 |
 
-Source reuse is not visual approval. No screenshots, recordings, frame captures or agent visual verification are allowed. Human approval must cover website match, no first-show flash/box, contrast and smoothness. Native Windows runtime testing and X11 hold-to-visible measurements remain separate gates. GTK remains available until every migration acceptance check passes.
+## Elevation
+
+| Token | Light | Dark |
+|---|---|---|
+| `--sh-1` (groups, fields) | `0 1px 2px rgba(24,28,64,.05)` | `0 1px 2px rgba(0,0,0,.25)` |
+| `--sh-thumb` (segmented thumb, switch knob) | `0 1px 3px rgba(24,28,64,.16), 0 0 0 .5px rgba(24,28,64,.06)` | `0 1px 3px rgba(0,0,0,.45)` |
+| `--sh-btn` (secondary buttons) | `0 1px 1.5px rgba(24,28,64,.10), inset 0 .5px 0 rgba(255,255,255,.9)` | `0 1px 1.5px rgba(0,0,0,.35), inset 0 .5px 0 rgba(255,255,255,.08)` |
+| `--sh-primary` | `0 1px 2px rgba(36,71,245,.30)` (accent-tinted) | same |
+| `--sh-pop` (popover, toast, menu) | `0 12px 32px rgba(24,28,64,.16), 0 2px 6px rgba(24,28,64,.08)` | `0 16px 40px rgba(0,0,0,.45), 0 2px 6px rgba(0,0,0,.3)` |
+| `--sh-window` (Linux frameless) | none; compositor shadow | |
+
+Every raised element also carries a 0.5–1px inner top highlight (`inset 0 1px 0 rgba(255,255,255,.7)` light / `.06` dark) — the "glass edge".
+
+## Components
+
+| Component | Spec (states: hover, pressed, focus-visible, disabled, error) |
+|---|---|
+| **Sidebar item** | Icon 18 (1.5 stroke) + label. Hover `--track`. Selected: solid `--accent` pill, `--on-accent` text and icon. Focus-visible: accent ring. |
+| **Primary button** | `--accent` fill, white 500 text, optional leading icon 16. Hover lighter, pressed darker + scale .98, disabled = 45% opacity accent with white 70% text (25), focus ring 3px `--accent-ring` (12 dark shows glow ring). |
+| **Secondary button** | `--btn-secondary-bg`, `--ink`, `--sh-btn`, 1px `--field-border`. Hover +4% ink tint, pressed inset. |
+| **Destructive button** | `--error` fill, white text (confirm popovers for Clear/Reset all). |
+| **Icon button** | 28×28 transparent, hover `--track`. |
+| **Switch** | track `--track-off` → `--accent`; knob white with `--sh-thumb`; knob slides with transform. |
+| **Segmented control** | track `--track`, radius 8, 2px inset; thumb `--seg-thumb` + `--sh-thumb` slides (transform) via the shared spring; optional icons (13 Light/Dark/Auto with Monitor/Moon/Sun). Divider hairlines between unselected segments (2, 13). |
+| **Popup select** | field look, value left, up/down chevron (`ChevronsUpDown`) right. Opens an in-app list popover: rows 28 tall, radius 6, selected row has a check on the left (7) and accent fill + white text on hover/active (17, 22). |
+| **Text field** | `--field-bg`, 1px `--field-border`, radius 7, 28 tall. Focus: border accent + 3px ring. Error: border `--error`, bg error tint, trailing `CircleAlert` icon (25), message below in red (4, 40). |
+| **Stepper field** | text field + compact chevron column; DM Mono value with unit suffix ("320 px", "200 ms", "90 %"). |
+| **Slider** | rail `--track`, fill `--accent`, thumb white 18 + `--sh-thumb`; paired value stepper field to the right (1, 7, 15). |
+| **Path field** | read-only field showing the path in DM Mono, ellipsised at the start, trailing folder icon button (1, 4); empty state "Beside the original file". |
+| **Color well + presets + picker** | presets row of dots, separator, custom well (1). Picker popover (18): presets, hue slider, saturation/value square, hex field (DM Mono). No eyedropper. |
+| **Key badge** | `Shift`, `Ctrl`, `Alt`, `Super` text, mono 11, field-like bg + `--sh-btn`. On accent surfaces: white 18% bg. |
+| **Tooltip** | dark-in-light (`#1D1F2A` 92%) / light-in-dark, 12 text, radius 6, appears after 500 ms, opacity only. |
+| **Popover / confirm popover** | `--popover-bg`, `--sh-pop`, radius 12, arrow. Confirm: title 13/600, body 12 `--ink-2`, buttons Cancel (secondary) + Reset (primary or destructive) bottom-right (7, 18, 27). |
+| **Toast** | bottom-right stack, glass card, leading status icon (success `CircleCheck` green, error `CircleAlert` red, progress icon), title 13/600, body 12, close X; progress variant with bar + percent (7, 31). |
+| **Progress bar** | rail `--track`, fill `--accent`, 6 tall; indeterminate = travelling 30% segment (transform only). |
+| **Status chip** | Queued: `--track` bg, Clock icon, `--ink-2`. Running: `--accent-soft` bg, Play/Loader icon, accent text. Completed: success bg, Check, success text. Failed: error tint bg, X, error text (30). |
+| **Job row** | file icon or thumbnail 40, name 13/600, sub-line 12 `--ink-2` (status, size, reason), progress bar + % when running, trailing actions (Open, Cancel, ⋯). |
+
+## Window layouts
+
+**Main window** (980×720, min 780×560): `[sidebar 208 | content]`. The title bar row spans both: the sidebar part shows the wordmark "Entropy"; the content part shows page icon + title on the left, page actions then window controls on the right. Sidebar items in order with fixed icons:
+
+| Page | Lucide icon |
+|---|---|
+| Welcome | `House` |
+| General | `Settings` |
+| Appearance | `SunMoon` |
+| Wheel | `ChartPie` |
+| Shortcuts | `Keyboard` |
+| Processing | `SlidersHorizontal` |
+| Jobs | `ListTodo` |
+
+Settings pages that host a live wheel preview (Wheel, Appearance) use two columns ≥ 900 px wide (form 1fr, preview 320) and stack below that.
+
+**Tool windows** (operation, metadata, image editor, PDF organizer): same frameless slab without sidebar; title bar = tool icon + title (e.g. `Crop` "Crop", `File` "photo.png") + window controls; body scrolls; footer is a fixed bar with hairline top, buttons right-aligned (Cancel secondary, primary action) — never clipped (footer is `flex: none`, body `min-height: 0; overflow: auto`).
+
+**Shelf**: floating glass panel, toolbar icons (Pin, PanelRight, Trash2) at top, rows/tiles of thumbnails with remove X; confirmation popover for Clear (27).
+
+## Wheel window
+
+Logical px at the default size setting (320 → 300 px diameter); everything scales by `size / 320 × 300 / 300`, i.e. `unit = size × 300 / (320 × 300)`. Respect OS scaling (`scale_factor`).
+
+| Part | Value |
+|---|---|
+| Wheel diameter | 300 (outer radius 150) |
+| Hub | 108 diameter glass disc with ring; thumbnail 64 radius 14 (32–34), name · size line 11/500 below |
+| Wedge ring | inner radius 60, outer 150; gap 3.5 between wedges (parallel-sided), corner fillets 10 outer / 6 inner |
+| Wedge idle | frosted: vertical gradient white 78%→58% (light) / `rgba(120,135,190,.30)`→`.18` (dark), 1px inner highlight, outer hairline |
+| Wedge hover | accent fill (radial: accent-hover at outer edge → accent), white icon + label, glow `--accent-glow` blur 18 (pre-rendered filter, painted once per selection change), pops 7 px outward along its bisector with the wheel spring |
+| Wedge content | Lucide icon 22 (1.5 stroke) above label 13/600; two-line wrap for long labels ("Add to / Shelf") |
+| Bar | ≈340×40 pill, 15 above the wheel; per tab: icon 16 + label 13/500 + key badge (11 mono, 18 tall); selector = white raised thumb (light) / light glass (dark) with accent text, slides with spring |
+| Action label | 15/600 below the wheel, 12 gap, leading action icon optional |
+| Filename chip | 26 tall pill, 8 below the label, 12/500, max-width 240, ellipsis, tooltip with the full name |
+| Window | transparent, created at startup, hidden; no backdrop-filter |
+
+Dark wheel: wedges smoky glass on navy, hub glass ring with light edge, bar dark glass with light selector (33).
+
+## Motion
+
+- Only `transform` and `opacity` animate. No animated blur, shadow, size, or layout.
+- One shared rAF loop (`lib/glassLoop.ts`) drives the segmented thumb, bar selector, wedge pop and highlight; it stops at rest.
+- Springs: segmented/bar selector critically damped, settle 350–450 ms, no overshoot; wedge pop/highlight settle 120–160 ms.
+- Popovers/menus/tooltips: opacity 0→1 + translateY(4→0)/scale(.98→1), 140 ms ease-out; out 100 ms.
+- Toasts: translateY(8→0) + opacity, 180 ms.
+- Switch knob: transform 160 ms.
+- Hover/pressed colour changes: 120 ms `background-color`/`color` transitions (no layout).
+- Reduced motion (OS preference or `animations_enabled = false`): all of the above jump instantly.
+- No idle animation in the main window.
+
+## Iconography
+
+Lucide (`lucide-react`), stroke 1.5, 16–20 px (sidebar 18, row icons 18, buttons 16, wheel 22). Icon sheet (5): navigation House, Settings, SunMoon, ChartPie, Keyboard, SlidersHorizontal, ListTodo; conversion FileImage, Image, FileText; editing Crop, RotateCcw, Maximize2, Pencil, Tags; shelf Pin, PanelRight, Trash2; jobs Clock, LoaderCircle, CircleCheck, CircleAlert.

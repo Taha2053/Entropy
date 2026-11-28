@@ -102,6 +102,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             startup::requested_main_section,
+            native_window::window_material,
             wheel::wheel_standalone_input,
             floating_shelf::shelf_state,
             floating_shelf::shelf_rendered,
@@ -285,6 +286,7 @@ fn show_main(app: &tauri::AppHandle) {
                 .and_then(|config| {
                     tauri::WebviewWindowBuilder::from_config(&handle, config)
                         .and_then(|builder| builder.build())
+                        .inspect(native_window::initialize_material)
                         .map_err(|error| error.to_string())
                 });
             handle

@@ -11,6 +11,55 @@
 use tauri::Manager;
 use tauri::WebviewWindow;
 
+enum Material {
+    #[cfg(windows)]
+    Mica,
+    #[cfg(windows)]
+    Acrylic,
+    None,
+}
+
+#[cfg(windows)]
+fn apply_material(window: &WebviewWindow) -> Material {
+    if window_vibrancy::apply_mica(window, None).is_ok() {
+        Material::Mica
+    } else if window_vibrancy::apply_acrylic(window, Some((18, 18, 18, 125))).is_ok() {
+        Material::Acrylic
+    } else {
+        Material::None
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_material(_window: &WebviewWindow) -> Material {
+    // On Linux, Tao selects the RGBA visual before realization for
+    // transparent windows. WebKit paints the slab; no native effect is needed.
+    Material::None
+}
+
+pub(crate) fn initialize_material(window: &WebviewWindow) {
+    apply_material(window);
+}
+
+#[tauri::command]
+pub(crate) fn window_material(window: WebviewWindow) -> &'static str {
+    let material = match window.label() {
+        "main" | "metadata" | "operation" | "image-editor" | "pdf-organizer" => {
+            // A fast webview can invoke this before its builder's worker
+            // resumes. Reapply to get the actual result in either order.
+            apply_material(&window)
+        }
+        _ => Material::None,
+    };
+    match material {
+        #[cfg(windows)]
+        Material::Mica => "mica",
+        #[cfg(windows)]
+        Material::Acrylic => "acrylic",
+        Material::None => "none",
+    }
+}
+
 pub fn present(window: &WebviewWindow) -> Result<(), String> {
     window.show().map_err(|error| error.to_string())?;
     window.unminimize().map_err(|error| error.to_string())?;
