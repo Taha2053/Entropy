@@ -13,28 +13,70 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import { createRoot } from "react-dom/client";
+import { installChromeGuards } from "@/lib/platform";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { GlowButton, PlainButton } from "./components/controls/Controls";
-import { Input } from "./components/ui/input";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { CircleAlert, Copy, FileOutput, FilePlus, FileText, Info, ListPlus, Redo2, RotateCcw, RotateCw, Split, Trash2, Undo2 } from "lucide-react";
+import { Button, IconButton, ProgressBar, Switch, TextField, TitleBar, WindowFrame } from "@/components/ui";
 import { useAppearance } from "./hooks/useTheme";
 import { api, errorMessage } from "./lib/api";
 import type { Settings } from "./lib/types";
 import { FAILED, observeVisible, thumbKey, thumbnails } from "./pdf-organizer-thumbs";
 import type { EditAction, PageView, Payload, SelectAction, View, WriteKind } from "./pdf-organizer-types";
-import addIcon from "../../../../data/icons/ui/add-symbolic.svg";
-import redoIcon from "../../../../data/icons/ui/redo-symbolic.svg";
-import rotateLeftIcon from "../../../../data/icons/ui/rotate-left-symbolic.svg";
-import trashIcon from "../../../../data/icons/ui/trash-symbolic.svg";
-import undoIcon from "../../../../data/icons/ui/undo-symbolic.svg";
-import duplicateIcon from "../../../../data/icons/wheel/duplicate-symbolic.svg";
-import rotateRightIcon from "../../../../data/icons/wheel/rotate-symbolic.svg";
 import "./styles/app.css";
-import "./pdf-organizer.css";
+import "./styles/pdf-organizer.css";
 
-/** Bundled symbolic icon, tinted by the surrounding text colour. */
-function Icon({ src }: { src: string }) {
-  return <span className="po-icon" style={{ "--icon": `url("${src}")` } as CSSProperties} aria-hidden="true" />;
+const pdfErrors: Record<string, string> = {
+  "Wait for the current operation to finish.": "Wait for the current operation to finish.",
+  "Wait for the export to finish before closing.": "Wait for the export to finish before closing.",
+  "This PDF organizer is no longer active": "This PDF organizer has closed.",
+  "No PDF organizer is active": "No PDF is open in the organizer.",
+  "The password is too long": "Enter a shorter password.",
+  "No password is being requested": "This file no longer needs a password.",
+  "Select the page to insert after.": "Select the page to insert after.",
+  "Select the pages to extract first.": "Select the pages to extract first.",
+  "There are no pages to export.": "There are no pages to export.",
+  "Choose a local output file.": "Choose a local output file.",
+  "Choose an existing folder for the output file.": "Choose an existing folder for the output file.",
+  "Choose a local output folder.": "Choose a local output folder.",
+};
+
+function pdfError(reason: unknown, fallback = "The PDF organizer could not complete this action.") {
+  console.error("PDF organizer:", reason);
+  const message = errorMessage(reason);
+  if (Object.hasOwn(pdfErrors, message)) return pdfErrors[message];
+  if (/^output file already exists:/.test(message)) return "A file with that name already exists. Choose a different name.";
+  if (/^(page not found:|index \d+ out of bounds)/.test(message)) return "That page is no longer available.";
+  if (/permission denied|access is denied/i.test(message)) return "You don’t have permission to access that file or folder.";
+  if (/^export validation failed:/.test(message)) return "The exported PDF could not be verified.";
+  return fallback;
+}
+
+function importFailure(message: string) {
+  console.error("PDF import:", message);
+  if (message === "A chosen file is not a local file") return "Choose a PDF stored on this device.";
+  // Rust sends `name: reason`. Match known reason prefixes rather than splitting on a colon in the filename.
+  const match = /^(.*?): (password entry was skipped|too many files are waiting|malformed PDF:|PDF input exceeds|path is missing|I\/O error:|lopdf error:)/s.exec(message);
+  if (!match) return "A PDF could not be imported.";
+  const [, name, reason] = match;
+  if (reason === "password entry was skipped") return `${name} was skipped because no password was entered.`;
+  if (reason === "too many files are waiting") return `${name} was not added because the import queue is full.`;
+  if (reason === "PDF input exceeds") return `${name} is too large to open in the organizer.`;
+  if (reason === "path is missing") return `${name} is no longer accessible or isn’t a supported local file.`;
+  if (reason === "malformed PDF:" || reason === "lopdf error:") return `${name} could not be read as a PDF.`;
+  return `${name} could not be opened.`;
+}
+
+function pdfNotice(message: string) {
+  const saved = /^Validated PDF saved as (.+)$/s.exec(message);
+  if (saved) return `Saved ${saved[1]}.`;
+  const split = /^Created and validated (\d+) PDFs$/.exec(message);
+  if (split) return `Created ${split[1]} ${split[1] === "1" ? "PDF" : "PDFs"}.`;
+  const skipped = /^Skipped (\d+) waiting files?$/.exec(message);
+  if (skipped) return `Skipped ${skipped[1]} ${skipped[1] === "1" ? "file" : "files"}.`;
+  console.error("Unrecognized PDF organizer notice:", message);
+  return "The PDF organizer finished the operation.";
 }
 
 function Appearance({ settings }: { settings: Settings }) {
@@ -115,7 +157,8 @@ const Card = memo(function Card(props: CardProps) {
       className={classes}
       role="option"
       aria-selected={selected}
-      aria-label={`Page ${index + 1}, ${source} page ${page.source_page}`}
+      aria-label={`Page ${index + 1}, ${source} page ${page.source_page}, ${page.rotation} degrees`}
+      title={`${source} · source page ${page.source_page} · ${page.rotation}°`}
       tabIndex={focusable ? 0 : -1}
       draggable={!disabled}
       onClick={(event: ReactMouseEvent) =>
@@ -129,17 +172,14 @@ const Card = memo(function Card(props: CardProps) {
     >
       <div className="po-thumb">
         {preview !== "" && preview !== FAILED ? (
-          <img src={preview} alt="" draggable={false} decoding="async" />
+          <img src={preview} alt="" draggable={false} decoding="async" loading="lazy" />
         ) : (
-          <span className="po-thumb-note" title={preview === FAILED ? thumbnails.failure(key) : undefined}>
+          <span className="po-thumb-note">
             {preview === FAILED ? "Preview unavailable" : ""}
           </span>
         )}
       </div>
-      <div className="po-card-title">Page {index + 1}</div>
-      <div className="po-card-detail" title={source}>
-        {source} · source {page.source_page} · {page.rotation}°
-      </div>
+      <span className="po-page-number" aria-hidden="true">{index + 1}</span>
     </li>
   );
 }, sameCard);
@@ -147,11 +187,13 @@ const Card = memo(function Card(props: CardProps) {
 function PasswordPrompt({
   file,
   retry,
+  error,
   onSubmit,
   onSkip,
 }: {
   file: string;
   retry: boolean;
+  error: string | null;
   onSubmit: (password: string) => void;
   onSkip: () => void;
 }) {
@@ -198,29 +240,27 @@ function PasswordPrompt({
         onSubmit={submit}
         onKeyDown={onKeyDown}
       >
-        <h2 id="po-password-title">PDF password required</h2>
-        <p className="po-dialog-file">Enter the password for {file}</p>
-        {retry && (
-          <p className="po-error" role="alert">
-            That password did not open the file. Try again.
-          </p>
-        )}
-        <Input
-          type={shown ? "text" : "password"}
-          value={password}
-          autoFocus
-          autoComplete="off"
-          spellCheck={false}
-          aria-label={`Password for ${file}`}
-          onChange={(event) => setPassword(event.target.value)}
-        />
-        <label className="po-peek">
-          <input type="checkbox" checked={shown} onChange={(event) => setShown(event.target.checked)} />
-          Show password
-        </label>
+        <div className="po-dialog-body">
+          <h2 id="po-password-title">PDF password required</h2>
+          <p className="po-dialog-file">Enter the password for {file}.</p>
+          <TextField
+            type={shown ? "text" : "password"}
+            value={password}
+            autoFocus
+            autoComplete="off"
+            spellCheck={false}
+            aria-label={`Password for ${file}`}
+            error={error ?? (retry ? "That password did not open the file. Try again." : undefined)}
+            onChange={(event) => setPassword(event.target.value)}
+          />
+          <label className="po-peek">
+            <Switch checked={shown} onChange={setShown} />
+            Show password
+          </label>
+        </div>
         <div className="po-dialog-actions">
-          <PlainButton onClick={onSkip}>Skip</PlainButton>
-          <GlowButton type="submit">Open</GlowButton>
+          <Button onClick={onSkip}>Skip</Button>
+          <Button variant="primary" type="submit">Open</Button>
         </div>
       </form>
     </div>
@@ -262,10 +302,10 @@ function OrganizerApp() {
         applyView(loaded.view);
         setPayload(loaded);
       })
-      .catch((reason) => mounted && setFatal(errorMessage(reason)));
+      .catch((reason) => mounted && setFatal(pdfError(reason, "The PDF organizer could not load.")));
     return () => {
       mounted = false;
-      for (const listener of listeners) void listener.then((off) => off());
+      for (const listener of listeners) void listener.then((off) => off(), () => {});
     };
   }, [applyView]);
 
@@ -273,7 +313,7 @@ function OrganizerApp() {
   useEffect(() => {
     if (!payload || !settings || !view || announced.current) return;
     announced.current = true;
-    invoke("pdf_organizer_ready", { session: payload.session }).catch((reason) => setFatal(errorMessage(reason)));
+    invoke("pdf_organizer_ready", { session: payload.session }).catch((reason) => setFatal(pdfError(reason, "The PDF organizer could not open.")));
   }, [payload, settings, view]);
 
   /** Commands run strictly in order, so whole-document work sees every earlier edit. */
@@ -283,7 +323,7 @@ function OrganizerApp() {
         applyView(await invoke<View>(command, { session: session.current, ...args }));
         setCommandError(null);
       } catch (reason) {
-        setCommandError(errorMessage(reason));
+        setCommandError(pdfError(reason));
       }
     });
     chain.current = task;
@@ -462,154 +502,120 @@ function OrganizerApp() {
     return () => window.removeEventListener("keydown", onKey);
   }, [view, busy, edit, select]);
 
-  if (!view || !payload || !settings) {
-    return (
-      <>
-        {settings && <Appearance settings={settings} />}
-        {fatal && (
-          <p className="po-fatal po-error" role="alert">
-            {fatal}
-          </p>
-        )}
-      </>
-    );
-  }
-
-  const selectedCount = view.selected.length;
+  const viewError = useMemo(() => view?.error ? pdfError(view.error, "The PDF organizer could not finish this operation.") : null, [view?.error]);
+  const failures = useMemo(() => view?.failures.map(importFailure) ?? [], [view?.failures]);
+  const notice = useMemo(() => view?.notice ? pdfNotice(view.notice) : null, [view?.notice]);
+  const close = () => {
+    void getCurrentWindow().close().catch((reason) => setCommandError(pdfError(reason, "The PDF organizer could not close.")));
+  };
+  const selectedCount = view?.selected.length ?? 0;
   const hasSelection = selectedCount > 0;
-  const progress = view.busy?.kind === "importing" ? view.busy : null;
+  const progress = view?.busy?.kind === "importing" ? view.busy : null;
   const importTotal = progress ? progress.done + progress.pending + 1 : 0;
-  const error = fatal ?? commandError ?? view.error;
-  const thumbStyle = {
-    "--po-thumb-w": `${payload.thumbnail.width}px`,
-    "--po-thumb-h": `${payload.thumbnail.height}px`,
-  } as CSSProperties;
+  const error = fatal ?? (view?.prompt ? null : commandError) ?? viewError;
+  const pageStyle = payload ? {
+    "--po-page-ratio": `${payload.thumbnail.width} / ${payload.thumbnail.height}`,
+  } as CSSProperties : undefined;
 
   return (
-    <div className="po" style={thumbStyle}>
-      <Appearance settings={settings} />
-      <h1 className="sr-only">Organize PDF</h1>
-      <div className="po-bar" role="toolbar" aria-label="Organizer">
-        <PlainButton disabled={busy} onClick={() => void run("pdf_organizer_add", { afterSelection: false })}>
-          <Icon src={addIcon} /> Add PDFs
-        </PlainButton>
-        <PlainButton
-          disabled={busy || !hasSelection}
-          title="Insert PDFs after the last selected page"
-          onClick={() => void run("pdf_organizer_add", { afterSelection: true })}
-        >
-          Insert after selection
-        </PlainButton>
-        <PlainButton disabled={busy || !view.can_undo} title="Undo" aria-label="Undo" onClick={() => void edit("undo")}>
-          <Icon src={undoIcon} />
-        </PlainButton>
-        <PlainButton disabled={busy || !view.can_redo} title="Redo" aria-label="Redo" onClick={() => void edit("redo")}>
-          <Icon src={redoIcon} />
-        </PlainButton>
-        <span className="spacer" />
-        <GlowButton disabled={busy || pages.length === 0} onClick={() => void write("document")}>
-          Export PDF
-        </GlowButton>
-      </div>
-      <div className="po-bar po-tools" role="toolbar" aria-label="Selected pages">
-        <PlainButton disabled={busy || !hasSelection} title="Duplicate" aria-label="Duplicate" onClick={() => void edit("duplicate")}>
-          <Icon src={duplicateIcon} />
-        </PlainButton>
-        <PlainButton disabled={busy || !hasSelection} title="Rotate left" aria-label="Rotate left" onClick={() => void edit("rotate_left")}>
-          <Icon src={rotateLeftIcon} />
-        </PlainButton>
-        <PlainButton disabled={busy || !hasSelection} title="Rotate right" aria-label="Rotate right" onClick={() => void edit("rotate_right")}>
-          <Icon src={rotateRightIcon} />
-        </PlainButton>
-        <PlainButton disabled={busy || !hasSelection} title="Delete" aria-label="Delete" onClick={() => void edit("delete")}>
-          <Icon src={trashIcon} />
-        </PlainButton>
-        <PlainButton disabled={busy || !hasSelection} onClick={() => void write("selection")}>
-          Extract selection
-        </PlainButton>
-        <PlainButton
-          disabled={busy || pages.length === 0}
-          title="A new PDF starts at every selected page except the first"
-          onClick={() => void run("pdf_organizer_split")}
-        >
-          Split at selection
-        </PlainButton>
-      </div>
-
-      <div className="po-scroll">
-        {pages.length === 0 ? (
-          <p className="po-empty muted">{busy ? "" : "No pages. Add PDF files to start organizing."}</p>
-        ) : (
-          <ul className="po-grid" role="listbox" aria-multiselectable="true" aria-label="Pages" aria-busy={busy}>
-            {pages.map((page, index) => (
-              <Card
-                key={page.id}
-                page={page}
-                index={index}
-                source={view.sources[page.source] ?? "PDF"}
-                selected={selectedIds.has(page.id)}
-                focusable={page.id === focusId}
-                dropping={dropId === page.id && dragId !== page.id}
-                disabled={busy}
-                onActivate={activate}
-                onKey={onCardKey}
-                onDragStart={onDragStart}
-                onDragOver={onDragOver}
-                onDrop={onDrop}
-                onDragEnd={onDragEnd}
-                register={register}
-              />
-            ))}
-          </ul>
-        )}
-      </div>
-
-      <footer className="po-foot">
-        {view.busy && (
-          <div className="po-busy" role="status">
-            <span className="po-busy-label">
-              {view.busy.label}
-              {progress && importTotal > 1 ? ` (${progress.done + 1} of ${importTotal})` : ""}
-            </span>
-            {progress && importTotal > 1 && (
-              <span className="progress po-progress" aria-hidden="true">
-                <i style={{ transform: `scaleX(${progress.done / importTotal})` }} />
-              </span>
-            )}
-            {progress && progress.pending > 0 && (
-              <PlainButton onClick={() => void run("pdf_organizer_skip_imports")}>Skip remaining</PlainButton>
-            )}
+    <WindowFrame className="po-frame">
+      {settings && <Appearance settings={settings} />}
+      <div className="po" style={pageStyle} inert={Boolean(view?.prompt)}>
+        <TitleBar title={<h1>Organize PDF</h1>} icon={<FileText strokeWidth={1.5} />} maximizable={false} />
+        {view && payload && settings && (
+          <div className="po-bar" role="group" aria-label="PDF organizer actions">
+            <Button icon={<FilePlus strokeWidth={1.5} />} disabled={busy} onClick={() => void run("pdf_organizer_add", { afterSelection: false })}>
+              Add PDFs
+            </Button>
+            <IconButton label="Insert PDFs after the last selected page" variant="secondary" icon={<ListPlus strokeWidth={1.5} />} disabled={busy || !hasSelection}
+              onClick={() => void run("pdf_organizer_add", { afterSelection: true })} />
+            <IconButton label="Undo" variant="secondary" icon={<Undo2 strokeWidth={1.5} />} disabled={busy || !view.can_undo} onClick={() => void edit("undo")} />
+            <IconButton label="Redo" variant="secondary" icon={<Redo2 strokeWidth={1.5} />} disabled={busy || !view.can_redo} onClick={() => void edit("redo")} />
+            <IconButton label="Rotate left" variant="secondary" icon={<RotateCcw strokeWidth={1.5} />} disabled={busy || !hasSelection} onClick={() => void edit("rotate_left")} />
+            <IconButton label="Rotate right" variant="secondary" icon={<RotateCw strokeWidth={1.5} />} disabled={busy || !hasSelection} onClick={() => void edit("rotate_right")} />
+            <IconButton label="Duplicate" variant="secondary" icon={<Copy strokeWidth={1.5} />} disabled={busy || !hasSelection} onClick={() => void edit("duplicate")} />
+            <IconButton label="Delete" variant="secondary" icon={<Trash2 strokeWidth={1.5} />} disabled={busy || !hasSelection} onClick={() => void edit("delete")} />
+            <Button icon={<FileOutput strokeWidth={1.5} />} disabled={busy || !hasSelection} onClick={() => void write("selection")}>Extract selection</Button>
+            <Button icon={<Split strokeWidth={1.5} />} disabled={busy || pages.length === 0}
+              title="A new PDF starts at every selected page except the first" onClick={() => void run("pdf_organizer_split")}>
+              Split at selection
+            </Button>
           </div>
         )}
-        {error && (
-          <p className="po-error" role="alert">
-            {error}
-          </p>
-        )}
-        {view.failures.length > 0 && (
-          <ul className="po-failures po-error" role="alert" aria-label="Files that could not be imported">
-            {view.failures.map((failure, index) => (
-              <li key={index}>{failure}</li>
-            ))}
-          </ul>
-        )}
-        <p className="po-status muted" role="status" aria-live="polite">
-          {pages.length} page{pages.length === 1 ? "" : "s"} · {selectedCount} selected
-          {view.notice ? ` · ${view.notice}` : ""}
-        </p>
-      </footer>
-
-      {view.prompt && (
+        <main className="po-scroll">
+          {error && <p className="po-banner po-error" role="alert"><CircleAlert strokeWidth={1.5} aria-hidden="true" />{error}</p>}
+          {failures.length > 0 && (
+            <div className="po-banner po-error" role="alert" aria-label="Files that could not be imported">
+              <CircleAlert strokeWidth={1.5} aria-hidden="true" />
+              <ul className="po-failures">
+                {failures.map((failure, index) => <li key={index}>{failure}</li>)}
+              </ul>
+            </div>
+          )}
+          {notice && <p className="po-banner" role="status"><Info strokeWidth={1.5} aria-hidden="true" />{notice}</p>}
+          {view?.busy && (
+            <div className="po-banner po-busy" role="status">
+              <span>
+                {view.busy.label}
+                {progress && importTotal > 1 ? ` (${progress.done + 1} of ${importTotal})` : ""}
+              </span>
+              {progress && importTotal > 1 && <ProgressBar className="po-progress" value={progress.done / importTotal} label="PDF import progress" />}
+              {progress && progress.pending > 0 && (
+                <Button onClick={() => void run("pdf_organizer_skip_imports")}>Skip remaining</Button>
+              )}
+            </div>
+          )}
+          {view ? (
+            <div className="po-page-panel">
+              {pages.length === 0 ? (
+                <p className="po-empty">{busy ? "No pages yet." : "No pages. Add PDF files to start organizing."}</p>
+              ) : (
+                <ul className="po-grid" role="listbox" aria-multiselectable="true" aria-label="Pages" aria-busy={busy}>
+                  {pages.map((page, index) => (
+                    <Card
+                      key={page.id}
+                      page={page}
+                      index={index}
+                      source={view.sources[page.source] ?? "PDF"}
+                      selected={selectedIds.has(page.id)}
+                      focusable={page.id === focusId}
+                      dropping={dropId === page.id && dragId !== page.id}
+                      disabled={busy}
+                      onActivate={activate}
+                      onKey={onCardKey}
+                      onDragStart={onDragStart}
+                      onDragOver={onDragOver}
+                      onDrop={onDrop}
+                      onDragEnd={onDragEnd}
+                      register={register}
+                    />
+                  ))}
+                </ul>
+              )}
+            </div>
+          ) : !fatal && <p className="po-empty" role="status">Loading PDFs…</p>}
+        </main>
+        <footer className="po-foot">
+          {view && <p className="po-status" role="status">{pages.length} page{pages.length === 1 ? "" : "s"} · {selectedCount} selected</p>}
+          <Button size="lg" onClick={close}>Cancel</Button>
+          <Button variant="primary" size="lg" disabled={busy || pages.length === 0} onClick={() => void write("document")}>
+            Export PDF
+          </Button>
+        </footer>
+      </div>
+      {view?.prompt && (
         <PasswordPrompt
           key={`${view.prompt.file}:${view.prompt.retry}`}
           file={view.prompt.file}
           retry={view.prompt.retry}
+          error={commandError}
           onSubmit={(password) => void run("pdf_organizer_password", { password })}
           onSkip={() => void run("pdf_organizer_password", { password: null })}
         />
       )}
-    </div>
+    </WindowFrame>
   );
 }
 
+installChromeGuards();
 createRoot(document.getElementById("root")!).render(<OrganizerApp />);

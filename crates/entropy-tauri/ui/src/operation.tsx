@@ -1,21 +1,33 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
+import { installChromeGuards } from "@/lib/platform";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { GlowButton, PlainButton } from "./components/controls/Controls";
-import { ChoiceField, FormError, OperationFields, buildOptions, initialDraft, type Draft } from "./operation-form";
+import { Crop, FileText, Maximize2, Pencil, RotateCw } from "lucide-react";
+import { Button, PageScroll, SettingsGroup, SettingsRow, TitleBar, WindowFrame } from "@/components/ui";
+import { ChoiceField, OperationFields, initialDraft, validateOperation, type Draft } from "./operation-form";
 import { useAppearance } from "./hooks/useTheme";
 import { api, errorMessage } from "./lib/api";
 import type { Settings } from "./lib/types";
 import type { Choice, CollisionId, OperationPayload, SubmitInput } from "./operation-types";
 import "./styles/app.css";
-import "./operation.css";
+import "./styles/operation.css";
 
 const COLLISIONS: readonly Choice<CollisionId>[] = [
   { id: "rename", label: "Auto-rename safely" },
   { id: "skip", label: "Skip existing" },
   { id: "fail", label: "Fail on collision" },
 ];
+
+function operationError(reason: unknown, fallback: string) {
+  console.error(reason);
+  const message = errorMessage(reason);
+  if (message.includes("selected files changed")) return "The selected files changed or could not be read. Select them again.";
+  if (message.includes("dialog is no longer active") || message.includes("No operation dialog is active")) return "This operation has closed. Open it again to continue.";
+  if (message.includes("Lossy compression is not available")) return "Lossy compression isn’t available for these files.";
+  if (message.includes("merge requires at least 2 inputs")) return "Select at least two files to merge.";
+  return fallback;
+}
 
 function summary(payload: OperationPayload) {
   const shown = payload.file_names.join(", ");
@@ -30,21 +42,26 @@ function OperationDialog({ payload, settings }: { payload: OperationPayload; set
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const announced = useRef(false);
+  const { options, errors } = validateOperation(payload.form, draft);
+  const form = payload.form.form;
+  const ToolIcon = form === "resize" ? Maximize2 : form === "crop" ? Crop
+    : form === "rotate" ? RotateCw : form === "rename" ? Pencil : FileText;
+  const action = form === "rename" ? "Rename" : form === "resize" || form === "crop" || form === "rotate" ? "Apply" : "Run";
 
   // The themed form is committed; hidden WebViews may suspend RAF callbacks.
   useEffect(() => {
     if (announced.current) return;
     announced.current = true;
-    invoke("operation_ready", { session: payload.session }).catch((reason) => setError(errorMessage(reason)));
+    invoke("operation_ready", { session: payload.session }).catch((reason) => setError(operationError(reason, "Couldn’t show this operation.")));
   }, [payload.session]);
 
   const cancel = () => {
-    invoke("operation_cancel", { session: payload.session }).catch((reason) => setError(errorMessage(reason)));
+    invoke("operation_cancel", { session: payload.session }).catch((reason) => setError(operationError(reason, "Couldn’t cancel this operation.")));
   };
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) {
+      if (event.key === "Escape" && !event.defaultPrevented && !busy) {
         event.preventDefault();
         cancel();
       }
@@ -53,62 +70,45 @@ function OperationDialog({ payload, settings }: { payload: OperationPayload; set
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  const submit = async (event?: FormEvent) => {
-    event?.preventDefault();
-    if (busy) return;
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (busy || !options) return;
     setError(null);
-    let input: SubmitInput;
-    try {
-      input = { collision, options: buildOptions(payload.form, draft) };
-    } catch (reason) {
-      if (!(reason instanceof FormError)) throw reason;
-      setError(reason.message);
-      return;
-    }
+    const input: SubmitInput = { collision, options };
     setBusy(true);
     try {
       // On success the native side closes this window.
       await invoke("operation_submit", { session: payload.session, input });
     } catch (reason) {
-      setError(errorMessage(reason));
+      setError(operationError(reason, "Couldn’t start the operation. Check the options and try again."));
       setBusy(false);
     }
   };
 
   return (
-    <form className="op-form" onSubmit={submit} noValidate>
-      <header className="op-head">
-        <h1>{payload.label}</h1>
-        <p>{summary(payload)}</p>
-      </header>
-      <div className="op-fields">
-        <OperationFields
-          spec={payload.form}
-          draft={draft}
-          set={(key, value) => setDraft((current) => ({ ...current, [key]: value }))}
-          busy={busy}
-          label={payload.label}
-          count={payload.file_count}
-        />
-        <div className="field">
-          <span className="op-label">Save to</span>
-          <span className="op-static">{payload.output_folder ?? "Beside each original file"}</span>
+    <form className="tool-form" onSubmit={submit} noValidate>
+      <TitleBar title={payload.label} icon={<ToolIcon strokeWidth={1.5} />} maximizable={false} minimizable={false} />
+      <PageScroll className="tool-body">
+        <p className="tool-note selectable">{summary(payload)}</p>
+        <SettingsGroup title="Options">
+          <OperationFields spec={payload.form} draft={draft} errors={errors}
+            set={(key, value) => setDraft((current) => ({ ...current, [key]: value }))}
+            busy={busy} label={payload.label} count={payload.file_count} />
+          <SettingsRow label="Save to" control={
+            <span className="op-static selectable" title={payload.output_folder ?? undefined}>
+              {payload.output_folder ?? "Beside each original file"}
+            </span>
+          } />
+          <ChoiceField id="op-collision" label="Existing output" choices={COLLISIONS} value={collision} onChange={setCollision} disabled={busy} />
+        </SettingsGroup>
+      </PageScroll>
+      <footer className="tool-footer">
+        {error && <p className="ctl-error tool-error" role="alert">{error}</p>}
+        <div className="tool-actions">
+          <Button onClick={cancel} disabled={busy}>Cancel</Button>
+          <Button variant="primary" type="submit" disabled={busy || !options}>{action}</Button>
         </div>
-        <ChoiceField id="op-collision" label="Existing output" choices={COLLISIONS} value={collision} onChange={setCollision} disabled={busy} />
-      </div>
-      {error && (
-        <p className="form-error op-error" role="alert">
-          {error}
-        </p>
-      )}
-      <div className="op-actions">
-        <PlainButton onClick={cancel} disabled={busy}>
-          Cancel
-        </PlainButton>
-        <GlowButton type="submit" disabled={busy}>
-          Run
-        </GlowButton>
-      </div>
+      </footer>
     </form>
   );
 }
@@ -137,22 +137,22 @@ function OperationApp() {
             setPayload(loaded);
           });
       })
-      .catch((reason) => mounted && setError(errorMessage(reason)));
+      .catch((reason) => mounted && setError(operationError(reason, "Couldn’t load this operation.")));
     return () => {
       mounted = false;
       unlisten?.();
     };
   }, []);
 
-  if (payload && settings) return <OperationDialog payload={payload} settings={settings} />;
-  if (!error) return null;
-  return (
-    <div className="op-form">
-      <p className="form-error op-error" role="alert">
-        {error}
-      </p>
-    </div>
-  );
+  return <WindowFrame>
+    {payload && settings ? <OperationDialog payload={payload} settings={settings} /> : <>
+      <TitleBar title="Operation" icon={<FileText strokeWidth={1.5} />} maximizable={false} minimizable={false} />
+      <PageScroll className="tool-body">
+        {error ? <p className="ctl-error" role="alert">{error}</p> : <p className="tool-note" role="status">Loading operation…</p>}
+      </PageScroll>
+    </>}
+  </WindowFrame>;
 }
 
+installChromeGuards();
 createRoot(document.getElementById("root")!).render(<OperationApp />);

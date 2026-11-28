@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { createRoot } from "react-dom/client";
+import { installChromeGuards } from "@/lib/platform";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { GlowButton, PlainButton } from "./components/controls/Controls";
-import { ChoiceField, NumberField } from "./operation-form";
+import { Crop, Image, Link, Maximize2, RotateCcw, RotateCw, Unlink } from "lucide-react";
+import { Button, IconButton, PageScroll, Segmented, SettingsGroup, SettingsRow, TitleBar, WindowFrame } from "@/components/ui";
+import { ChoiceField, ToolNumberField, wholeNumberError } from "./operation-form";
 import {
   ASPECTS,
   type AspectId,
@@ -25,11 +27,9 @@ import {
 import { useAppearance } from "./hooks/useTheme";
 import { api, errorMessage } from "./lib/api";
 import type { Settings } from "./lib/types";
-import rotateLeft from "../../../../data/icons/ui/rotate-left-symbolic.svg";
-import rotateRight from "../../../../data/icons/wheel/rotate-symbolic.svg";
-import link from "../../../../data/icons/ui/link-symbolic.svg";
 import "./styles/app.css";
-import "./image-editor.css";
+import "./styles/operation.css";
+import "./styles/image-editor.css";
 
 type Mode = "crop" | "resize" | "rotate";
 
@@ -50,12 +50,23 @@ type EditInput =
   | { mode: "resize"; width: number; height: number }
   | { mode: "rotate"; turns: number };
 
-const PERCENTS = [25, 50, 75] as const;
-const INTEGER = /^\d+$/;
+const SCALES = [25, 50, 75].map((value) => ({ value, label: `${value}%` }));
+const MODE_ICONS = { crop: Crop, resize: Maximize2, rotate: RotateCw } as const;
 
 function Appearance({ settings }: { settings: Settings }) {
   useAppearance(settings);
   return null;
+}
+
+function editorError(reason: unknown, fallback: string) {
+  console.error(reason);
+  const message = errorMessage(reason);
+  if (message.includes("image changed or is no longer readable")) return "The image changed or could not be read. Select it again.";
+  if (message.includes("editor is no longer active") || message.includes("No image editor is active")) return "This editor has closed. Open it again to make changes.";
+  if (message.includes("crop box must stay inside")) return "Keep the crop area inside the image.";
+  if (message.includes("crop box covers the whole image")) return "Choose a smaller crop area.";
+  if (message.includes("size is unchanged")) return "Set a different width or height to resize the image.";
+  return fallback;
 }
 
 /** Straight-alpha RGBA from Rust -> a canvas the stage can draw (scaled, rotated) cheaply. */
@@ -73,6 +84,7 @@ type Metrics = {
   margin: number;
   hit: number;
   handle: number;
+  handleWidth: number;
   edgeWidth: number;
   guideWidth: number;
   dim: string;
@@ -89,6 +101,7 @@ function readMetrics(el: Element): Metrics {
     margin: px("--ie-margin"),
     hit: px("--ie-hit"),
     handle: px("--ie-handle"),
+    handleWidth: px("--ie-handle-width"),
     edgeWidth: px("--ie-edge-width"),
     guideWidth: px("--ie-guide-width"),
     dim: text("--ie-dim"),
@@ -150,21 +163,26 @@ function paint(
     ctx.lineTo(rx + rw, ry + rh * t);
   }
   ctx.stroke();
-  // Corner and edge-midpoint handles.
-  ctx.fillStyle = m.handleFill;
-  const half = m.handle / 2;
-  for (const [hx, hy] of [
-    [rx, ry],
-    [rx + rw, ry],
-    [rx, ry + rh],
-    [rx + rw, ry + rh],
-    [rx + rw / 2, ry],
-    [rx + rw / 2, ry + rh],
-    [rx, ry + rh / 2],
-    [rx + rw, ry + rh / 2],
+  // Draw corner brackets only; the existing edge-midpoint hit targets still work.
+  const arm = Math.min(m.handle, rw / 3, rh / 3);
+  ctx.save();
+  ctx.strokeStyle = m.handleFill;
+  ctx.lineWidth = m.handleWidth;
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  for (const [hx, hy, dx, dy] of [
+    [rx, ry, 1, 1],
+    [rx + rw, ry, -1, 1],
+    [rx, ry + rh, 1, -1],
+    [rx + rw, ry + rh, -1, -1],
   ]) {
-    ctx.fillRect(hx - half, hy - half, m.handle, m.handle);
+    ctx.moveTo(hx + dx * arm, hy);
+    ctx.lineTo(hx, hy);
+    ctx.lineTo(hx, hy + dy * arm);
   }
+  ctx.stroke();
+  ctx.restore();
 }
 
 type StageProps = {
@@ -267,12 +285,6 @@ function Stage({ dims, bitmap, turns, crop, aspect, onCrop }: StageProps) {
   );
 }
 
-const ICONS = { left: rotateLeft, right: rotateRight, link } as const;
-
-function Icon({ name }: { name: keyof typeof ICONS }) {
-  return <span className="ie-glyph" style={{ maskImage: `url(${ICONS[name]})` }} aria-hidden="true" />;
-}
-
 type EditorProps = { payload: Payload; bitmap: HTMLCanvasElement | null; previewError: string | null };
 
 function Editor({ payload, bitmap, previewError }: EditorProps) {
@@ -287,7 +299,7 @@ function Editor({ payload, bitmap, previewError }: EditorProps) {
   // Default to one clockwise turn, the common intent.
   const [turns, setTurns] = useState(mode === "rotate" ? 1 : 0);
   // The field being typed in shows its raw text; the others show the box.
-  const [editing, setEditing] = useState<{ key: string; text: string } | null>(null);
+  const [editing, setEditing] = useState<{ key: keyof Rect; text: string } | null>(null);
   const [error, setError] = useState<string | null>(previewError);
   const [busy, setBusy] = useState(false);
   const announced = useRef(false);
@@ -297,16 +309,16 @@ function Editor({ payload, bitmap, previewError }: EditorProps) {
   useEffect(() => {
     if (announced.current) return;
     announced.current = true;
-    invoke("image_editor_ready", { session }).catch((reason) => setError(errorMessage(reason)));
+    invoke("image_editor_ready", { session }).catch((reason) => setError(editorError(reason, "Couldn’t show the image editor.")));
   }, [session]);
 
   const cancel = useCallback(() => {
-    invoke("image_editor_cancel", { session }).catch((reason) => setError(errorMessage(reason)));
+    invoke("image_editor_cancel", { session }).catch((reason) => setError(editorError(reason, "Couldn’t cancel the edit.")));
   }, [session]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) {
+      if (event.key === "Escape" && !event.defaultPrevented && !busy) {
         event.preventDefault();
         cancel();
       }
@@ -315,20 +327,24 @@ function Editor({ payload, bitmap, previewError }: EditorProps) {
     return () => window.removeEventListener("keydown", onKey);
   }, [busy, cancel]);
 
-  const shown = (key: string, value: number) => (editing?.key === key ? editing.text : String(Math.round(value)));
+  const min = (key: keyof Rect) => key === "w" || key === "h" ? 1 : 0;
+  const max = (key: keyof Rect) => {
+    if (key === "x") return dims.w - 1;
+    if (key === "y") return dims.h - 1;
+    return mode === "resize" ? resizeMax(dims[key]) : dims[key];
+  };
+  const invalidEdit = editing && wholeNumberError(editing.text, min(editing.key), max(editing.key));
   const dragCrop = (next: Rect) => {
     setEditing(null);
     setCrop(next);
   };
 
-  // Numbers -> box. Like the GTK spin buttons: clamp to the field's range, then to the image.
-  const editCrop = (key: "x" | "y" | "w" | "h", text: string) => {
+  // Valid edits update the box live; its combined bounds still clamp to the image.
+  const editCrop = (key: keyof Rect, text: string) => {
     setEditing({ key, text });
-    if (!INTEGER.test(text.trim())) return;
-    const max = { x: dims.w - 1, y: dims.h - 1, w: dims.w, h: dims.h }[key];
-    const value = clamp(parseInt(text, 10), 0, max);
+    if (wholeNumberError(text, min(key), max(key))) return;
     const current = { x: Math.round(crop.x), y: Math.round(crop.y), w: Math.round(crop.w), h: Math.round(crop.h) };
-    setCrop(clampCrop({ ...current, [key]: key === "w" || key === "h" ? Math.max(1, value) : value }, dims));
+    setCrop(clampCrop({ ...current, [key]: Number(text) }, dims));
   };
 
   const pickAspect = (id: AspectId) => {
@@ -339,9 +355,9 @@ function Editor({ payload, bitmap, previewError }: EditorProps) {
 
   const editSize = (key: "w" | "h", text: string) => {
     setEditing({ key, text });
-    if (!INTEGER.test(text.trim())) return;
+    if (wholeNumberError(text, min(key), max(key))) return;
     const other = key === "w" ? "h" : "w";
-    const value = clamp(parseInt(text, 10), 1, resizeMax(dims[key]));
+    const value = Number(text);
     setSize((current) => ({
       ...current,
       [key]: value,
@@ -366,89 +382,90 @@ function Editor({ payload, bitmap, previewError }: EditorProps) {
     edit = { mode, turns };
   }
 
-  const info =
-    mode === "crop"
-      ? `Drag to draw or move the box, drag edges to resize · original ${dims.w}×${dims.h}`
-      : mode === "resize"
-        ? `${dims.w}×${dims.h}  →  ${size.w}×${size.h}`
-        : `Rotation: ${turns * 90}°`;
+  const field = (key: keyof Rect, label: string) => {
+    const value = Math.round(mode === "crop" || key === "x" || key === "y" ? crop[key] : size[key]);
+    const active = editing?.key === key;
+    return <ToolNumberField id={`ie-${key}`} label={label} unit="px" bounds={{ value, min: min(key), max: max(key) }}
+      value={active ? editing.text : String(value)} error={active ? invalidEdit || undefined : undefined}
+      onChange={(text) => {
+        if (mode === "crop") editCrop(key, text);
+        else if (key === "w" || key === "h") editSize(key, text);
+      }} disabled={busy} />;
+  };
+  const scale = mode === "resize" ? SCALES.find(({ value }) =>
+    size.w === Math.max(1, Math.round((dims.w * value) / 100)) && size.h === Math.max(1, Math.round((dims.h * value) / 100)))?.value ?? 0 : 0;
+  const info = mode === "crop" ? `Original: ${dims.w}×${dims.h} px · Drag to draw, move or resize the crop area.`
+    : mode === "resize" ? `${dims.w}×${dims.h} → ${size.w}×${size.h} px` : null;
 
-  const submit = async (event?: FormEvent) => {
-    event?.preventDefault();
-    if (!edit || busy) return;
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!edit || !bitmap || invalidEdit || busy) return;
     setBusy(true);
     setError(null);
     try {
       await invoke("image_editor_submit", { session, input: edit });
     } catch (reason) {
-      setError(errorMessage(reason));
+      setError(editorError(reason, "Couldn’t apply the edit. Try again."));
       setBusy(false);
     }
   };
 
   return (
-    <form className="ie-form" onSubmit={submit}>
-      <div className="ie-stage">
-        <Stage
-          dims={dims}
-          bitmap={bitmap}
-          turns={turns}
-          crop={mode === "crop" ? crop : null}
-          aspect={aspect}
-          onCrop={dragCrop}
-        />
-      </div>
-      <p className="ie-info">{info}</p>
-
-      {mode === "crop" && (
-        <div className="ie-controls" onBlur={() => setEditing(null)}>
-          <NumberField id="ie-x" label="X" bounds={{ value: 0, min: 0, max: dims.w - 1 }} value={shown("x", crop.x)} onChange={(text) => editCrop("x", text)} disabled={busy} />
-          <NumberField id="ie-y" label="Y" bounds={{ value: 0, min: 0, max: dims.h - 1 }} value={shown("y", crop.y)} onChange={(text) => editCrop("y", text)} disabled={busy} />
-          <NumberField id="ie-w" label="Width" bounds={{ value: dims.w, min: 1, max: dims.w }} value={shown("w", crop.w)} onChange={(text) => editCrop("w", text)} disabled={busy} />
-          <NumberField id="ie-h" label="Height" bounds={{ value: dims.h, min: 1, max: dims.h }} value={shown("h", crop.h)} onChange={(text) => editCrop("h", text)} disabled={busy} />
-          <ChoiceField id="ie-aspect" label="Aspect ratio" choices={ASPECTS} value={aspect} onChange={pickAspect} disabled={busy} />
+    <form className="tool-form" onSubmit={submit}>
+      <PageScroll className="tool-body">
+        <div className="ie-workspace">
+          <figure className="ie-preview">
+            <div className="ie-stage">
+              <Stage dims={dims} bitmap={bitmap} turns={turns} crop={mode === "crop" ? crop : null} aspect={aspect} onCrop={dragCrop} />
+            </div>
+            {info && <figcaption className="tool-note">{info}</figcaption>}
+          </figure>
+          <div className="ie-panel" onBlur={() => { if (!invalidEdit) setEditing(null); }}>
+            {mode === "crop" && (
+              <SettingsGroup title="Crop area">
+                <ChoiceField id="ie-aspect" label="Aspect ratio" choices={ASPECTS} value={aspect} onChange={pickAspect} disabled={busy} />
+                {field("x", "X")}
+                {field("y", "Y")}
+                {field("w", "Width")}
+                {field("h", "Height")}
+              </SettingsGroup>
+            )}
+            {mode === "resize" && (
+              <>
+                <SettingsGroup title="Dimensions">
+                  {field("w", "Width")}
+                  {field("h", "Height")}
+                  <SettingsRow label="Keep aspect ratio" control={
+                    <IconButton variant="secondary" label="Keep aspect ratio" aria-pressed={lock} disabled={busy}
+                      icon={lock ? <Link strokeWidth={1.5} /> : <Unlink strokeWidth={1.5} />} onClick={() => setLock(!lock)} />
+                  } />
+                </SettingsGroup>
+                <Segmented aria-label="Scale from original dimensions" options={SCALES} value={scale} onChange={scaleTo} disabled={busy} />
+              </>
+            )}
+            {mode === "rotate" && (
+              <SettingsGroup title="Rotation" className="ie-rotation">
+                <div className="ie-turns">
+                  <IconButton variant="secondary" label="Rotate left" icon={<RotateCcw strokeWidth={1.5} />}
+                    disabled={busy} onClick={() => setTurns((turns + 3) % 4)} />
+                  <output className="ie-degrees" aria-label="Rotation angle">{turns * 90}°</output>
+                  <IconButton variant="secondary" label="Rotate right" icon={<RotateCw strokeWidth={1.5} />}
+                    disabled={busy} onClick={() => setTurns((turns + 1) % 4)} />
+                </div>
+              </SettingsGroup>
+            )}
+          </div>
         </div>
-      )}
-
-      {mode === "resize" && (
-        <div className="ie-controls" onBlur={() => setEditing(null)}>
-          <NumberField id="ie-rw" label="Width" bounds={{ value: dims.w, min: 1, max: resizeMax(dims.w) }} value={shown("w", size.w)} onChange={(text) => editSize("w", text)} disabled={busy} />
-          <button type="button" className="ie-icon" aria-pressed={lock} aria-label="Keep aspect ratio" title="Keep aspect ratio" disabled={busy} onClick={() => setLock(!lock)}>
-            <Icon name="link" />
-          </button>
-          <NumberField id="ie-rh" label="Height" bounds={{ value: dims.h, min: 1, max: resizeMax(dims.h) }} value={shown("h", size.h)} onChange={(text) => editSize("h", text)} disabled={busy} />
-          {PERCENTS.map((percent) => (
-            <button key={percent} type="button" className="ie-chip" disabled={busy} onClick={() => scaleTo(percent)}>
-              {percent}%
-            </button>
-          ))}
+      </PageScroll>
+      <footer className="tool-footer">
+        {error && <p className="ctl-error tool-error" role="alert">{error}</p>}
+        <div className="tool-actions">
+          <Button onClick={cancel} disabled={busy}>Cancel</Button>
+          <Button variant="primary" type="submit" disabled={!edit || !bitmap || Boolean(invalidEdit) || busy}>
+            {mode === "crop" ? "Apply crop" : "Apply"}
+          </Button>
         </div>
-      )}
-
-      {mode === "rotate" && (
-        <div className="ie-controls ie-turns">
-          <button type="button" className="ie-icon" aria-label="Rotate left" title="Rotate left" disabled={busy} onClick={() => setTurns((turns + 3) % 4)}>
-            <Icon name="left" />
-          </button>
-          <button type="button" className="ie-icon" aria-label="Rotate right" title="Rotate right" disabled={busy} onClick={() => setTurns((turns + 1) % 4)}>
-            <Icon name="right" />
-          </button>
-        </div>
-      )}
-
-      {error && (
-        <p className="ie-error" role="alert">
-          {error}
-        </p>
-      )}
-      <div className="ie-actions">
-        <PlainButton onClick={cancel} disabled={busy}>
-          Cancel
-        </PlainButton>
-        <GlowButton type="submit" disabled={!edit || !bitmap || busy}>
-          Apply
-        </GlowButton>
-      </div>
+      </footer>
     </form>
   );
 }
@@ -471,35 +488,32 @@ function ImageEditorApp() {
           const pixels = await invoke<ArrayBuffer>("image_editor_preview", { session: payload.session });
           bitmap = toCanvas(pixels, payload.preview_width, payload.preview_height);
         } catch (reason) {
-          previewError = errorMessage(reason);
+          previewError = editorError(reason, "Couldn’t load the image preview. Open the image again to retry.");
         }
         if (!mounted) return;
         setSettings((current) => current ?? saved);
         setLoaded({ payload, bitmap, previewError });
       })
-      .catch((reason) => mounted && setError(errorMessage(reason)));
+      .catch((reason) => mounted && setError(editorError(reason, "Couldn’t load the image editor.")));
     return () => {
       mounted = false;
-      void changed.then((off) => off());
+      void changed.then((off) => off(), () => {});
     };
   }, []);
+  const ToolIcon = loaded ? MODE_ICONS[loaded.payload.mode] : Image;
 
   return (
-    <>
+    <WindowFrame>
       {settings && <Appearance settings={settings} />}
-      {loaded && settings ? (
-        <Editor {...loaded} />
-      ) : (
-        error && (
-          <div className="ie-form">
-            <p className="ie-error" role="alert">
-              {error}
-            </p>
-          </div>
-        )
+      <TitleBar title={loaded?.payload.title ?? "Edit Image"} icon={<ToolIcon strokeWidth={1.5} />} maximizable={false} minimizable={false} />
+      {loaded && settings ? <Editor {...loaded} /> : (
+        <PageScroll className="tool-body">
+          {error ? <p className="ctl-error" role="alert">{error}</p> : <p className="tool-note" role="status">Loading image…</p>}
+        </PageScroll>
       )}
-    </>
+    </WindowFrame>
   );
 }
 
+installChromeGuards();
 createRoot(document.getElementById("root")!).render(<ImageEditorApp />);

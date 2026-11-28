@@ -1,0 +1,235 @@
+/* PDF organizer: layout only; every visual value comes from tokens.css. */
+.po-window {
+  overflow: hidden;
+}
+
+.po-frame {
+  position: relative;
+}
+
+.po {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-block-size: 0;
+}
+
+.po-bar {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--content-padding-x);
+  border-block-end: var(--hairline-width) solid var(--hairline);
+}
+
+.po-scroll {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-block-size: 0;
+  overflow: auto;
+  padding: var(--sp-3) var(--content-padding-x);
+}
+
+.po-page-panel {
+  flex: 1 0 auto;
+  padding: var(--sp-4);
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--group-radius);
+  background: var(--group-bg);
+}
+
+.po-empty {
+  margin: var(--sp-6) 0;
+  text-align: center;
+  color: var(--ink-2);
+}
+
+.po-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--po-page-width)), 1fr));
+  justify-items: center;
+  gap: var(--sp-4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.po-card {
+  display: grid;
+  justify-items: center;
+  gap: var(--sp-2);
+  inline-size: var(--po-page-width);
+  max-inline-size: 100%;
+  border-radius: var(--control-radius);
+}
+
+.po-thumb {
+  display: grid;
+  place-items: center;
+  inline-size: 100%;
+  aspect-ratio: var(--po-page-ratio);
+  overflow: hidden;
+  border: var(--hairline-width) solid var(--field-border);
+  border-radius: var(--control-radius);
+  background: var(--field-bg);
+  box-shadow: var(--sh-1);
+}
+
+.po-card.selected .po-thumb {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 var(--hairline-width) var(--accent), var(--sh-1);
+}
+
+.po-card.dropping .po-thumb {
+  outline: var(--focus-offset) dashed var(--accent);
+  outline-offset: var(--focus-offset);
+}
+
+.po-thumb img {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: contain;
+  pointer-events: none;
+}
+
+.po-thumb-note {
+  padding: var(--sp-2);
+  color: var(--ink-2);
+  font-size: var(--hint-size);
+  text-align: center;
+}
+
+.po-page-number {
+  display: grid;
+  place-items: center;
+  min-inline-size: var(--key-height-lg);
+  min-block-size: var(--key-height);
+  padding-inline: var(--key-pad);
+  border: var(--hairline-width) solid var(--field-border);
+  border-radius: var(--key-radius);
+  background: var(--field-bg);
+  font: var(--key-weight) var(--key-size)/var(--hint-leading) var(--font-mono);
+}
+
+.po-card.selected .po-page-number {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.po-banner {
+  display: flex;
+  flex: none;
+  align-items: start;
+  gap: var(--sp-2);
+  margin: 0;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--control-radius);
+  background: var(--track);
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.po-banner > svg {
+  flex: none;
+  inline-size: var(--icon-sm);
+  block-size: var(--icon-sm);
+}
+
+.po-error {
+  background: var(--error-bg);
+  color: var(--error-text);
+}
+
+.po-failures {
+  display: grid;
+  flex: 1;
+  gap: var(--sp-1);
+  max-block-size: calc(var(--titlebar-height) * 2);
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+
+.po-busy {
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.po-progress {
+  flex: 1 0 var(--sp-8);
+}
+
+.po-foot,
+.po-dialog-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--content-padding-x);
+  border-block-start: var(--hairline-width) solid var(--hairline);
+}
+
+.po-status {
+  margin: 0 auto 0 0;
+  color: var(--ink-2);
+  font-size: var(--hint-size);
+}
+
+.po-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: var(--overlay-z);
+  display: grid;
+  place-items: center;
+  padding: var(--sp-4);
+  background: var(--track);
+}
+
+.po-dialog {
+  display: flex;
+  flex-direction: column;
+  inline-size: min(100%, var(--toast-width));
+  max-block-size: 100%;
+  min-block-size: 0;
+  overflow: hidden;
+  border: var(--hairline-width) solid var(--group-border);
+  border-radius: var(--popover-radius);
+  background: var(--popover-bg);
+  box-shadow: var(--sh-pop);
+}
+
+.po-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-block-size: 0;
+  overflow: auto;
+  padding: var(--sp-4) var(--content-padding-x);
+}
+
+.po-dialog h2 {
+  margin: 0;
+  font-size: var(--page-title-size);
+  font-weight: var(--page-title-weight);
+  line-height: var(--page-title-leading);
+}
+
+.po-dialog-file {
+  margin: 0;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.po-peek {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}

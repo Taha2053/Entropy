@@ -1,0 +1,169 @@
+/* Floating shelf: layout only; every visual value comes from tokens.css. */
+.shelf-window {
+  overflow: hidden;
+}
+
+.shelf {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-block-size: 0;
+}
+
+.shelf[data-drop="true"] {
+  box-shadow: inset 0 0 0 var(--focus-offset) var(--accent);
+}
+
+.shelf-tools {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+.shelf-tools .ctl-icon-button[aria-pressed="true"] {
+  color: var(--on-accent);
+  background: var(--accent);
+}
+
+.shelf-notice {
+  display: flex;
+  align-items: start;
+  gap: var(--sp-2);
+  margin: 0 0 var(--sp-2);
+  padding: var(--sp-2);
+  border-radius: var(--control-radius);
+  color: var(--error-text);
+  background: var(--error-bg);
+  font-size: var(--error-size);
+  overflow-wrap: anywhere;
+}
+
+.shelf-notice > svg {
+  flex: none;
+  inline-size: var(--icon-sm);
+  block-size: var(--icon-sm);
+}
+
+.shelf-scroll {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-block-size: 0;
+  padding: var(--sp-2);
+  overflow: auto;
+}
+
+.shelf-empty {
+  display: grid;
+  flex: 1 0 auto;
+  place-content: center;
+  justify-items: center;
+  gap: var(--sp-1);
+  margin: 0;
+  padding: var(--sp-3);
+  color: var(--ink-2);
+  font-size: var(--hint-size);
+  text-align: center;
+}
+
+.shelf-empty > svg {
+  inline-size: var(--sp-8);
+  block-size: var(--sp-8);
+  margin-block-end: var(--sp-1);
+  color: var(--ink-3);
+}
+
+.shelf-empty > h2 {
+  margin: 0;
+  color: var(--ink);
+  font-size: var(--button-lg-size);
+  font-weight: var(--weight-strong);
+}
+
+.shelf-empty > p {
+  margin: 0;
+}
+
+.shelf-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: var(--hairline-width) solid var(--group-border);
+  border-radius: var(--group-radius);
+  background: var(--group-bg);
+  box-shadow: var(--group-shadow);
+}
+
+.shelf-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-2);
+}
+
+.shelf-row + .shelf-row {
+  border-block-start: var(--hairline-width) solid var(--hairline);
+}
+
+.shelf-row:hover {
+  background: var(--hover-tint);
+}
+
+.shelf-tile {
+  display: grid;
+  place-items: center;
+  flex: none;
+  inline-size: var(--job-thumbnail);
+  block-size: var(--job-thumbnail);
+  border-radius: var(--win-control-radius);
+  background: var(--track);
+  color: var(--ink-2);
+  overflow: hidden;
+}
+
+.shelf-icon {
+  inline-size: var(--icon-lg);
+  block-size: var(--icon-lg);
+}
+
+.shelf-thumb {
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: contain;
+}
+
+.shelf-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-inline-size: 0;
+}
+
+.shelf-name {
+  display: flex;
+  min-inline-size: 0;
+  font-size: var(--label-size);
+  font-weight: var(--weight-medium);
+  line-height: var(--label-leading);
+}
+
+.shelf-name .head {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
+.shelf-name .tail {
+  flex: none;
+  white-space: pre;
+}
+
+.shelf-detail {
+  overflow: hidden;
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: var(--tech-size);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

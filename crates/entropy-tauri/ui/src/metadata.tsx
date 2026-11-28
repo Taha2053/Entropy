@@ -1,14 +1,16 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
+import { installChromeGuards } from "@/lib/platform";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { GlowButton, PlainButton } from "./components/controls/Controls";
-import { Input } from "./components/ui/input";
+import { Tags } from "lucide-react";
+import { Button, PageScroll, SettingsGroup, SettingsRow, TextField, TitleBar, WindowFrame } from "@/components/ui";
 import { useAppearance } from "./hooks/useTheme";
 import { api, errorMessage } from "./lib/api";
 import type { Settings } from "./lib/types";
 import "./styles/app.css";
-import "./metadata.css";
+import "./styles/operation.css";
+import "./styles/metadata.css";
 
 /** Mirrors `MetadataPayload` in metadata_editor.rs; never contains a path. */
 type FieldView = { key: string; label: string; value: string; hint: string | null };
@@ -20,6 +22,16 @@ type MetadataPayload = {
   max_chars: number;
   fields: FieldView[];
 };
+
+function metadataError(reason: unknown, fallback: string) {
+  console.error(reason);
+  const message = errorMessage(reason);
+  if (message.includes("editor is no longer active") || message.includes("No metadata editor is active")) return "This editor has closed. Open it again to make changes.";
+  if (message.includes("selection no longer matches")) return "The selected files changed. Select them again before editing.";
+  if (message.includes("Change at least one field")) return "Change at least one field before saving.";
+  if (message.includes("Permission denied") || message.includes("permission denied")) return "Entropy doesn’t have permission to change these files.";
+  return fallback;
+}
 
 function Appearance({ settings }: { settings: Settings }) {
   useAppearance(settings);
@@ -45,10 +57,10 @@ function MetadataApp() {
         setValues(Object.fromEntries(loaded.fields.map((field) => [field.key, field.value])));
         setPayload(loaded);
       })
-      .catch((reason) => mounted && setError(errorMessage(reason)));
+      .catch((reason) => mounted && setError(metadataError(reason, "Couldn’t load the metadata editor.")));
     return () => {
       mounted = false;
-      void changed.then((off) => off());
+      void changed.then((off) => off(), () => {});
     };
   }, []);
 
@@ -56,16 +68,16 @@ function MetadataApp() {
   useEffect(() => {
     if (!payload || !settings || announced.current) return;
     announced.current = true;
-    invoke("metadata_ready", { session: payload.session }).catch((reason) => setError(errorMessage(reason)));
+    invoke("metadata_ready", { session: payload.session }).catch((reason) => setError(metadataError(reason, "Couldn’t show the metadata editor.")));
   }, [payload, settings]);
 
   const cancel = () => {
-    if (payload) invoke("metadata_cancel", { session: payload.session }).catch((reason) => setError(errorMessage(reason)));
+    if (payload) invoke("metadata_cancel", { session: payload.session }).catch((reason) => setError(metadataError(reason, "Couldn’t cancel metadata editing.")));
   };
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy) {
+      if (event.key === "Escape" && !event.defaultPrevented && !busy) {
         event.preventDefault();
         cancel();
       }
@@ -84,9 +96,20 @@ function MetadataApp() {
     [payload, values],
   );
 
+  const fieldErrors: Record<string, string> = {};
+  if (payload) {
+    for (const field of payload.fields) {
+      const text = (values[field.key] ?? "").trim();
+      if (text.length > payload.max_chars && [...text].length > payload.max_chars) {
+        fieldErrors[field.key] = `Use at most ${payload.max_chars} characters.`;
+      }
+    }
+  }
+  const invalid = Object.keys(fieldErrors).length > 0;
+
   const submit = async (event?: FormEvent) => {
     event?.preventDefault();
-    if (!payload || !changedAny || busy) return;
+    if (!payload || !changedAny || invalid || busy) return;
     setBusy(true);
     setError(null);
     try {
@@ -95,63 +118,51 @@ function MetadataApp() {
         fields: payload.fields.map((field) => ({ key: field.key, value: values[field.key] ?? "" })),
       });
     } catch (reason) {
-      setError(errorMessage(reason));
+      setError(metadataError(reason, "Couldn’t save the metadata. Try again."));
       setBusy(false);
     }
   };
 
   return (
-    <>
+    <WindowFrame>
       {settings && <Appearance settings={settings} />}
+      <TitleBar title={payload?.heading || "Edit Metadata"} icon={<Tags strokeWidth={1.5} />} maximizable={false} minimizable={false} />
       {!payload || !settings ? (
-        error && (
-          <div className="metadata-form">
-            <p className="metadata-error" role="alert">
-              {error}
-            </p>
-          </div>
-        )
+        <PageScroll className="tool-body">
+          {error ? <p className="ctl-error" role="alert">{error}</p> : <p className="tool-note" role="status">Loading metadata…</p>}
+        </PageScroll>
       ) : (
-        <form className="metadata-form" onSubmit={submit}>
-          <header className="metadata-head">
-            <h1>{payload.heading}</h1>
-            <p>{payload.description}</p>
-          </header>
-          <div className="metadata-fields">
-            {payload.fields.map((field, index) => (
-              <div className="field" key={field.key}>
-                <label htmlFor={`metadata-${field.key}`}>{field.label}</label>
-                <Input
-                  id={`metadata-${field.key}`}
-                  value={values[field.key] ?? ""}
-                  maxLength={payload.max_chars * 2}
-                  autoFocus={index === 0}
-                  autoComplete="off"
-                  spellCheck={false}
-                  disabled={busy}
-                  onChange={(event) => setValues((current) => ({ ...current, [field.key]: event.target.value }))}
-                />
-                {field.hint && <small>{field.hint}</small>}
-              </div>
-            ))}
-          </div>
-          {error && (
-            <p className="metadata-error" role="alert">
-              {error}
-            </p>
-          )}
-          <div className="metadata-actions">
-            <PlainButton onClick={cancel} disabled={busy}>
-              Cancel
-            </PlainButton>
-            <GlowButton type="submit" disabled={!changedAny || busy}>
-              Save
-            </GlowButton>
-          </div>
+        <form className="tool-form" onSubmit={submit}>
+          <PageScroll className="tool-body metadata-body">
+            <p className="tool-note">{payload.description}</p>
+            <SettingsGroup title="Metadata">
+              {payload.fields.map((field, index) => {
+                const id = `metadata-${field.key}`;
+                return <SettingsRow key={field.key} label={field.label} htmlFor={id}
+                  hint={field.hint && <span id={`${id}-hint`}>{field.hint}</span>} control={
+                    <TextField id={id} value={values[field.key] ?? ""} maxLength={payload.max_chars * 2}
+                      aria-describedby={field.hint ? `${id}-hint` : undefined} error={fieldErrors[field.key]}
+                      autoFocus={index === 0} autoComplete="off" spellCheck={false} disabled={busy}
+                      onChange={(event) => {
+                        const value = event.target.value;
+                        setValues((current) => ({ ...current, [field.key]: value }));
+                      }} />
+                  } />;
+              })}
+            </SettingsGroup>
+          </PageScroll>
+          <footer className="tool-footer">
+            {error && <p className="ctl-error tool-error" role="alert">{error}</p>}
+            <div className="tool-actions">
+              <Button onClick={cancel} disabled={busy}>Cancel</Button>
+              <Button variant="primary" type="submit" disabled={!changedAny || invalid || busy}>Save</Button>
+            </div>
+          </footer>
         </form>
       )}
-    </>
+    </WindowFrame>
   );
 }
 
+installChromeGuards();
 createRoot(document.getElementById("root")!).render(<MetadataApp />);

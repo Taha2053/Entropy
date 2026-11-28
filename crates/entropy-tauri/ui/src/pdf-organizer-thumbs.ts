@@ -31,7 +31,7 @@ class ThumbnailStore {
   private paused = false;
   private readonly urls = new Map<string, { url: string; bytes: number }>();
   private previewBytes = 0;
-  private readonly failures = new Map<string, string>();
+  private readonly failures = new Set<string>();
   private readonly wanted = new Map<string, Wanted>();
   private readonly inflight = new Set<string>();
   /** Keys a visible card currently wants; a retry only happens while this holds. */
@@ -66,9 +66,6 @@ class ThumbnailStore {
     return this.failures.has(key) ? FAILED : "";
   }
 
-  failure(key: string): string | undefined {
-    return this.failures.get(key);
-  }
 
   want(key: string, id: number, rotation: number) {
     this.interest.add(key);
@@ -112,7 +109,8 @@ class ThumbnailStore {
           if (this.interest.has(key)) this.want(key, id, rotation);
         }, RETRY_MS);
       } else if (message !== THUMBNAIL_STALE) {
-        this.failures.set(key, message);
+        console.error("PDF page preview:", reason);
+        this.failures.add(key);
       }
     } finally {
       this.inflight.delete(key);
@@ -140,7 +138,8 @@ class ThumbnailStore {
       // Fail this preview explicitly if the active working set fills the budget.
       if (oldest === undefined) {
         URL.revokeObjectURL(url);
-        this.failures.set(key, "The visible previews fill the preview cache budget");
+        console.error("The visible PDF previews fill the preview cache budget.");
+        this.failures.add(key);
         return;
       }
       const entry = this.urls.get(oldest)!;

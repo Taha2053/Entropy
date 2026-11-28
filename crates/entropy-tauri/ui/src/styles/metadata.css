@@ -1,0 +1,4 @@
+/* Metadata descriptions and hints can be longer than the field labels. */
+.metadata-body .ctl-row-hint {
+  overflow-wrap: anywhere;
+}

@@ -1,14 +1,17 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
 import { createRoot } from "react-dom/client";
+import { installChromeGuards } from "@/lib/platform";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { CircleAlert, Inbox, PanelRight, Pin as PinIcon, Trash2, X } from "lucide-react";
+import { ConfirmPopover, IconButton, TitleBar, WindowFrame } from "@/components/ui";
 import { ShelfIcon } from "./shelf-icons";
 import { thumbnails, type Thumb } from "./shelf-thumbs";
 import { useAppearance } from "./hooks/useTheme";
 import { api, errorMessage } from "./lib/api";
 import type { Settings } from "./lib/types";
 import "./styles/app.css";
-import "./shelf.css";
+import "./styles/shelf.css";
 
 /** Mirrors `ShelfPayload` in floating_shelf.rs. Rows are named by opaque id; no path is ever present. */
 type ShelfItem = {
@@ -45,6 +48,22 @@ const PIN_TITLE: Record<Pin, string> = {
   right: "Pinned right — click to unpin",
 };
 
+function shelfError(reason: unknown, fallback: string) {
+  console.error("File Shelf:", reason);
+  const message = errorMessage(reason);
+  if (/^The shelf holds at most \d+ items/.test(message)) return "The shelf is full. Remove some items and try again.";
+  if (/^drop contains too many paths/.test(message)) return "Too many files were dropped at once. Try a smaller selection.";
+  if (/^path is missing/.test(message)) return "A file or folder is missing or is not a supported local item.";
+  if (/^(Only local files and folders|URI is not an absolute local file URI)/.test(message)) return "Only local files and folders can be added to the shelf.";
+  if (message === "That item is no longer on the shelf") return "That item is no longer on the shelf.";
+  if (message === "The shelf is empty") return "The shelf is empty.";
+  if (message === "The shelf is not open") return "The shelf is not open.";
+  if (message === "Edge pinning requires X11") return "Edge pinning is only available on X11.";
+  if (message === "A shelf path is too long to drag") return "One of the file paths is too long to drag.";
+  if (message === "The shelf is too large to drag at once") return "Drag fewer files at a time.";
+  return fallback;
+}
+
 function Appearance({ settings }: { settings: Settings }) {
   useAppearance(settings);
   return null;
@@ -71,8 +90,7 @@ function startDragGesture(event: ReactPointerEvent<HTMLElement>, target: DragTar
     if (Math.hypot(moved.clientX - clientX, moved.clientY - clientY) < DRAG_THRESHOLD_PX) return;
     finish();
     invoke("shelf_begin_drag", { target }).catch((reason) => {
-      const message = errorMessage(reason);
-      if (message !== DRAG_BUSY) onError(message);
+      if (errorMessage(reason) !== DRAG_BUSY) onError(shelfError(reason, "Could not drag files from the shelf."));
     });
   };
   element.addEventListener("pointermove", move);
@@ -146,9 +164,7 @@ function Row({ item, onRemove, onError }: { item: ShelfItem; onRemove: (id: stri
         <MiddleEllipsis text={item.name} />
         <span className="shelf-detail">{item.detail}</span>
       </span>
-      <button type="button" className="shelf-btn" title="Remove from shelf" aria-label={`Remove ${item.name} from shelf`} onClick={() => onRemove(item.id)}>
-        <ShelfIcon name="close-symbolic" />
-      </button>
+      <IconButton label={`Remove ${item.name} from shelf`} icon={<X strokeWidth={1.5} />} onClick={() => onRemove(item.id)} />
     </li>
   );
 }
@@ -169,7 +185,7 @@ function ShelfApp() {
     const subscriptions = [
       listen<Settings>("settings:changed", (event) => setSettings(event.payload)),
       listen<ShelfPayload>("shelf:items", (event) => mounted && apply(event.payload)),
-      listen<string>("shelf:notice", (event) => mounted && setNotice(event.payload)),
+      listen<string>("shelf:notice", (event) => mounted && setNotice(shelfError(event.payload, "Could not add those files to the shelf."))),
       listen<boolean>("shelf:drop-hover", (event) => mounted && setDropping(event.payload)),
     ];
     void Promise.all(subscriptions)
@@ -179,10 +195,10 @@ function ShelfApp() {
         setSettings((current) => current ?? saved);
         apply(loaded);
       })
-      .catch((reason) => mounted && setNotice(errorMessage(reason)));
+      .catch((reason) => mounted && setNotice(shelfError(reason, "The shelf could not load.")));
     return () => {
       mounted = false;
-      for (const subscription of subscriptions) void subscription.then((off) => off());
+      for (const subscription of subscriptions) void subscription.then((off) => off(), () => {});
     };
   }, []);
 
@@ -192,77 +208,72 @@ function ShelfApp() {
   const revision = payload?.revision;
   useEffect(() => {
     if (ready && revision !== undefined) {
-      invoke("shelf_rendered", { revision }).catch((reason) => setNotice(errorMessage(reason)));
+      invoke("shelf_rendered", { revision }).catch((reason) => setNotice(shelfError(reason, "The shelf could not open.")));
     }
   }, [ready, revision]);
 
-  if (!payload || !settings) {
-    return notice ? (
-      <p className="shelf-notice" role="alert">
-        {notice}
-      </p>
-    ) : null;
-  }
-
-  const count = payload.items.length;
-  const remove = (id: string) => invoke("shelf_remove", { id }).catch((reason) => setNotice(errorMessage(reason)));
-  const clear = () => invoke("shelf_clear").catch((reason) => setNotice(errorMessage(reason)));
+  const count = payload?.items.length ?? 0;
+  const remove = (id: string) => invoke("shelf_remove", { id }).catch((reason) => setNotice(shelfError(reason, "Could not remove that item from the shelf.")));
+  const clear = () => invoke("shelf_clear").catch((reason) => setNotice(shelfError(reason, "Could not clear the shelf.")));
   const cyclePin = () => {
     setPinNotice(null);
-    invoke("shelf_cycle_pin").catch((reason) => setPinNotice(`Could not pin shelf: ${errorMessage(reason)}`));
+    invoke("shelf_cycle_pin").catch((reason) => setPinNotice(shelfError(reason, "Could not pin the shelf to the screen edge.")));
   };
   const shown = pinNotice ?? notice;
 
   return (
-    <>
-      <Appearance settings={settings} />
+    <WindowFrame>
+      {settings && <Appearance settings={settings} />}
       <div
         className="shelf"
         data-drop={dropping}
         onPointerDownCapture={() => {
           setNotice(null);
           // The window never takes focus on its own; the first click allows it.
-          void invoke("shelf_interact").catch(() => {});
+          void invoke("shelf_interact").catch((reason) => setNotice(shelfError(reason, "The shelf could not receive focus.")));
         }}
       >
-        <header className="shelf-head">
-          <button
-            type="button"
-            className="shelf-btn"
-            title="Drag all items from this button"
-            aria-label="Drag all shelf items"
-            disabled={count === 0}
-            onPointerDown={(event) => startDragGesture(event, { kind: "all" }, setNotice)}
-          >
-            <ShelfIcon name="shelf-symbolic" />
-          </button>
-          <h1 className="shelf-title">{count === 0 ? "Shelf (empty)" : `Shelf (${count})`}</h1>
-          <span className="shelf-tools">
-            <button type="button" className="shelf-btn" title="Clear all items" aria-label="Clear shelf" disabled={count === 0} onClick={clear}>
-              <ShelfIcon name="trash-symbolic" />
-            </button>
-            {payload.pin_available && (
-              <button
-                type="button"
-                className="shelf-btn"
-                title={pinNotice ?? PIN_TITLE[payload.pin]}
-                aria-label="Pin shelf to screen edge"
-                aria-pressed={payload.pin !== "none"}
-                onClick={cyclePin}
-              >
-                <ShelfIcon name="pin-symbolic" />
-              </button>
-            )}
-          </span>
-        </header>
-        {shown && (
-          <p className="shelf-notice" role="alert">
-            {shown}
-          </p>
-        )}
-        <div className="shelf-scroll">
-          {count === 0 ? (
-            <p className="shelf-empty">Drop files here</p>
+        <TitleBar
+          title={<h1>{count === 0 ? "Shelf" : `Shelf (${count})`}</h1>}
+          maximizable={false}
+          actions={
+            <div className="shelf-tools" role="group" aria-label="Shelf actions">
+              {payload?.pin_available && (
+                <IconButton
+                  label={PIN_TITLE[payload.pin]}
+                  icon={<PinIcon strokeWidth={1.5} />}
+                  aria-pressed={payload.pin !== "none"}
+                  onClick={cyclePin}
+                />
+              )}
+              <IconButton
+                label="Drag all shelf items"
+                icon={<PanelRight strokeWidth={1.5} />}
+                disabled={count === 0}
+                onPointerDown={(event) => startDragGesture(event, { kind: "all" }, setNotice)}
+              />
+              <ConfirmPopover
+                trigger={<IconButton label="Clear shelf" title="Clear shelf" tooltip={false} icon={<Trash2 strokeWidth={1.5} />} />}
+                title="Clear Shelf"
+                body="Remove all files from the shelf?"
+                confirmLabel="Clear"
+                destructive
+                disabled={count === 0}
+                onConfirm={clear}
+              />
+            </div>
+          }
+        />
+        <main className="shelf-scroll">
+          {shown && <p className="shelf-notice" role="alert"><CircleAlert strokeWidth={1.5} aria-hidden="true" />{shown}</p>}
+          {!ready ? (
+            !shown && <p className="shelf-empty" role="status">Loading shelf…</p>
+          ) : count === 0 ? (
+            <div className="shelf-empty">
+              <Inbox strokeWidth={1.5} aria-hidden="true" />
+              <h2>Shelf is empty</h2>
+              <p>Drop files here or use Add to Shelf on the wheel.</p>
+            </div>
           ) : (
             <ul className="shelf-list">
               {payload.items.map((item) => (
@@ -270,10 +281,11 @@ function ShelfApp() {
               ))}
             </ul>
           )}
-        </div>
+        </main>
       </div>
-    </>
+    </WindowFrame>
   );
 }
 
+installChromeGuards();
 createRoot(document.getElementById("root")!).render(<ShelfApp />);

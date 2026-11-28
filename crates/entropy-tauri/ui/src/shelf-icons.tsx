@@ -1,28 +1,19 @@
-import pin from "./assets/shelf/pin-symbolic.svg?raw";
+import { File, FileArchive, FileAudio, FileImage, FileSpreadsheet, FileText, FileVideo, Folder, Presentation } from "lucide-react";
 
-/** The application's bundled symbolic icons (data/icons), inlined so they follow `currentColor`. */
-const bundled = import.meta.glob("../../../../data/icons/{ui,format,wheel}/*.svg", {
-  query: "?raw",
-  import: "default",
-  eager: true,
-}) as Record<string, string>;
-
-/** `data/icons/<group>/<name>-symbolic.svg` keyed by `<name>-symbolic`. */
-const BY_NAME: Record<string, string> = { "pin-symbolic": pin };
-for (const [path, svg] of Object.entries(bundled)) {
-  const name = path.slice(path.lastIndexOf("/") + 1).replace(/\.svg$/, "");
-  BY_NAME[name] = svg;
+function iconFor(name: string) {
+  if (name === "entropy-folder-symbolic") return Folder;
+  const format = /^entropy-format-(.+)-symbolic$/.exec(name)?.[1] ?? "";
+  if (/^(avif|bmp|gif|heic|jpeg|png|tiff|webp)$/.test(format)) return FileImage;
+  if (/^(aac|aiff|flac|m4a|mp3|ogg|opus|wav|wma)$/.test(format)) return FileAudio;
+  if (/^(avi|mkv|mov|mp4|webm|wmv)$/.test(format)) return FileVideo;
+  if (/^(csv|ods|tsv|xlsx)$/.test(format)) return FileSpreadsheet;
+  if (/^(tar|targz|zip)$/.test(format)) return FileArchive;
+  if (format === "pptx") return Presentation;
+  if (/^(docx|epub|html|md|pages|pdf|srt|txt|vtt)$/.test(format)) return FileText;
+  return File;
 }
 
-/**
- * Resolve a native icon name (`entropy-format-png-symbolic`) to its bundled
- * SVG, falling back to the generic file glyph.
- */
-export function iconSvg(name: string): string {
-  return BY_NAME[name.replace(/^entropy-/, "")] ?? BY_NAME["file-symbolic"];
-}
-
-/** A bundled symbolic icon sized by its container (see `.shelf-icon` in shelf.css). */
 export function ShelfIcon({ name }: { name: string }) {
-  return <span className="shelf-icon" aria-hidden="true" dangerouslySetInnerHTML={{ __html: iconSvg(name) }} />;
+  const Icon = iconFor(name);
+  return <Icon className="shelf-icon" strokeWidth={1.5} aria-hidden="true" />;
 }
