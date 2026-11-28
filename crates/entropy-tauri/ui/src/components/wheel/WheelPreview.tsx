@@ -22,6 +22,27 @@ const SAMPLES = {
   FileActions: wheelItems(["Rename", "Copy", "Add to Shelf", "Share"]),
 };
 
+function FilenameChip({ name }: { name: string }) {
+  const text = useRef<HTMLSpanElement>(null);
+  const [truncated, setTruncated] = useState(false);
+
+  useLayoutEffect(() => {
+    const element = text.current!;
+    const measure = () => setTruncated(element.scrollWidth > element.clientWidth);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [name]);
+
+  return (
+    <span className="wl-filename" tabIndex={truncated ? 0 : undefined}>
+      <span ref={text} className="wl-filename-text">{name}</span>
+      {truncated && <span className="wl-tooltip" aria-hidden="true">{name}</span>}
+    </span>
+  );
+}
+
 export function WheelFace({ unit, items, tabs, category, selected, name, sizeText, hubMedia,
   label, animateOpen, onSelect, onCategory, version }: {
   unit: number;
@@ -57,10 +78,7 @@ export function WheelFace({ unit, items, tabs, category, selected, name, sizeTex
       </div>
       <div className="wl-caption">
         <span className="wl-action">{current && (category === "Conversion" ? `Convert to ${current.label}` : current.label)}</span>
-        <span className="wl-filename">
-          <span className="wl-filename-text">{name}</span>
-          <span className="wl-tooltip" aria-hidden="true">{name}</span>
-        </span>
+        <FilenameChip name={name} />
       </div>
     </div>
   );
@@ -79,7 +97,7 @@ export function WheelPreview({ size, opacity = 1, category = "Conversion", inter
   const current = choice?.source === category && interactive ? choice.category : category;
   const selected = choice?.source === category && interactive ? choice.selected : 0;
   const g = wheelMetrics();
-  const unit = Math.min(1, width / (g.previewWidth * g.maxSize / g.defaultSize)) * (size ?? g.defaultSize) / g.defaultSize;
+  const unit = Math.min(g.diameter / g.maxSize * width / g.previewWidth, 1) * (size ?? g.diameter) / g.diameter;
   useLayoutEffect(() => {
     const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width));
     observer.observe(viewport.current!);

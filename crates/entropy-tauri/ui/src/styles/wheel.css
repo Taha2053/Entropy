@@ -75,10 +75,17 @@
 .gw-rim-bottom { stop-color: var(--wl-rim); }
 .gw-hub-top { stop-color: var(--wl-hub-top); }
 .gw-hub-bottom { stop-color: var(--wl-hub-bottom); }
+.gw-hub-ring-clear { stop-color: var(--wl-hub-ring); stop-opacity: 0; }
+.gw-hub-ring-shine { stop-color: var(--wl-hub-ring); }
 .gw-accent-core { stop-color: var(--accent); }
 .gw-accent-edge { stop-color: var(--accent-hover); }
+.gw-shadow-edge { stop-color: var(--wl-wedge-shadow); }
+.gw-shadow-clear { stop-color: var(--wl-wedge-shadow); stop-opacity: 0; }
+.gw-glow-core { stop-color: var(--accent-glow); }
+.gw-glow-edge { stop-color: var(--accent-glow); stop-opacity: 0; }
 .gw-glow {
-  fill: var(--accent-glow);
+  transform-box: view-box;
+  transform-origin: center;
   pointer-events: none;
   will-change: transform;
 }
@@ -100,6 +107,8 @@
 }
 
 .gw-opening {
+  transform-box: view-box;
+  transform-origin: center;
   animation: wheel-enter var(--wl-open-duration) ease-out both;
 }
 
@@ -207,15 +216,12 @@
   overflow-wrap: anywhere;
   font: var(--wl-tooltip-font);
   opacity: 0;
-  visibility: hidden;
   pointer-events: none;
 }
 
-.wl-filename:hover .wl-tooltip {
+.wl-filename:is(:hover, :focus-visible) .wl-tooltip {
   opacity: 1;
-  visibility: visible;
-  transition: opacity var(--wl-tooltip-duration) var(--wl-tooltip-delay) ease-out,
-              visibility 0s var(--wl-tooltip-delay);
+  transition: opacity var(--wl-tooltip-duration) var(--wl-tooltip-delay) ease-out;
 }
 
 .seg.wheel-bar {
@@ -234,16 +240,21 @@
   --seg-zeta: 1;
 }
 
-.wheel-bar .sel {
-  box-shadow: var(--wbar-sel-shadow);
-  border: var(--wbar-sel-border);
-  box-sizing: border-box;
-  background: var(--wbar-sel-bg);
+.seg.wheel-bar .sel { box-shadow: none; }
+
+.seg.wheel-bar .sel::before {
+  inset: var(--wbar-sel-shadow-inset);
+  background: var(--wbar-sel-shadow);
+  opacity: 1;
 }
 
-.wheel-bar .sel::before, .wheel-bar .sel::after, .wheel-bar .sel .glow {
-  display: none;
+.seg.wheel-bar .sel::after {
+  background: var(--wbar-sel-bg);
+  border: var(--wbar-sel-border);
+  box-sizing: border-box;
 }
+
+.wheel-bar .sel .glow { display: none; }
 
 .seg.wheel-bar button {
   min-width: 0;
@@ -300,9 +311,9 @@
 }
 
 html[data-motion="reduced"] .gw-opening { animation: none; }
-html[data-motion="reduced"] .wl-tooltip { transition: none; }
+html[data-motion="reduced"] .wl-filename:is(:hover, :focus-visible) .wl-tooltip { transition: none; }
 
 @media (prefers-reduced-motion: reduce) {
   .gw-opening { animation: none; }
-  .wl-tooltip { transition: none; }
+  .wl-filename:is(:hover, :focus-visible) .wl-tooltip { transition: none; }
 }

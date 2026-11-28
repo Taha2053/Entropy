@@ -17,7 +17,7 @@ type WheelPayload = {
   selected: number;
   hub_title: string;
   hub_sub: string | null;
-  /** Window pixels per design unit (see `--wl-*` in tokens.css). */
+  /** Size setting divided by the 300 px design diameter; native layout handles display scaling. */
   unit: number;
   opacity: number;
   animate: boolean;
