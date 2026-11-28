@@ -210,7 +210,7 @@ The Size setting **is** the wheel diameter in logical px: default 300, range 240
 | Hub | 108 diameter glass disc with ring; thumbnail 64 radius 14 (32–34), name · size line 11/500 below |
 | Wedge ring | inner radius 60, outer 150; gap 3.5 between wedges (parallel-sided), corner fillets 10 outer / 6 inner |
 | Wedge idle | frosted: vertical gradient white 78%→58% (light) / `rgba(120,135,190,.30)`→`.18` (dark), 1px inner highlight, outer hairline |
-| Wedge hover | accent fill (radial: accent-hover at outer edge → accent), white icon + label, glow = a radial-gradient layer (accent-glow → transparent) behind the wedge, painted once, moved and faded with transform/opacity only — **no blur filters anywhere in the wheel window**; the wedge pops 7 px outward along its bisector with the wheel spring |
+| Wedge hover | accent fill (radial: accent-hover at outer edge → accent), white icon + label, and a 7 px outward pop along its bisector with the wheel spring. **No separate glow element** and no blur filters anywhere in the wheel window |
 | Wedge content | Lucide icon 22 (1.5 stroke) above label 13/600; two-line wrap for long labels ("Add to / Shelf") |
 | Bar | ≈340×40 pill, 15 above the wheel; per tab: icon 16 + label 13/500 + key badge (11 mono, 18 tall); selector = white raised thumb (light) / light glass (dark) with accent text, slides with spring |
 | Action label | 15/600 below the wheel, 12 gap, leading action icon optional |

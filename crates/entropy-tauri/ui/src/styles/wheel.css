@@ -81,14 +81,6 @@
 .gw-accent-edge { stop-color: var(--accent-hover); }
 .gw-shadow-edge { stop-color: var(--wl-wedge-shadow); }
 .gw-shadow-clear { stop-color: var(--wl-wedge-shadow); stop-opacity: 0; }
-.gw-glow-core { stop-color: var(--accent-glow); }
-.gw-glow-edge { stop-color: var(--accent-glow); stop-opacity: 0; }
-.gw-glow {
-  transform-box: view-box;
-  transform-origin: center;
-  pointer-events: none;
-  will-change: transform;
-}
 
 .gw-wedge, .gw-hub {
   stroke-width: var(--wheel-rim-width);

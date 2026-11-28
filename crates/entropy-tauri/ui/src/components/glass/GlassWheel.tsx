@@ -50,7 +50,6 @@ export function GlassWheel({ items, selected, onSelect, label, animateOpen }: {
   const haloRadius = outer + g.halo;
   const svg = useRef<SVGSVGElement>(null);
   const groups = useRef<(SVGGElement | null)[]>([]);
-  const glow = useRef<SVGGElement>(null);
   const controller = useRef<((index: number) => void) | null>(null);
   const active = useRef(selected);
   const slices = useMemo(() => items.map((item, i) => {
@@ -68,24 +67,16 @@ export function GlassWheel({ items, selected, onSelect, label, animateOpen }: {
     const motion = slices.map((_, i) => ({ position: i === active.current ? g.pop : 0, velocity: 0 }));
     const moving = new Set<number>();
     const { k, c } = coeffs(g.response, 1);
-    // One gradient layer, painted at twelve o'clock. Its spring follows the
-    // selected wedge by the shortest arc, independently of logical selection.
-    let angle = active.current * span, targetAngle = angle, angularVelocity = 0;
-    const placeGlow = () => {
-      if (glow.current) glow.current.style.transform = `rotate(${angle.toFixed(4)}rad)`;
-    };
     const place = (i: number, position: number) => {
       const { dx, dy } = slices[i];
       const transform = position === 0 ? "" : `translate(${(dx * position).toFixed(3)}px, ${(dy * position).toFixed(3)}px)`;
       const group = groups.current[i];
       if (group) group.style.transform = transform;
     };
-    placeGlow();
     motion.forEach(({ position }, i) => place(i, position));
     const stop = register({
       step(dt) {
-        const gliding = angle !== targetAngle;
-        if (moving.size === 0 && !gliding) return false;
+        if (moving.size === 0) return false;
         const reduce = reducedMotion();
         for (const i of moving) {
           const m = motion[i];
@@ -103,23 +94,7 @@ export function GlassWheel({ items, selected, onSelect, label, animateOpen }: {
           }
           place(i, m.position);
         }
-        if (gliding) {
-          const before = targetAngle - angle;
-          for (let t = dt; !reduce && t > 0; ) {
-            const h = Math.min(t, SUBSTEP);
-            t -= h;
-            angularVelocity += (k * (targetAngle - angle) - c * angularVelocity) * h;
-            angle += angularVelocity * h;
-          }
-          const remaining = targetAngle - angle;
-          if (reduce || before * remaining <= 0 || (Math.abs(remaining) < 0.003 && Math.abs(angularVelocity) < 0.5)) {
-            angle = targetAngle % TAU;
-            targetAngle = angle;
-            angularVelocity = 0;
-          }
-          placeGlow();
-        }
-        return moving.size > 0 || angle !== targetAngle;
+        return moving.size > 0;
       },
     });
     controller.current = (index) => {
@@ -127,13 +102,7 @@ export function GlassWheel({ items, selected, onSelect, label, animateOpen }: {
       moving.add(active.current);
       moving.add(index);
       active.current = index;
-      const delta = index * span - angle;
-      targetAngle = angle + Math.atan2(Math.sin(delta), Math.cos(delta));
-      if ((targetAngle - angle) * angularVelocity < 0) angularVelocity = 0;
       if (reducedMotion()) {
-        angle = targetAngle = index * span;
-        angularVelocity = 0;
-        placeGlow();
         for (const i of moving) {
           const m = motion[i];
           m.position = i === index ? g.pop : 0;
@@ -202,24 +171,9 @@ export function GlassWheel({ items, selected, onSelect, label, animateOpen }: {
           <stop offset={outer / haloRadius} className="gw-shadow-edge" />
           <stop offset="1" className="gw-shadow-clear" />
         </radialGradient>
-        <radialGradient id={`${id}-glow`}>
-          <stop offset={items.length === 1 ? outer / haloRadius : 0} className="gw-glow-core" />
-          <stop offset="1" className="gw-glow-edge" />
-        </radialGradient>
       </defs>
       <g className={animateOpen ? "gw-opening" : undefined}>
         <circle cy={g.pop} r={haloRadius} fill={`url(#${id}-shadow)`} pointerEvents="none" aria-hidden="true" />
-        {slices.length > 0 && (
-          <g ref={glow} aria-hidden="true" className="gw-glow">
-            {slices.length === 1 ? (
-              <circle cy={-g.pop} r={haloRadius} fill={`url(#${id}-glow)`} />
-            ) : (
-              <ellipse cy={-(outer + g.inner) / 2 - g.pop}
-                rx={Math.sin(span / 2) * outer + g.halo} ry={(outer - g.inner) / 2 + g.halo}
-                fill={`url(#${id}-glow)`} />
-            )}
-          </g>
-        )}
         {slices.map(({ label, icon: Icon, dx, dy, path, lines }, i) => {
           const x = dx * g.contentRadius, y = dy * g.contentRadius;
           const shift = (lines.length - 1) * g.line / 2;
