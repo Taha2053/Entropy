@@ -1,5 +1,7 @@
-import { useEffect, useId, useState } from "react";
-import { api, errorMessage } from "@/lib/api";
+import { useEffect, useState } from "react";
+import { SettingsRow } from "@/components/ui";
+import { api } from "@/lib/api";
+import { friendlyError } from "@/lib/errors";
 import type { DesktopTriggerStatus } from "@/lib/types";
 
 type Check = { kind: "checking" } | { kind: "ready"; status: DesktopTriggerStatus } | { kind: "error"; message: string };
@@ -41,7 +43,6 @@ const ROWS: Record<DesktopTriggerStatus, { title: string; subtitle: string; stat
  */
 export function DesktopDiagnostics() {
   const [check, setCheck] = useState<Check>({ kind: "checking" });
-  const titleId = useId();
 
   useEffect(() => {
     let mounted = true;
@@ -51,7 +52,7 @@ export function DesktopDiagnostics() {
       inFlight = true;
       api.desktopTriggerStatus().then(
         (status) => mounted && setCheck({ kind: "ready", status }),
-        (error) => mounted && setCheck({ kind: "error", message: errorMessage(error) }),
+        (error) => mounted && setCheck({ kind: "error", message: friendlyError(error, "Entropy could not check the desktop session.") }),
       ).finally(() => {
         inFlight = false;
       });
@@ -69,15 +70,7 @@ export function DesktopDiagnostics() {
       ? ROWS[check.status]
       : { title: TRIGGERS_TITLE, subtitle: "Checking the desktop session", state: "Checking" };
   const state = check.kind === "error" ? "Check failed" : row.state;
-  const subtitle = check.kind === "error" ? check.message : row.subtitle;
-
-  return (
-    <div className="field" role="group" aria-labelledby={titleId}>
-      <span id={titleId}>{row.title}</span>
-      <span className="muted" role="status" aria-live="polite">
-        {state}
-      </span>
-      <small>{subtitle}</small>
-    </div>
-  );
+  return <SettingsRow label={row.title} hint={row.subtitle} error={check.kind === "error" ? check.message : undefined}>
+    <span className="main-hint" role="status">{state}</span>
+  </SettingsRow>;
 }

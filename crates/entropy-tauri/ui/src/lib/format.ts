@@ -18,7 +18,7 @@ export function formatBytes(bytes: number): string {
 }
 
 export function formatDelta(bytes: number): string {
-  return `${bytes > 0 ? "+" : bytes < 0 ? "-" : ""}${formatBytes(Math.abs(bytes))}`;
+  return bytes < 0 ? `Saved ${formatBytes(-bytes)}` : bytes > 0 ? `Grew by ${formatBytes(bytes)}` : "No size change";
 }
 
 export function formatDuration(ms: number): string {

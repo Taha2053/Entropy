@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { AppInfo, DesktopTriggerStatus, LocalShortcut, Settings, ShortcutResolution } from "./types";
+import type { ConfigurableWheelItem, FileKind, WheelCategory } from "./wheelTypes";
 
 /** One typed wrapper per Rust command. No fallbacks: a failed call rejects with the backend message. */
 export const api = {
@@ -12,6 +13,8 @@ export const api = {
   requestedMainSection: () => invoke<"welcome" | "settings" | null>("requested_main_section"),
   chooseOutputDirectory: () => invoke<string | null>("choose_output_directory"),
   desktopTriggerStatus: () => invoke<DesktopTriggerStatus>("desktop_trigger_status"),
+  configurableActions: (kind: FileKind, category: WheelCategory) =>
+    invoke<ConfigurableWheelItem[]>("configurable_actions", { kind, category }),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
   setTriggersPaused: (paused: boolean) => invoke<void>("set_triggers_paused", { paused }),
   cancelJob: (id: string) => invoke<void>("cancel_job", { id }),

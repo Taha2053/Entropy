@@ -1,66 +1,37 @@
-import { PlainButton } from "@/components/controls/Controls";
+import { Button, KeyBadge, SettingsGroup, SettingsRow } from "@/components/ui";
+import { WHEEL_CATEGORIES, WheelPreview } from "@/components/wheel/WheelPreview";
 import { MODIFIER_LABEL } from "@/lib/format";
-import type { AppInfo, Settings } from "@/lib/types";
+import type { Settings } from "@/lib/types";
 
-type Props = {
-  id: string;
-  info: AppInfo;
+export function WelcomeView({ settings, onStart, error }: {
   settings: Settings;
-  onDismiss: () => void;
-};
-
-const WHEELS = [
-  { label: "Convert formats", enabled: "conversion_enabled", modifier: "conversion_modifier" },
-  { label: "File tools", enabled: "tools_enabled", modifier: "tools_modifier" },
-  { label: "File actions", enabled: "actions_enabled", modifier: "actions_modifier" },
-] as const;
-
-/** Onboarding and trigger status. Entropy has no file workspace: files are handled from the file manager. */
-export function WelcomeView({ id, info, settings, onDismiss }: Props) {
-  return (
-    <div id={id} role="tabpanel" className="view">
-      <section className="card" aria-labelledby="welcome-title">
-        <h2 id="welcome-title">Hold a key. Pick a slice.</h2>
-        <p>
-          Select files in your file manager and hold a modifier key to open the wheel at the cursor. Release over a
-          slice to run it. Entropy keeps running in the tray when this window is closed.
-        </p>
-        <ul className="keys">
-          {WHEELS.map((wheel) => (
-            <li key={wheel.label} className={settings[wheel.enabled] ? undefined : "off"}>
-              <kbd>{MODIFIER_LABEL[settings[wheel.modifier]]}</kbd>
-              <span>{wheel.label}</span>
-            </li>
-          ))}
-        </ul>
-        {!settings.onboarding_completed && (
-          <div className="row">
-            <PlainButton onClick={onDismiss}>Got it</PlainButton>
-          </div>
-        )}
-      </section>
-
-      <section className="card" aria-labelledby="status-title">
-        <h2 id="status-title">Status</h2>
-        <dl className="status">
-          <dt>Engines</dt>
-          <dd className={info.engine_error ? "bad" : undefined}>
-            {info.engine_ready ? "Ready" : (info.engine_error ?? "Loading")}
-          </dd>
-          <dt>Wheel triggers</dt>
-          <dd>
-            {info.paused
-              ? "Paused"
-              : settings.select_hold_enabled || settings.drag_trigger_enabled
-                ? "Active"
-                : "Turned off"}
-          </dd>
-          <dt>Platform</dt>
-          <dd className="mono">{info.platform}</dd>
-          <dt>Version</dt>
-          <dd className="mono">{info.version}</dd>
-        </dl>
-      </section>
-    </div>
-  );
+  onStart: () => void;
+  error?: string;
+}) {
+  return <div className="main-preview-layout">
+    <section className="main-welcome">
+      <h1>Get started with Entropy</h1>
+      <div className="main-welcome-lead">
+        <p>Press and hold a file to open the wheel.</p>
+        <p>Move to an action.</p>
+        <p>Release to run it.</p>
+      </div>
+      <p className="main-hint">When files are selected, hold a modifier to choose a category. Entropy keeps running in the tray when you close this window.</p>
+      <SettingsGroup title="Wheel modifiers">
+        {WHEEL_CATEGORIES.map(({ id, label, icon: Icon, enabled, modifier }) => (
+          <SettingsRow key={id} label={<span className="main-icon-label"><Icon strokeWidth={1.5} aria-hidden="true" />{label}</span>}
+            hint={settings[enabled] ? undefined : "Turned off"}>
+            <KeyBadge large>{MODIFIER_LABEL[settings[modifier]]}</KeyBadge>
+          </SettingsRow>
+        ))}
+      </SettingsGroup>
+      <div className="main-welcome-start">
+        <Button variant="primary" size="lg" onClick={onStart}>Get started</Button>
+        {error && <p className="ctl-error" role="alert">{error}</p>}
+      </div>
+    </section>
+    <aside className="main-wheel-preview" aria-label="Interactive wheel preview">
+      <WheelPreview size={settings.wheel_size} opacity={settings.wheel_opacity} />
+    </aside>
+  </div>;
 }

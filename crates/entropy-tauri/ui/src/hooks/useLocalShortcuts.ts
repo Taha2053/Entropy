@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, errorMessage } from "@/lib/api";
+import { api } from "@/lib/api";
+import { friendlyError } from "@/lib/errors";
+import type { Notify } from "./useToasts";
 import { matchesShortcut, targetKind } from "@/lib/shortcuts";
 import type { LocalShortcut, ResolvedShortcut, Settings, ShortcutResolution, ShortcutSlot } from "@/lib/types";
 
@@ -14,26 +16,23 @@ const INTENT: Record<Exclude<ShortcutSlot, "settings">, LocalShortcut> = {
  * Resolve a shortcut map natively, so the parser and aliases have one owner. Stale answers are
  * dropped. `null` until the first answer, or if the backend refuses.
  */
-export function useShortcutResolution(shortcuts: Settings["shortcuts"], delayMs = 0): ShortcutResolution | null {
-  const [resolution, setResolution] = useState<ShortcutResolution | null>(null);
+function useShortcutResolution(shortcuts: Settings["shortcuts"]) {
+  const [resolution, setResolution] = useState<{ key: string; value: ShortcutResolution } | null>(null);
   const latest = useRef(shortcuts);
   latest.current = shortcuts;
   // Content, not identity: a new object with the same entries must not re-resolve.
   const key = useMemo(() => JSON.stringify(Object.entries(shortcuts).sort(([a], [b]) => (a < b ? -1 : 1))), [shortcuts]);
   useEffect(() => {
     let current = true;
-    const timer = window.setTimeout(() => {
-      api.resolveShortcuts(latest.current).then(
-        (next) => current && setResolution(next),
-        () => current && setResolution(null),
-      );
-    }, delayMs);
+    void api.resolveShortcuts(latest.current).then(
+      (next) => current && setResolution({ key, value: next }),
+      (reason) => { if (current) console.error("Could not resolve local shortcuts", reason); },
+    );
     return () => {
       current = false;
-      window.clearTimeout(timer);
     };
-  }, [key, delayMs]);
-  return resolution;
+  }, [key]);
+  return resolution?.key === key ? resolution.value : null;
 }
 
 /**
@@ -47,9 +46,10 @@ export function useShortcutResolution(shortcuts: Settings["shortcuts"], delayMs 
 export function useLocalShortcuts(
   saved: Settings["shortcuts"],
   onSettings: () => void,
-  notify: (message: string, tone: "info" | "error") => void,
+  notify: Notify,
 ) {
-  const bound = useShortcutResolution(saved)?.bound;
+  const resolution = useShortcutResolution(saved);
+  const bound = resolution?.bound;
   const handlers = useRef({ onSettings, notify });
   handlers.current = { onSettings, notify };
 
@@ -98,9 +98,12 @@ export function useLocalShortcuts(
         handlers.current.onSettings();
         return;
       }
-      api.runLocalShortcut(INTENT[match.slot]).catch((reason) => handlers.current.notify(errorMessage(reason), "error"));
+      void api.runLocalShortcut(INTENT[match.slot]).catch((reason) => {
+        handlers.current.notify(friendlyError(reason, "Entropy could not run this shortcut."), "error");
+      });
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [bound]);
+  return resolution;
 }

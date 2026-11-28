@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { api, errorMessage } from "@/lib/api";
+import type { Notify } from "@/hooks/useToasts";
+import { api } from "@/lib/api";
+import { friendlyError } from "@/lib/errors";
 import type { AppInfo, JobProgress, JobResult, JobStatus, ProcessingEvent, Settings } from "@/lib/types";
 
 export type Job = {
   id: string;
   status: JobStatus;
   progress: JobProgress | null;
+  input: string | null;
   result: JobResult | null;
 };
 
@@ -14,8 +17,6 @@ export type Boot =
   | { state: "loading" }
   | { state: "failed"; message: string }
   | { state: "ready"; info: AppInfo; settings: Settings };
-
-type Notify = (message: string, tone: "info" | "error") => void;
 
 /** Active jobs first (queue order), then finished jobs in the order the engine reported them. */
 function ordered(jobs: Map<string, Job>): Job[] {
@@ -54,7 +55,7 @@ export function useEntropy(notify: Notify) {
     let cancelled = false;
     const offs: Promise<UnlistenFn>[] = [];
     const on = <T,>(name: string, handler: (payload: T) => void) => {
-      offs.push(listen<T>(name, (event) => handler(event.payload)));
+      offs.push(listen<T>(name, (event) => { if (!cancelled) handler(event.payload); }));
     };
 
     const patchInfo = (patch: Partial<AppInfo>) =>
@@ -76,7 +77,10 @@ export function useEntropy(notify: Notify) {
       patchInfo({ engine_ready: true, engine_error: null });
       void api.requestHistory().catch(() => undefined);
     });
-    on<string>("engine:error", (message) => patchInfo({ engine_ready: false, engine_error: message }));
+    on<string>("engine:error", (message) => patchInfo({
+      engine_ready: false,
+      engine_error: friendlyError(message, "Processing engines could not start."),
+    }));
     on<boolean>("triggers:paused", (paused) => {
       patchInfo({ paused });
       setBoot((b) => (b.state === "ready" ? { ...b, settings: { ...b.settings, triggers_paused: paused } } : b));
@@ -86,47 +90,55 @@ export function useEntropy(notify: Notify) {
       setBoot((b) => (b.state === "ready" ? { ...b, settings } : b));
     });
     on<string>("status:info", (message) => notifyRef.current(message, "info"));
-    on<string>("status:error", (message) => notifyRef.current(message, "error"));
+    on<string>("status:error", (message) => notifyRef.current(friendlyError(message, "Entropy could not complete the action."), "error"));
     on<ProcessingEvent>("processing:event", (event) => {
+      if ("Fatal" in event) {
+        notifyRef.current(friendlyError(event.Fatal, "Processing stopped unexpectedly."), "error");
+        return;
+      }
       setJobs((prev) => {
         const next = new Map(prev);
         if ("Queued" in event) {
-          next.set(event.Queued, { id: event.Queued, status: "Pending", progress: null, result: null });
+          next.set(event.Queued, { id: event.Queued, status: "Pending", input: null, progress: null, result: null });
         } else if ("Progress" in event) {
           const [id, progress] = event.Progress;
           const job = next.get(id);
-          next.set(id, { id, status: "Running", progress, result: job?.result ?? null });
+          next.set(id, { id, status: "Running", input: job?.input ?? progress.current_item, progress, result: null });
         } else if ("Finished" in event) {
           const result = event.Finished;
-          next.set(result.id, { id: result.id, status: result.status, progress: null, result });
+          next.delete(result.id);
+          next.set(result.id, { id: result.id, status: result.status, input: prev.get(result.id)?.input ?? null, progress: null, result });
         } else if ("History" in event) {
           for (const result of event.History) {
             if (!next.has(result.id) || next.get(result.id)?.result) {
-              next.set(result.id, { id: result.id, status: result.status, progress: null, result });
+              next.set(result.id, { id: result.id, status: result.status, input: next.get(result.id)?.input ?? null, progress: null, result });
             }
           }
-        } else if ("Fatal" in event) {
-          notifyRef.current(event.Fatal, "error");
         }
         if ("Finished" in event || "History" in event) trimFinished(next, historyLimit.current);
         return next;
       });
     });
 
-    Promise.all([api.appInfo(), api.getSettings()])
+    Promise.all(offs).then(() => Promise.all([api.appInfo(), api.getSettings()] as const))
       .then(([info, settings]) => {
         if (cancelled) return;
         applyHistoryLimit(settings);
+        if (info.engine_error) {
+          info.engine_error = friendlyError(info.engine_error, "Processing engines could not start.");
+        }
         setBoot({ state: "ready", info, settings });
         // The deferred main WebView missed earlier session events, including
         // when optional history is disabled. The worker snapshot is in-memory.
         if (info.engine_ready) void api.requestHistory().catch(() => undefined);
       })
-      .catch((error) => !cancelled && setBoot({ state: "failed", message: errorMessage(error) }));
+      .catch((error) => !cancelled && setBoot({
+        state: "failed", message: friendlyError(error, "Entropy could not start. Close this window and try again."),
+      }));
 
     return () => {
       cancelled = true;
-      for (const off of offs) void off.then((fn) => fn());
+      for (const off of offs) void off.then((fn) => fn(), () => undefined);
     };
   }, []);
 

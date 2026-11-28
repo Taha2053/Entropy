@@ -15,29 +15,8 @@
 }
 @font-face {
   font-family: "Inter";
-  src: url("/fonts/inter-latin-400-normal.woff2") format("woff2");
-  font-weight: 400;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: "Inter";
-  src: url("/fonts/inter-latin-500-normal.woff2") format("woff2");
-  font-weight: 500;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: "Inter";
-  src: url("/fonts/inter-latin-600-normal.woff2") format("woff2");
-  font-weight: 600;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: "Inter";
-  src: url("/fonts/inter-latin-700-normal.woff2") format("woff2");
-  font-weight: 700;
+  src: url("/fonts/inter-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 900;
   font-style: normal;
   font-display: swap;
 }
@@ -127,21 +106,18 @@
   --shadow-file: 0 4px 8px rgb(0 0 0 / 0.4);
   --shadow-text-on-photo: 0 1px 2px rgb(0 0 0 / 0.6);
 
-  /* Retained GTK image-editor canvas (image_editor.rs); not wheel overrides. */
+  /* Image editor: retained stage margin/hit geometry; crop paint from mockup 22. */
   --ie-margin: 16px;
   --ie-hit: 10px;
-  --ie-handle: 8px;
+  --ie-handle: 12px;
+  --ie-handle-width: 3px;
   --ie-edge-width: 1.5px;
   --ie-guide-width: 1px;
   --ie-dim: rgba(0, 0, 0, 0.55);
   --ie-edge: rgba(255, 255, 255, 0.95);
   --ie-guide: rgba(255, 255, 255, 0.35);
   --ie-handle-fill: rgba(255, 255, 255, 1);
-  --ie-stage-min: 420px;
-  --ie-control-width: calc(var(--s-10) * 3);
-  --ie-select-width: calc(var(--s-10) * 4);
-  /* Existing application nbtn disabled state. */
-  --ie-disabled-opacity: 0.55;
+  --ie-stage-min: 240px;
   /* Compact application controls, retained from app.css. */
   --app-control-leading: 1.2;
   --kbd-shadow: inset 0 -1px 0 var(--line);
@@ -237,7 +213,6 @@
   --wl-width: 400px;
   --wl-height: 480px;
   --wl-center-y: 225px;
-  --wl-default-size: 320;
   --wl-max-size: 440;
   --wl-bar-gap: 15px;
   --wl-caption-gap: 12px;
@@ -266,6 +241,8 @@
   --wheel-outer-fillet: 10;
   --wheel-inner-fillet: 6;
   --wheel-pop: 7;
+  --wheel-halo-reach: 18;
+  --wheel-accent-gradient-radius: .7;
   --wheel-response: .12;
   --wheel-content-r: 107;
   --wheel-icon-dy: -11;
@@ -278,18 +255,20 @@
   --wheel-rim-width: 1px;
   --wheel-focus: 2px solid var(--accent);
 
-  /* Static glass, with the single accent blur only on the selected wedge. */
+  /* Static glass and one movable, pre-painted accent halo. */
   --wl-wedge-color: #fff;
   --wl-wedge-top: .78;
   --wl-wedge-bottom: .58;
   --wl-rim-highlight: rgba(255, 255, 255, .98);
   --wl-rim: rgba(255, 255, 255, .86);
+  --wl-wedge-shadow: rgba(60, 80, 170, .14);
   --wl-hub-top: rgba(255, 255, 255, .84);
   --wl-hub-bottom: rgba(235, 237, 253, .78);
   --wl-hub-rim: rgba(255, 255, 255, .94);
+  --wl-hub-ring: rgba(255, 255, 255, .7);
+  --wl-hub-ring-start: .82;
   --wl-ink: var(--ink);
   --wl-sel-rim: rgba(255, 255, 255, .8);
-  --wl-sel-glow-blur: 18;
 
   --wl-thumb-size: 64px;
   --wl-thumb-radius: 14px;
@@ -312,7 +291,8 @@
   --wbar-shadow: 0 4px 12px rgba(60, 80, 170, .14), inset 0 1px 0 rgba(255, 255, 255, .7);
   --wbar-sel-bg: #fff;
   --wbar-sel-border: 1px solid rgba(255, 255, 255, .94);
-  --wbar-sel-shadow: 0 1px 3px rgba(24, 28, 64, .16), 0 0 0 .5px rgba(24, 28, 64, .06);
+  --wbar-sel-shadow-inset: 0 -3px -4px;
+  --wbar-sel-shadow: radial-gradient(ellipse closest-side, rgba(24, 28, 64, .16) 78%, transparent);
   --wbar-font: 500 13px/16px var(--font-body);
   --wbar-gap: 3px;
   --wbar-tab-pad: 1px;
@@ -335,9 +315,11 @@
   --wl-wedge-bottom: .18;
   --wl-rim-highlight: rgba(225, 234, 255, .56);
   --wl-rim: rgba(187, 204, 249, .38);
+  --wl-wedge-shadow: rgba(0, 0, 0, .32);
   --wl-hub-top: rgba(124, 144, 203, .46);
   --wl-hub-bottom: rgba(74, 88, 136, .42);
   --wl-hub-rim: rgba(188, 202, 245, .6);
+  --wl-hub-ring: rgba(188, 202, 245, .4);
   --wl-tooltip-bg: rgba(236, 238, 245, .96);
   --wl-tooltip-fg: #1d1f2a;
   --wl-thumb-shadow: 0 2px 8px rgba(0, 0, 0, .38);
@@ -346,7 +328,7 @@
   --wbar-shadow: 0 4px 12px rgba(0, 0, 0, .32), inset 0 1px 0 rgba(255, 255, 255, .06);
   --wbar-sel-bg: linear-gradient(180deg, rgba(239, 243, 255, .96), rgba(203, 214, 249, .97));
   --wbar-sel-border: 1px solid rgba(239, 244, 255, .8);
-  --wbar-sel-shadow: 0 1px 3px rgba(0, 0, 0, .45);
+  --wbar-sel-shadow: radial-gradient(ellipse closest-side, rgba(0, 0, 0, .45) 78%, transparent);
   --wbar-badge-bg: rgba(124, 142, 184, .32);
   --wbar-badge-fg: #eceef5;
   --wbar-divider: rgba(255, 255, 255, .08);
@@ -470,7 +452,11 @@
   --win-bg: linear-gradient(160deg, #F1F1FC 0%, #E9EAFA 55%, #E4E7FB 100%);
   --sidebar-bg: rgba(226, 228, 250, .72);
   --material-mica: rgba(233, 234, 250, .54);
-  --material-acrylic: rgba(233, 234, 250, .46);
+  --scroll-thumb: rgba(24, 28, 64, .19);
+  --scroll-thumb-hover: rgba(24, 28, 64, .34);
+  --scrollbar-size: 8px;
+  --window-inset: 14px;
+  --window-shadow: 0 4px 12px rgba(24, 28, 64, .22);
   --sidebar-material: rgba(226, 228, 250, .42);
   --titlebar-bg: transparent;
   --group-bg: rgba(255, 255, 255, .55);
@@ -603,6 +589,7 @@
   --focus-width: 3px;
   --focus-offset: 2px;
   --focus-shadow: 0 0 0 var(--focus-width) var(--accent-ring);
+  --focus-error-shadow: 0 0 0 var(--focus-width) var(--error-bg);
   --ctl-disabled-opacity: .45;
   --ctl-disabled-ink: rgba(255, 255, 255, .70);
   --overlay-z: 50;
@@ -653,7 +640,6 @@
   --sh-btn: 0 1px 1.5px rgba(24, 28, 64, .10), inset 0 .5px 0 rgba(255, 255, 255, .9);
   --sh-primary: 0 1px 2px var(--accent-shadow, rgba(36, 71, 245, .30));
   --sh-pop: 0 12px 32px rgba(24, 28, 64, .16), 0 2px 6px rgba(24, 28, 64, .08);
-  --sh-window: none;
   --sh-edge: inset 0 1px 0 rgba(255, 255, 255, .7);
   --sh-pressed: inset 0 1px 2px var(--hairline);
   --motion-hover: 120ms;
@@ -675,7 +661,9 @@
   --win-bg: linear-gradient(160deg, #1E2236 0%, #1B1F31 55%, #1A1D2E 100%);
   --sidebar-bg: rgba(36, 40, 72, .72);
   --material-mica: rgba(27, 31, 49, .58);
-  --material-acrylic: rgba(27, 31, 49, .50);
+  --scroll-thumb: rgba(255, 255, 255, .22);
+  --scroll-thumb-hover: rgba(255, 255, 255, .38);
+  --window-shadow: 0 4px 12px rgba(0, 0, 0, .50);
   --sidebar-material: rgba(36, 40, 72, .44);
   --group-bg: rgba(255, 255, 255, .035);
   --group-border: rgba(255, 255, 255, .08);
@@ -707,11 +695,10 @@
   --sh-edge: inset 0 1px 0 rgba(255, 255, 255, .06);
 }
 
-html[data-material="mica"] { --win-bg: var(--material-mica); }
-html[data-material="acrylic"] { --win-bg: var(--material-acrylic); }
-html:is([data-material="mica"], [data-material="acrylic"]) {
+html[data-platform="windows"][data-material="mica"] {
+  --win-bg: var(--material-mica);
   --sidebar-bg: var(--sidebar-material);
-  --win-radius: 0px;
+  --noise-texture: none;
 }
 
 /* Aliases for existing entry styles and legacy glass/controls. */
@@ -758,4 +745,9 @@ html:is([data-material="mica"], [data-material="acrylic"]) {
   --tracking-display: var(--hero-tracking);
   --dur-fast: var(--motion-switch);
   --press-scale: var(--motion-press-scale);
+}
+
+/* PDF organizer (mockups 28–29). */
+:root {
+  --po-page-width: 128px;
 }
