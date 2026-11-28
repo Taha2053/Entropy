@@ -377,7 +377,7 @@ impl RadialWheel {
             select_tick: RefCell::new(None),
             pointer_held: Cell::new(false),
             is_dark: Cell::new(false),
-            accent: Cell::new((0.192, 0.341, 0.835)), // #3157D5
+            accent: Cell::new((0.141, 0.278, 0.961)), // #2447F5
             on_action_activate: RefCell::new(None),
             on_cancel: RefCell::new(None),
             wheel_size: Cell::new(DEFAULT_WHEEL_SIZE),

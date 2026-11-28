@@ -296,7 +296,7 @@ impl SettingsState {
         let accent = match HexColor::parse(self.accent_color.trim()) {
             Some(c) => c,
             None => {
-                errs.push("Accent color must be a valid hex string like #3157D5".into());
+                errs.push("Accent color must be a valid hex string like #2447F5".into());
                 HexColor { r: 0, g: 0, b: 0 }
             }
         };
@@ -392,7 +392,7 @@ impl SettingsState {
         // Accent color format
         let parsed_accent = HexColor::parse(self.accent_color.trim());
         if parsed_accent.is_none() {
-            self.accent_error = Some("Accent color must be a valid hex code like #3157D5".into());
+            self.accent_error = Some("Accent color must be a valid hex code like #2447F5".into());
             self.is_valid = false;
         }
 

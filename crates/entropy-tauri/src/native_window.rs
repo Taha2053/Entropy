@@ -44,7 +44,7 @@ pub(crate) fn initialize_material(window: &WebviewWindow) {
 #[tauri::command]
 pub(crate) fn window_material(window: WebviewWindow) -> &'static str {
     let material = match window.label() {
-        "main" | "metadata" | "operation" | "image-editor" | "pdf-organizer" => {
+        "main" | "metadata" | "operation" | "image-editor" | "pdf-organizer" | "shelf" => {
             // A fast webview can invoke this before its builder's worker
             // resumes. Reapply to get the actual result in either order.
             apply_material(&window)

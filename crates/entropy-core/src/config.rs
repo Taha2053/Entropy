@@ -247,9 +247,9 @@ impl Default for Settings {
             theme: ThemeMode::System,
             // Cobalt accent with AA contrast on the light surface.
             accent_color: HexColor {
-                r: 0x31,
-                g: 0x57,
-                b: 0xD5,
+                r: 0x24,
+                g: 0x47,
+                b: 0xF5,
             },
             // Near-black text on light surfaces.
             text_color: HexColor {
@@ -713,10 +713,10 @@ mod tests {
 
     #[test]
     fn hex_parse_valid() {
-        let c = HexColor::parse("#3157D5").unwrap();
-        assert_eq!(c.r, 0x31);
-        assert_eq!(c.g, 0x57);
-        assert_eq!(c.b, 0xD5);
+        let c = HexColor::parse("#2447F5").unwrap();
+        assert_eq!(c.r, 0x24);
+        assert_eq!(c.g, 0x47);
+        assert_eq!(c.b, 0xF5);
     }
 
     #[test]
@@ -745,11 +745,11 @@ mod tests {
     #[test]
     fn hex_display_uppercase() {
         let c = HexColor {
-            r: 0x31,
-            g: 0x57,
-            b: 0xD5,
+            r: 0x24,
+            g: 0x47,
+            b: 0xF5,
         };
-        assert_eq!(c.to_string(), "#3157D5");
+        assert_eq!(c.to_string(), "#2447F5");
     }
 
     // -- Contrast --
@@ -786,7 +786,7 @@ mod tests {
         let errs = s.validate();
         assert!(errs.is_empty(), "default settings must validate: {errs:?}");
 
-        // When applied to Light theme, royal-blue accent (#3157D5) and dark text (#171A23)
+        // When applied to Light theme, royal-blue accent (#2447F5) and dark text (#171A23)
         // both meet the contrast requirements on #F7F8FC.
         let light_surf = HexColor::parse(LIGHT_SURFACE_HEX).unwrap();
         assert!(s.accent_color.contrast_ratio(&light_surf) >= MIN_CONTRAST_LARGE);
@@ -1102,9 +1102,9 @@ concurrency = 2
         let s = Settings {
             theme: ThemeMode::Light,
             accent_color: HexColor {
-                r: 0x31,
-                g: 0x57,
-                b: 0xD5,
+                r: 0x24,
+                g: 0x47,
+                b: 0xF5,
             },
             text_color: HexColor {
                 r: 0x17,

@@ -474,6 +474,7 @@ fn create_window(app: &AppHandle) -> Result<(), String> {
         .decorations(false)
         .transparent(true)
         .resizable(true)
+        .minimizable(false)
         .always_on_top(true)
         .skip_taskbar(true)
         .visible_on_all_workspaces(true)

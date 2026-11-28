@@ -149,7 +149,7 @@
 :root {
   --glass-font: var(--font-body);
   --glass-ink: #0f1530;
-  --glass-accent: #3157d5;
+  --glass-accent: #2447f5;
 
   /* Bar: spring and behaviour */
   --seg-response: 0.28;
@@ -213,7 +213,7 @@
   --wl-width: 400px;
   --wl-height: 480px;
   --wl-center-y: 225px;
-  --wl-max-size: 440;
+  --wl-max-size: 400;
   --wl-bar-gap: 15px;
   --wl-caption-gap: 12px;
   --wl-caption-font: 600 15px/20px var(--font-body);
@@ -339,7 +339,7 @@
  * Light values here; dark overrides in the [data-theme="dark"] block below.
  */
 :root {
-  --btn-accent: #3157d5;
+  --btn-accent: #2447f5;
   --btn-row-gap: 18px 22px;
 
   /* Primary button (.nbtn) */

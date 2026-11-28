@@ -180,6 +180,7 @@ const Card = memo(function Card(props: CardProps) {
         )}
       </div>
       <span className="po-page-number" aria-hidden="true">{index + 1}</span>
+      <span className="po-caption">{source} · source {page.source_page} · {page.rotation}°</span>
     </li>
   );
 }, sameCard);

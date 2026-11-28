@@ -236,6 +236,7 @@ function ShelfApp() {
         <TitleBar
           title={<h1>{count === 0 ? "Shelf" : `Shelf (${count})`}</h1>}
           maximizable={false}
+          minimizable={false}
           actions={
             <div className="shelf-tools" role="group" aria-label="Shelf actions">
               {payload?.pin_available && (

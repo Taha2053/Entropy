@@ -1,6 +1,8 @@
-import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { ArrowLeftRight, Wrench, Zap } from "lucide-react";
 import type { WheelCategory } from "@/lib/wheelTypes";
+import type { Settings } from "@/lib/types";
+import { MODIFIER_LABEL } from "@/lib/format";
 import { hubIconFor, iconFor } from "@/lib/icons-map";
 import { GlassWheel, wheelMetrics, type WheelItem } from "@/components/glass/GlassWheel";
 import { Seg, type SegTab } from "@/components/glass/Seg";
@@ -85,12 +87,18 @@ export function WheelFace({ unit, items, tabs, category, selected, name, sizeTex
 }
 
 /** The production wheel face with local sample data. No native session or IPC. */
-export function WheelPreview({ size, opacity = 1, category = "Conversion", interactive = true }: {
+export function WheelPreview({ size, opacity = 1, category = "Conversion", interactive = true, settings }: {
   size?: number;
   opacity?: number;
   category?: WheelCategory;
   interactive?: boolean;
+  settings?: Settings;
 }) {
+  const tabs = useMemo(() => settings
+    ? WHEEL_CATEGORIES.filter(({ enabled }) => settings[enabled]).map(({ id, label, icon, modifier }) => ({
+        id, label, icon, badge: MODIFIER_LABEL[settings[modifier]],
+      }))
+    : WHEEL_CATEGORIES, [settings]);
   const viewport = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const [choice, setChoice] = useState<{ source: WheelCategory; category: WheelCategory; selected: number }>();
@@ -107,7 +115,7 @@ export function WheelPreview({ size, opacity = 1, category = "Conversion", inter
   return (
     <div ref={viewport} className="wl-preview" style={{ "--wl-unit": unit, opacity } as CSSProperties}>
       {width > 0 && (
-        <WheelFace unit={unit} category={current} items={SAMPLES[current]} tabs={WHEEL_CATEGORIES}
+        <WheelFace unit={unit} category={current} items={SAMPLES[current]} tabs={tabs}
           selected={selected} name="photo.png" sizeText="2.4 MB" label="Wheel preview actions"
           onCategory={interactive ? (next) => setChoice({ source: category, category: next, selected: 0 }) : undefined}
           onSelect={interactive ? (index) => setChoice({ source: category, category: current, selected: index }) : undefined} />

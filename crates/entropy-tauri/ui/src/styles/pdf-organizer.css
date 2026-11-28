@@ -104,6 +104,15 @@
   text-align: center;
 }
 
+.po-caption {
+  max-inline-size: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-2);
+  font: var(--tech-weight) var(--tech-size)/var(--hint-leading) var(--font-mono);
+}
+
 .po-page-number {
   display: grid;
   place-items: center;

@@ -159,7 +159,7 @@ kbd {
   gap: var(--sidebar-item-gap);
   padding-inline: var(--sp-3);
   block-size: var(--sidebar-item-height);
-  border-radius: var(--pill-radius);
+  border-radius: var(--sidebar-item-radius);
   text-align: start;
   font-size: var(--label-size);
   font-weight: var(--weight-medium);
@@ -170,7 +170,7 @@ kbd {
   block-size: var(--icon-md);
 }
 .main-nav-item:hover { background: var(--track); }
-.main-nav-item[aria-current="page"] { background: var(--accent); color: var(--white); }
+.main-nav-item[aria-current="page"] { background: var(--accent); color: var(--on-accent); }
 .main-scroll { padding: var(--content-padding-top) var(--content-padding-x) var(--sp-8); }
 .main-form, .main-preview-layout, .main-reset-error {
   min-inline-size: 0;

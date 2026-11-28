@@ -10,7 +10,7 @@ import { ActionVisibility } from "./ActionVisibility";
 import { DesktopDiagnostics } from "./DesktopDiagnostics";
 
 export const PAGE_FIELDS = {
-  general: ["autostart_enabled", "select_hold_enabled", "drag_trigger_enabled", "triggers_paused"],
+  general: ["autostart_enabled", "select_hold_enabled", "drag_trigger_enabled"],
   appearance: ["theme", "accent_color", "text_color", "heading_font", "body_font"],
   wheel: ["wheel_size", "wheel_opacity", "hold_delay_ms", "drag_distance_threshold_px", "drag_hover_delay_ms", "animations_enabled", "conversion_enabled", "tools_enabled", "actions_enabled", "hidden_wheel_actions"],
   shortcuts: ["conversion_modifier", "tools_modifier", "actions_modifier", "shortcuts"],
@@ -88,7 +88,7 @@ function WithPreview({ settings, children }: { settings: Settings; children: Rea
   return <div className="main-preview-layout">
     <div className="main-form">{children}</div>
     <aside className="main-wheel-preview" aria-label="Interactive wheel preview">
-      <WheelPreview size={settings.wheel_size} opacity={settings.wheel_opacity} />
+      <WheelPreview size={settings.wheel_size} opacity={settings.wheel_opacity} settings={settings} />
     </aside>
   </div>;
 }
