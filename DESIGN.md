@@ -8,7 +8,7 @@ All values live in `crates/entropy-tauri/ui/src/styles/tokens.css`. Components r
 
 | Mockup | Entropy |
 |---|---|
-| SF Pro Display/Text | **Inter** 400/500/600/700, bundled woff2. DM Mono 400/500 for technical values only (sizes, paths, key badges, hex). |
+| SF Pro Display/Text | **Inter Variable** (one bundled woff2, weights 100–900; 650 used for page titles). DM Mono 400/500 for technical values only (sizes, paths, key badges, hex). |
 | Traffic lights, macOS menu bar | Frameless window (`decorations: false`), custom title bar, neutral controls (minimize, maximize/restore, close) on the **right** on Linux and Windows. |
 | ⌘ ⌥ ⌃ ⇧ glyphs | Text key badges: `Ctrl`, `Alt`, `Shift`, `Super`. |
 | Back/forward arrows, layers/info icons in toolbar | Toolbar = page icon + page title, plus page actions only (Reset on settings pages, Clear/Cancel all/Refresh on Jobs). |
@@ -21,8 +21,9 @@ All values live in `crates/entropy-tauri/ui/src/styles/tokens.css`. Components r
 
 Windows are one rounded slab: sidebar on the left, content on the right, separated by a 1px hairline. The mockups' frosted look is:
 
-- **Linux:** a static pre-composed gradient plus a subtle noise texture (data-URI SVG `feTurbulence`, opacity ≈ 0.035, painted once). No backdrop blur.
-- **Windows:** real Mica (Windows 11) or Acrylic (Windows 10) through `window-vibrancy`; the CSS base then becomes translucent (`html[data-material="mica"]`).
+- **Linux:** transparent frameless window; the UI draws the slab with 12 px corners and a soft static CSS drop shadow inside a transparent ~14 px margin (margin, radius and shadow drop to 0 when maximized). Fill = static pre-composed gradient plus subtle noise (data-URI SVG `feTurbulence`, opacity ≈ 0.035, painted once). No backdrop blur.
+- **Windows 11:** real Mica through `window-vibrancy`; the CSS base becomes translucent (`html[data-material="mica"]`); native shadow and system rounding, no CSS margin.
+- **Windows 10:** no material; the same static gradient + noise as Linux, native shadow. No Acrylic.
 
 ### Light ("pearl")
 
@@ -117,8 +118,8 @@ Inter everywhere ("sans"). The heading/body font settings still switch families:
 | Element | Value |
 |---|---|
 | Window radius (Linux, frameless) | 12 (Windows: system-rounded) |
-| Title bar height | 48; drag region = whole bar minus controls |
-| Window control buttons | 32×28, radius 6, icon 14, hover `--track`, close hover `--error` bg + white icon |
+| Title bar height | 48; drag region = whole bar minus controls; double-click toggles maximize |
+| Window control buttons | 32×28, radius 6, icon 14, hover `--track`, close hover `--error` bg + white icon; on Windows 11 the maximize button reports its rect so hovering it opens Snap Layouts |
 | Sidebar width | 208; padding 12; item height 34, radius 8, icon 18, gap 10 |
 | Content padding | 24 horizontal, 20 top; max content width 640 for settings |
 | Group | radius 12, padding 0 14, gap between groups 20 |
@@ -195,9 +196,13 @@ Settings pages that host a live wheel preview (Wheel, Appearance) use two column
 
 **Shelf**: floating glass panel, toolbar icons (Pin, PanelRight, Trash2) at top, rows/tiles of thumbnails with remove X; confirmation popover for Clear (27).
 
+**Empty states** (Jobs, Shelf): centred Lucide icon 32 in `--ink-3`, title 14/600, one-line hint 12 `--ink-2`, no illustration.
+
+**Chrome behaviour** (all windows): thin overlay scrollbars (8 px, transparent track, `--scroll-thumb` light/dark, radius 4); no default webview context menu (allowed only in text inputs); UI labels are not selectable (inputs, paths and error text are); arrow cursor on every control, text cursor only in text fields.
+
 ## Wheel window
 
-Logical px at the default size setting (320 → 300 px diameter); everything scales by `size / 320 × 300 / 300`, i.e. `unit = size × 300 / (320 × 300)`. Respect OS scaling (`scale_factor`).
+The Size setting **is** the wheel diameter in logical px: default 300, range 240–400. The layout below is drawn at 300; everything (hub, ring radii, gaps, pop, icons, labels, bar, caption, chip) scales by `unit = size / 300`, multiplied by the OS scale factor for physical pixels.
 
 | Part | Value |
 |---|---|
@@ -205,7 +210,7 @@ Logical px at the default size setting (320 → 300 px diameter); everything sca
 | Hub | 108 diameter glass disc with ring; thumbnail 64 radius 14 (32–34), name · size line 11/500 below |
 | Wedge ring | inner radius 60, outer 150; gap 3.5 between wedges (parallel-sided), corner fillets 10 outer / 6 inner |
 | Wedge idle | frosted: vertical gradient white 78%→58% (light) / `rgba(120,135,190,.30)`→`.18` (dark), 1px inner highlight, outer hairline |
-| Wedge hover | accent fill (radial: accent-hover at outer edge → accent), white icon + label, glow `--accent-glow` blur 18 (pre-rendered filter, painted once per selection change), pops 7 px outward along its bisector with the wheel spring |
+| Wedge hover | accent fill (radial: accent-hover at outer edge → accent), white icon + label, glow = a radial-gradient layer (accent-glow → transparent) behind the wedge, painted once, moved and faded with transform/opacity only — **no blur filters anywhere in the wheel window**; the wedge pops 7 px outward along its bisector with the wheel spring |
 | Wedge content | Lucide icon 22 (1.5 stroke) above label 13/600; two-line wrap for long labels ("Add to / Shelf") |
 | Bar | ≈340×40 pill, 15 above the wheel; per tab: icon 16 + label 13/500 + key badge (11 mono, 18 tall); selector = white raised thumb (light) / light glass (dark) with accent text, slides with spring |
 | Action label | 15/600 below the wheel, 12 gap, leading action icon optional |

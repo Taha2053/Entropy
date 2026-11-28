@@ -16,6 +16,10 @@ use thiserror::Error;
 
 use crate::capabilities::HiddenWheelAction;
 
+const MIN_WHEEL_SIZE: u32 = 240;
+pub const DEFAULT_WHEEL_SIZE: u32 = 300;
+const MAX_WHEEL_SIZE: u32 = 400;
+
 // ---------------------------------------------------------------------------
 // Domain enums
 // ---------------------------------------------------------------------------
@@ -190,7 +194,7 @@ pub struct Settings {
     pub conversion_modifier: ModifierKey,
     pub tools_modifier: ModifierKey,
     pub actions_modifier: ModifierKey,
-    /// Wheel diameter in logical pixels (240–440).
+    /// Wheel diameter in logical pixels (240–400).
     pub wheel_size: u32,
     /// Composite wheel opacity (0.65–1.0).
     pub wheel_opacity: f64,
@@ -259,7 +263,7 @@ impl Default for Settings {
             conversion_modifier: ModifierKey::Shift,
             tools_modifier: ModifierKey::Control,
             actions_modifier: ModifierKey::Alt,
-            wheel_size: 320,
+            wheel_size: DEFAULT_WHEEL_SIZE,
             wheel_opacity: 0.96,
             hold_delay_ms: 350,
             sticky_keys_mode: false,
@@ -431,7 +435,10 @@ impl fmt::Display for ValidationError {
                 write!(f, "conversion, tools, and actions modifiers must be unique")
             }
             Self::WheelSizeOutOfRange { value } => {
-                write!(f, "wheel size {value} is outside 240–440 logical pixels")
+                write!(
+                    f,
+                    "wheel size {value} is outside {MIN_WHEEL_SIZE}–{MAX_WHEEL_SIZE} logical pixels"
+                )
             }
             Self::WheelOpacityOutOfRange { value } => {
                 write!(f, "wheel opacity {value} is outside 0.65–1.0")
@@ -527,7 +534,7 @@ impl Settings {
         {
             errs.push(ValidationError::DuplicateWheelModifier);
         }
-        if !(240..=440).contains(&self.wheel_size) {
+        if !(MIN_WHEEL_SIZE..=MAX_WHEEL_SIZE).contains(&self.wheel_size) {
             errs.push(ValidationError::WheelSizeOutOfRange {
                 value: self.wheel_size,
             });
@@ -611,12 +618,14 @@ impl ConfigStore {
     }
 
     /// Load settings from disk. Returns defaults on missing file, typed parse
-    /// errors on malformed TOML. Does **not** validate; call
-    /// [`Settings::validate`] separately.
+    /// errors on malformed TOML. Normalizes the wheel diameter to the current
+    /// range; call [`Settings::validate`] separately for validation.
     pub fn load(&self) -> Result<Settings, ConfigError> {
         match std::fs::read_to_string(&self.path) {
             Ok(contents) => {
-                let settings: Settings = toml::from_str(&contents)?;
+                let mut settings: Settings = toml::from_str(&contents)?;
+                // Older versions let the user save diameters up to 440.
+                settings.wheel_size = settings.wheel_size.clamp(MIN_WHEEL_SIZE, MAX_WHEEL_SIZE);
                 Ok(settings)
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
@@ -1249,6 +1258,7 @@ concurrency = 2
         assert_eq!(loaded.conversion_modifier, ModifierKey::Shift);
         assert_eq!(loaded.tools_modifier, ModifierKey::Control);
         assert_eq!(loaded.actions_modifier, ModifierKey::Alt);
+        assert_eq!(loaded.wheel_size, 300);
         let explicit: Settings = toml::from_str("wheel_size = 280\n").expect("saved size");
         assert_eq!(explicit.wheel_size, 280, "explicit preference is preserved");
         assert!((loaded.wheel_opacity - 0.96).abs() < f64::EPSILON);
@@ -1266,7 +1276,7 @@ concurrency = 2
             conversion_modifier: ModifierKey::Alt,
             tools_modifier: ModifierKey::Shift,
             actions_modifier: ModifierKey::Control,
-            wheel_size: 420,
+            wheel_size: 400,
             wheel_opacity: 0.8,
             hold_delay_ms: 700,
             sticky_keys_mode: true,
@@ -1282,6 +1292,31 @@ concurrency = 2
         assert_eq!(decoded, settings);
         assert!(decoded.validate().is_empty());
     }
+
+    #[test]
+    fn wheel_size_is_clamped_only_for_disk_loads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ConfigStore::at(dir.path().join("settings.toml"));
+        for (saved, expected) in [(239, 240), (240, 240), (320, 320), (400, 400), (440, 400)] {
+            let contents = format!("wheel_size = {saved}\n");
+            std::fs::write(store.path(), &contents).expect("write saved wheel size");
+            let loaded = store.load().expect("load saved wheel size");
+            assert_eq!(loaded.wheel_size, expected);
+            assert!(loaded.validate().is_empty());
+            assert_eq!(std::fs::read_to_string(store.path()).unwrap(), contents);
+        }
+
+        let edited = Settings {
+            wheel_size: 401,
+            ..Settings::default()
+        };
+        assert!(matches!(
+            store.save(&edited),
+            Err(ConfigError::Validation { errors })
+                if errors == [ValidationError::WheelSizeOutOfRange { value: 401 }]
+        ));
+    }
+
     #[test]
     fn desktop_triggers_backward_compatibility_and_round_trip() {
         let legacy = "theme = \"dark\"\nconcurrency = 8\n";

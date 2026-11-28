@@ -1595,6 +1595,7 @@ dependencies = [
  "window-vibrancy",
  "windows",
  "windows-core",
+ "windows-version",
  "x11rb",
 ]
 

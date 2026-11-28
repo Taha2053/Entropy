@@ -24,6 +24,12 @@ from x11_smoke import request_window_close
 from wheel_accessibility_smoke import action_points
 
 
+WHEEL_ANCHOR = (400, 300)
+WHEEL_BOX = (400, 480)  # Logical pixels at the default 300 px diameter and scale 1.
+WHEEL_CENTER = (200, 225)
+WEDGE_RADIUS = 105  # Midway between the 60 px inner and 150 px outer radii.
+TOP_WEDGE = (WHEEL_ANCHOR[0], WHEEL_ANCHOR[1] - WEDGE_RADIUS)
+
 ATSPI_PROBE_WALL_SECONDS = 5  # hard subprocess bound; the probe itself budgets 0.5 s and libAtspi calls 0.5 s each
 
 
@@ -145,7 +151,7 @@ def main() -> int:
             time.sleep(1)
             xdo("key", "Escape")
             xdo("key", "ctrl+a")
-            xdo("mousemove", "400", "300")
+            xdo("mousemove", *WHEEL_ANCHOR)
             time.sleep(0.25)
             xdo("windowfocus", "--sync", window)
             assert not xdo("search", "--onlyvisible", "--name", "^Entropy Wheel$"), "wheel was visible before a trigger"
@@ -155,15 +161,14 @@ def main() -> int:
             hold_to_mapped_ms = (time.monotonic() - started) * 1000
             precreated = [wheel]
             geometry = dict(line.split("=", 1) for line in xdo("getwindowgeometry", "--shell", wheel).splitlines() if "=" in line)
-            assert abs(int(geometry["X"]) + int(geometry["WIDTH"]) / 2 - 400) <= 2, geometry
-            # At the default size, the 400 × 480 logical box centres the ring at (200, 225).
-            assert (int(geometry["WIDTH"]), int(geometry["HEIGHT"])) == (400, 480), geometry
-            assert abs(int(geometry["Y"]) + 225 - 300) <= 2, geometry
+            assert (int(geometry["WIDTH"]), int(geometry["HEIGHT"])) == WHEEL_BOX, geometry
+            assert abs(int(geometry["X"]) + WHEEL_CENTER[0] - WHEEL_ANCHOR[0]) <= 2, geometry
+            assert abs(int(geometry["Y"]) + WHEEL_CENTER[1] - WHEEL_ANCHOR[1]) <= 2, geometry
             focused = xdo("getwindowfocus", "getwindowname")
             assert "Dolphin" in focused, f"wheel stole focus: {focused}"
             # Native slice zero is centred on twelve o'clock. This point is inside
             # it, outside the hub, for the PNG conversion wheel (at most ten wedges).
-            xdo("mousemove", "400", "195")
+            xdo("mousemove", *TOP_WEDGE)
             xdo("keyup", "Shift_L")
             output = wait_for(lambda: next(Path(temporary).glob("sample_converted_*"), None), "converted output", 30)
             wait_for(lambda: not xdo("search", "--onlyvisible", "--name", "^Entropy Wheel$"), "wheel hide", 5)
@@ -246,7 +251,7 @@ def main() -> int:
                 xdo("windowfocus", "--sync", window)
                 # Escape also clears Dolphin's selection; start each case selected.
                 xdo("key", "ctrl+a")
-                xdo("mousemove", "400", "300")
+                xdo("mousemove", *WHEEL_ANCHOR)
                 xdo("keydown", "Shift_L")
                 if cancellation == "short tap":
                     time.sleep(0.04)
@@ -257,10 +262,19 @@ def main() -> int:
                     ).splitlines()
                     assert reopened == precreated, "wheel surface was recreated"
                     if cancellation == "rapid motion to center":
-                        for x, y in ((400, 195), (505, 300), (400, 405), (295, 300), (50, 50), (400, 300)):
+                        ax, ay = WHEEL_ANCHOR
+                        points = (
+                            TOP_WEDGE,
+                            (ax + WEDGE_RADIUS, ay),
+                            (ax, ay + WEDGE_RADIUS),
+                            (ax - WEDGE_RADIUS, ay),
+                            (50, 50),
+                            WHEEL_ANCHOR,
+                        )
+                        for x, y in points:
                             xdo("mousemove", str(x), str(y))
                     if cancellation == "multiple modifiers":
-                        xdo("mousemove", "400", "195")
+                        xdo("mousemove", *TOP_WEDGE)
                         xdo("keydown", "Control_L")
                         wait_for(
                             lambda: not xdo("search", "--onlyvisible", "--name", "^Entropy Wheel$"),
@@ -268,12 +282,12 @@ def main() -> int:
                         )
                         xdo("keyup", "Control_L")
                     if cancellation == "Escape":
-                        xdo("mousemove", "400", "195")
+                        xdo("mousemove", *TOP_WEDGE)
                         xdo("keydown", "Escape")
                         time.sleep(0.08)
                         xdo("keyup", "Escape")
                     if cancellation == "window close":
-                        xdo("mousemove", "400", "195")
+                        xdo("mousemove", *TOP_WEDGE)
                         request_window_close(wheel)
                         wait_for(
                             lambda: not xdo("search", "--onlyvisible", "--name", "^Entropy Wheel$"),
@@ -347,7 +361,7 @@ def main() -> int:
                     xdo("windowactivate", "--sync", window)
                     xdo("key", "Escape")
                     xdo("key", "ctrl+a")
-                    xdo("mousemove", "400", "300")
+                    xdo("mousemove", *WHEEL_ANCHOR)
                     xdo("keydown", "Alt_L")
                     shown = wait_for(
                         lambda: xdo("search", "--onlyvisible", "--name", "^Entropy Wheel$"),

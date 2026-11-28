@@ -31,9 +31,9 @@ use crate::state::AppState;
 const DESIGN_WIDTH: f64 = 400.0;
 const DESIGN_HEIGHT: f64 = 480.0;
 const DESIGN_CENTER: (f64, f64) = (200.0, 225.0);
-const DESIGN_WHEEL_DIAMETER: f64 = 300.0;
+const DESIGN_WHEEL_DIAMETER: f64 = entropy_core::config::DEFAULT_WHEEL_SIZE as f64;
 /// The ring starts here; the entire interior cancels.
-const DESIGN_HUB_RADIUS: f64 = 60.0;
+const DESIGN_INNER_RADIUS: f64 = 60.0;
 /// Outer rim plus the selected slice's radial pop.
 const DESIGN_HIT_RADIUS: f64 = DESIGN_WHEEL_DIAMETER / 2.0 + 7.0;
 /// Longest decoded edge for the 64-unit hub thumbnail.
@@ -41,7 +41,7 @@ const THUMBNAIL_EDGE: u32 = 256;
 
 /// Window pixels per design unit for a wheel size setting.
 fn layout_unit(size: u32) -> f64 {
-    f64::from(size) / 320.0
+    f64::from(size) / DESIGN_WHEEL_DIAMETER
 }
 
 /// Logical window size for a wheel size setting.
@@ -253,7 +253,7 @@ impl Default for WheelState {
             pointer: (0, 0),
             anchor: (0, 0),
             origin: (0, 0),
-            size: 320,
+            size: entropy_core::config::DEFAULT_WHEEL_SIZE,
             opacity: 0.96,
             shown: false,
             frontend_ready: false,
@@ -359,7 +359,7 @@ impl WheelState {
         hit_test(
             (dx * cos - dy * sin, dx * sin + dy * cos),
             DESIGN_HIT_RADIUS * unit,
-            DESIGN_HUB_RADIUS * unit,
+            DESIGN_INNER_RADIUS * unit,
             self.entries.len(),
         )
     }
@@ -1295,21 +1295,24 @@ mod tests {
 
     #[test]
     fn release_hit_testing_follows_cursor_centered_placement() {
-        for (scale, physical_size) in [
-            (1.0, (400, 480)),
-            (1.25, (500, 600)),
-            (1.5, (600, 720)),
-            (1.75, (700, 840)),
-            (2.0, (800, 960)),
+        for (scale, physical_size, physical_diameter) in [
+            (1.0, (400, 480), 300.0),
+            (1.25, (500, 600), 375.0),
+            (1.5, (600, 720), 450.0),
+            (1.75, (700, 840), 525.0),
+            (2.0, (800, 960), 600.0),
         ] {
             for anchor in [(840, 620), (-420, 380)] {
                 let mut state = WheelState {
                     entries: vec![WheelEntry::MoreActions; 4],
-                    size: 320,
                     ..WheelState::default()
                 };
                 let geometry = state.place_at(anchor.0, anchor.1, scale);
                 assert_eq!((geometry.2, geometry.3), physical_size);
+                assert_eq!(
+                    DESIGN_WHEEL_DIAMETER * layout_unit(state.size) * scale,
+                    physical_diameter
+                );
                 assert_eq!(state.zone_at(anchor.0, anchor.1, scale), HitZone::Center);
                 // Straight up is the middle of slice 0; the hub cancels.
                 assert_eq!(
@@ -1330,8 +1333,9 @@ mod tests {
 
     #[test]
     fn wheel_layout_scales_with_size_and_includes_the_selected_pop() {
-        for (size, width, height) in [(240, 300, 360), (320, 400, 480), (440, 550, 660)] {
+        for (size, width, height) in [(240, 320, 384), (300, 400, 480), (400, 534, 640)] {
             let unit = layout_unit(size);
+            assert!((DESIGN_WHEEL_DIAMETER * unit - f64::from(size)).abs() < f64::EPSILON);
             assert_eq!(window_size(size), (width, height));
             let state = WheelState {
                 entries: vec![WheelEntry::MoreActions; 8],
@@ -1359,7 +1363,6 @@ mod tests {
             description: "Compress",
         };
         let mut state = WheelState {
-            size: 320,
             kind: SessionKind::Standalone(StandaloneToken::generate()),
             paths_ready: true,
             shown: true,
@@ -1384,13 +1387,13 @@ mod tests {
         let mut state = standalone_state(4);
         // Slice `index` is the quarter centred on twelve o'clock plus `index`
         // quarters, clockwise, around the design centre.
-        let unit = layout_unit(320);
+        let unit = layout_unit(state.size);
         let center = (DESIGN_CENTER.0 * unit, DESIGN_CENTER.1 * unit);
         let in_wedge = |index: usize| {
             let angle = index as f64 * std::f64::consts::FRAC_PI_2;
             (
-                center.0 + 105.0 * angle.sin(),
-                center.1 - 105.0 * angle.cos(),
+                center.0 + 105.0 * unit * angle.sin(),
+                center.1 - 105.0 * unit * angle.cos(),
             )
         };
         let (x, y) = in_wedge(2);

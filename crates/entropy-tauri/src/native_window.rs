@@ -11,11 +11,13 @@
 use tauri::Manager;
 use tauri::WebviewWindow;
 
+#[cfg(windows)]
+#[path = "snap_layout.rs"]
+mod snap_layout;
+
 enum Material {
     #[cfg(windows)]
     Mica,
-    #[cfg(windows)]
-    Acrylic,
     None,
 }
 
@@ -23,8 +25,6 @@ enum Material {
 fn apply_material(window: &WebviewWindow) -> Material {
     if window_vibrancy::apply_mica(window, None).is_ok() {
         Material::Mica
-    } else if window_vibrancy::apply_acrylic(window, Some((18, 18, 18, 125))).is_ok() {
-        Material::Acrylic
     } else {
         Material::None
     }
@@ -54,9 +54,27 @@ pub(crate) fn window_material(window: WebviewWindow) -> &'static str {
     match material {
         #[cfg(windows)]
         Material::Mica => "mica",
-        #[cfg(windows)]
-        Material::Acrylic => "acrylic",
         Material::None => "none",
+    }
+}
+
+/// Report the custom maximize button's logical rectangle within its webview.
+#[tauri::command]
+pub(crate) fn titlebar_maximize_rect(
+    window: WebviewWindow,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        snap_layout::set_rect(window, [x, y, width, height])
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, x, y, width, height);
+        Ok(())
     }
 }
 

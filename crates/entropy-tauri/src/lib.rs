@@ -103,6 +103,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             startup::requested_main_section,
             native_window::window_material,
+            native_window::titlebar_maximize_rect,
             wheel::wheel_standalone_input,
             floating_shelf::shelf_state,
             floating_shelf::shelf_rendered,
