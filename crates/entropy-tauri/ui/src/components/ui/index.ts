@@ -8,3 +8,4 @@ export * from "./Slider";
 export * from "./TitleBar";
 export * from "./Tooltip";
 export { Input } from "./input";
+export { WindowFrame } from "./WindowFrame";

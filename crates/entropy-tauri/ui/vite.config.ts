@@ -3,7 +3,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { resolve } from "node:path";
 
-export default defineConfig({
+export default defineConfig(({ command, mode }) => ({
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: { "@": resolve(__dirname, "src") },
@@ -19,6 +19,7 @@ export default defineConfig({
         "image-editor": resolve(__dirname, "image-editor.html"),
         "pdf-organizer": resolve(__dirname, "pdf-organizer.html"),
         shelf: resolve(__dirname, "shelf.html"),
+        ...(command === "serve" || mode === "development" ? { demo: resolve(__dirname, "demo.html") } : {}),
       },
     },
   },
@@ -30,4 +31,4 @@ export default defineConfig({
       allow: [resolve(__dirname, "../../..")],
     },
   },
-});
+}));

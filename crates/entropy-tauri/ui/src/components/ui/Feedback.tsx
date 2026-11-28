@@ -18,7 +18,7 @@ const chips = {
 } as const;
 export function StatusChip({ status, children }: { status: ChipStatus; children?: ReactNode }) {
   const [Icon, label] = chips[status];
-  return <span className="ctl-status" data-status={status}><Icon strokeWidth={1.5} aria-hidden="true" />{children ?? label}</span>;
+  return <span className="ctl-status" data-status={status}><Icon strokeWidth={1.5} aria-hidden="true" /><span className="ctl-ellipsis">{children ?? label}</span></span>;
 }
 
 const toastIcons = { info: Info, success: CircleCheck, error: CircleAlert, progress: LoaderCircle };
@@ -37,7 +37,7 @@ export function Toast({ variant = "info", title, body, progress, onClose }: Toas
     <div className="ctl-toast-details">
       <div role={variant === "error" ? "alert" : "status"}>
         <div className="ctl-overlay-title">{title}</div>
-        {body != null && <div className="ctl-overlay-body">{body}</div>}
+        {body != null && <div className={cn("ctl-overlay-body", variant === "error" && "selectable")}>{body}</div>}
       </div>
       {variant === "progress" && <div className="ctl-toast-progress"><ProgressBar value={progress} />
         {progress !== undefined && <span>{Math.round(clamp(progress, 0, 1) * 100)}%</span>}
