@@ -18,9 +18,7 @@ use entropy_core::capabilities::{
 };
 use entropy_core::config::{ModifierKey, Settings};
 use entropy_core::detection::DetectedFile;
-use entropy_core::wheel::{
-    HitZone, MAX_WEDGES, dead_zone_for, format_file_size, hit_test, outer_radius_for,
-};
+use entropy_core::wheel::{HitZone, MAX_WEDGES, format_file_size, hit_test};
 use entropy_desktop::desktop_trigger::state_machine::Point;
 use entropy_desktop::desktop_trigger::trigger::{overlay_physical_geometry, root_to_widget_local};
 use serde::{Deserialize, Serialize};
@@ -28,10 +26,35 @@ use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, Webvie
 
 use crate::state::AppState;
 
-/// Logical padding above the wheel circle for the category pills.
-pub const WHEEL_TOP_PADDING: f64 = 62.0;
-/// Extra vertical space in the window for the top pills and bottom hub badge.
-pub const WHEEL_EXTRA_HEIGHT: f64 = 96.0;
+/// Wheel window layout in design units (`design-refrence/wheel-*.png`, a
+/// 608-unit wheel). Mirrored by the `--wl-*` and `--wheel-*` tokens in
+/// `ui/src/styles/tokens.css`; the renderer scales its design box by `unit`.
+const DESIGN_WIDTH: f64 = 700.0;
+const DESIGN_HEIGHT: f64 = 840.0;
+const DESIGN_CENTER: (f64, f64) = (350.0, 410.0);
+const DESIGN_WHEEL_DIAMETER: f64 = 608.0;
+/// The hub is the cancel zone.
+const DESIGN_HUB_RADIUS: f64 = 138.0;
+/// Outer rim plus the selected slice's lift.
+const DESIGN_HIT_RADIUS: f64 = 314.0;
+/// The default size setting (320) draws a 340 px wheel.
+const WHEEL_DIAMETER_PER_SIZE: f64 = 340.0 / 320.0;
+/// Longest edge of the hub preview, in pixels (the hub frame is 137 units).
+const THUMBNAIL_EDGE: u32 = 320;
+
+/// Window pixels per design unit for a wheel size setting.
+fn layout_unit(size: u32) -> f64 {
+    f64::from(size) * WHEEL_DIAMETER_PER_SIZE / DESIGN_WHEEL_DIAMETER
+}
+
+/// Logical window size for a wheel size setting.
+fn window_size(size: u32) -> (u32, u32) {
+    let unit = layout_unit(size);
+    (
+        (DESIGN_WIDTH * unit).ceil() as u32,
+        (DESIGN_HEIGHT * unit).ceil() as u32,
+    )
+}
 
 /// One displayed wedge: a real capability or the overflow affordance.
 #[derive(Clone)]
@@ -303,14 +326,15 @@ impl WheelState {
 
     /// Keep native placement and release hit-testing in the same coordinate space.
     fn place_at(&mut self, root_x: i32, root_y: i32, scale: f64) -> (i32, i32, u32, u32) {
-        let width = i32::try_from(self.size).unwrap_or(320);
+        let unit = layout_unit(self.size);
+        let (width, height) = window_size(self.size);
         let geometry = overlay_physical_geometry(
             Point::new(root_x, root_y),
-            (width, width + WHEEL_EXTRA_HEIGHT as i32),
             (
-                f64::from(width) / 2.0,
-                WHEEL_TOP_PADDING + f64::from(width) / 2.0,
+                i32::try_from(width).unwrap_or(i32::MAX),
+                i32::try_from(height).unwrap_or(i32::MAX),
             ),
+            (DESIGN_CENTER.0 * unit, DESIGN_CENTER.1 * unit),
             scale,
         );
         self.origin = (geometry.0, geometry.1);
@@ -324,18 +348,21 @@ impl WheelState {
     }
 
     /// Wedge under a wheel-window logical point (CSS pixels from its top-left).
+    ///
+    /// Slice 0 is drawn centred on twelve o'clock; the shared hit-test starts
+    /// wedge 0 there, so the point is turned clockwise by half a slice first.
     fn zone_at_local(&self, x: f64, y: f64) -> HitZone {
         if self.entries.is_empty() {
             return HitZone::Outside;
         }
-        let size = f64::from(self.size);
-        let outer = outer_radius_for(size);
-        let dead = dead_zone_for(outer);
-        let center = (size / 2.0, WHEEL_TOP_PADDING + size / 2.0);
+        let unit = layout_unit(self.size);
+        let (dx, dy) = (x - DESIGN_CENTER.0 * unit, y - DESIGN_CENTER.1 * unit);
+        let half = std::f64::consts::PI / self.entries.len() as f64;
+        let (sin, cos) = half.sin_cos();
         hit_test(
-            (x - center.0, y - center.1),
-            outer,
-            dead,
+            (dx * cos - dy * sin, dx * sin + dy * cos),
+            DESIGN_HIT_RADIUS * unit,
+            DESIGN_HUB_RADIUS * unit,
             self.entries.len(),
         )
     }
@@ -462,6 +489,8 @@ pub struct WheelPayload {
     pub hub_title: String,
     pub hub_sub: Option<String>,
     pub size: u32,
+    /// Window pixels per design unit; the renderer scales its layout by it.
+    pub unit: f64,
     pub opacity: f64,
     pub animate: bool,
     pub drag: bool,
@@ -471,10 +500,10 @@ pub struct WheelPayload {
 
 /// Build the single wheel window at startup and keep it hidden.
 pub fn create_window(app: &tauri::AppHandle, settings: &Settings) -> tauri::Result<()> {
-    let size = settings.wheel_size;
+    let (width, height) = window_size(settings.wheel_size);
     let builder = WebviewWindowBuilder::new(app, "wheel", WebviewUrl::App("wheel.html".into()))
         .title("Entropy Wheel")
-        .inner_size(f64::from(size), f64::from(size) + WHEEL_EXTRA_HEIGHT)
+        .inner_size(f64::from(width), f64::from(height))
         .resizable(false)
         .decorations(false)
         .transparent(true)
@@ -609,7 +638,7 @@ fn payload_for(state: &WheelState, animate: bool, drag: bool) -> WheelPayload {
         .sum();
     let mut hub_sub = format_file_size(total);
     if state.paths.len() > 1 {
-        hub_sub = format!("{} · {hub_sub}", state.paths.len());
+        hub_sub = format!("{} files · {hub_sub}", state.paths.len());
     }
     WheelPayload {
         category: state.category,
@@ -618,6 +647,7 @@ fn payload_for(state: &WheelState, animate: bool, drag: bool) -> WheelPayload {
         hub_title,
         hub_sub: (!hub_sub.is_empty()).then_some(hub_sub),
         size: state.size,
+        unit: layout_unit(state.size),
         opacity: state.opacity,
         animate,
         drag,
@@ -1052,8 +1082,40 @@ pub fn cancel_pending_drag(app: &tauri::AppHandle) {
 
 /// Same place as the GTK overlay: physical size follows the display scale.
 pub fn configured_size(settings: &Settings) -> (u32, u32) {
-    let size = settings.wheel_size;
-    (size, size + WHEEL_EXTRA_HEIGHT as u32)
+    window_size(settings.wheel_size)
+}
+
+/// Preview of the current session's first file for the hub, in the shelf's
+/// `width: u32 LE, height: u32 LE, RGBA bytes` layout. The path comes from
+/// the native session, never from the renderer.
+#[tauri::command]
+pub async fn wheel_thumbnail(window: tauri::WebviewWindow) -> Result<tauri::ipc::Response, String> {
+    if window.label() != "wheel" {
+        return Err("Only the wheel window can request its preview".into());
+    }
+    // One decode at a time: a burst of wheel openings never queues large decodes.
+    static DECODING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let path = window
+        .state::<AppState>()
+        .wheel
+        .lock()
+        .expect("wheel lock")
+        .paths
+        .first()
+        .cloned()
+        .ok_or("No file on the wheel")?;
+    if DECODING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return Err("A preview is already being decoded".into());
+    }
+    let decoded = tauri::async_runtime::spawn_blocking(move || {
+        crate::floating_shelf::decode_thumbnail(&path, THUMBNAIL_EDGE)
+    })
+    .await;
+    DECODING.store(false, std::sync::atomic::Ordering::Release);
+    decoded
+        .map_err(|error| error.to_string())?
+        .map(tauri::ipc::Response::new)
+        .ok_or_else(|| "No preview for this file".into())
 }
 
 #[cfg(test)]
@@ -1095,15 +1157,17 @@ mod tests {
             };
             state.place_at(anchor.0, anchor.1, 1.0);
             for index in 0..count {
-                // SVG orientation is top + half a slice, matching the native
-                // clockwise interval rather than the website's centered interval.
-                let angle = -std::f64::consts::FRAC_PI_2
-                    + (index as f64 + 0.5) * std::f64::consts::TAU / count as f64;
-                let point = (
-                    anchor.0 + (80.0 * angle.cos()).round() as i32,
-                    anchor.1 + (80.0 * angle.sin()).round() as i32,
-                );
-                assert_eq!(state.zone_at(point.0, point.1, 1.0), HitZone::Wedge(index));
+                // Slice `index` is drawn centred on twelve o'clock plus `index`
+                // slices; its whole drawn span releases that wedge.
+                let slice = std::f64::consts::TAU / count as f64;
+                for offset in [-0.45, 0.0, 0.45] {
+                    let angle = -std::f64::consts::FRAC_PI_2 + (index as f64 + offset) * slice;
+                    let point = (
+                        anchor.0 + (150.0 * angle.cos()).round() as i32,
+                        anchor.1 + (150.0 * angle.sin()).round() as i32,
+                    );
+                    assert_eq!(state.zone_at(point.0, point.1, 1.0), HitZone::Wedge(index));
+                }
             }
         }
     }
@@ -1235,11 +1299,11 @@ mod tests {
     #[test]
     fn release_hit_testing_follows_cursor_centered_placement() {
         for (scale, physical_size) in [
-            (1.0, (320, 416)),
-            (1.25, (400, 520)),
-            (1.5, (480, 624)),
-            (1.75, (560, 728)),
-            (2.0, (640, 832)),
+            (1.0, (392, 470)),
+            (1.25, (490, 588)),
+            (1.5, (588, 705)),
+            (1.75, (686, 823)),
+            (2.0, (784, 940)),
         ] {
             for anchor in [(840, 620), (-420, 380)] {
                 let mut state = WheelState {
@@ -1250,16 +1314,17 @@ mod tests {
                 let geometry = state.place_at(anchor.0, anchor.1, scale);
                 assert_eq!((geometry.2, geometry.3), physical_size);
                 assert_eq!(state.zone_at(anchor.0, anchor.1, scale), HitZone::Center);
-                assert!(matches!(
-                    state.zone_at(
-                        anchor.0 + (70.0 * scale).round() as i32,
-                        anchor.1 - (70.0 * scale).round() as i32,
-                        scale,
-                    ),
-                    HitZone::Wedge(0)
-                ));
+                // Straight up is the middle of slice 0; the hub cancels.
                 assert_eq!(
-                    state.zone_at(anchor.0 + (200.0 * scale).round() as i32, anchor.1, scale),
+                    state.zone_at(anchor.0, anchor.1 - (150.0 * scale).round() as i32, scale),
+                    HitZone::Wedge(0)
+                );
+                assert_eq!(
+                    state.zone_at(anchor.0, anchor.1 - (60.0 * scale).round() as i32, scale),
+                    HitZone::Center
+                );
+                assert_eq!(
+                    state.zone_at(anchor.0 + (260.0 * scale).round() as i32, anchor.1, scale),
                     HitZone::Outside
                 );
             }
@@ -1298,12 +1363,16 @@ mod tests {
     fn standalone_pointer_selects_and_commits_by_wedge_and_cancels_outside() {
         let settings = Settings::default();
         let mut state = standalone_state(4);
-        // Wheel center is (size / 2, top padding + size / 2); wedge 0 is the
-        // clockwise quarter starting at twelve o'clock.
-        let center = (160.0, WHEEL_TOP_PADDING + 160.0);
+        // Slice `index` is the quarter centred on twelve o'clock plus `index`
+        // quarters, clockwise, around the design centre.
+        let unit = layout_unit(320);
+        let center = (DESIGN_CENTER.0 * unit, DESIGN_CENTER.1 * unit);
         let in_wedge = |index: usize| {
-            let angle = (index as f64 + 0.5) * std::f64::consts::FRAC_PI_2;
-            (center.0 + 80.0 * angle.sin(), center.1 - 80.0 * angle.cos())
+            let angle = index as f64 * std::f64::consts::FRAC_PI_2;
+            (
+                center.0 + 150.0 * angle.sin(),
+                center.1 - 150.0 * angle.cos(),
+            )
         };
         let (x, y) = in_wedge(2);
         assert_eq!(

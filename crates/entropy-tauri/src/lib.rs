@@ -122,6 +122,7 @@ pub fn run() {
             commands::hide_wheel,
             commands::change_wheel_category,
             wheel::wheel_ready,
+            wheel::wheel_thumbnail,
             metadata_editor::metadata_payload,
             metadata_editor::metadata_ready,
             metadata_editor::metadata_cancel,
