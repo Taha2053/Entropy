@@ -316,35 +316,138 @@
   --wheel-press-response: 0.12;
   --wheel-open-response: 0.18;
   --wheel-open-scale: 0.94;
-  /* Wheel: geometry (SVG units, viewBox -170 -170 340 340) */
-  --wheel-r-in: 58;
-  --wheel-r-out: 152;
-  --wheel-label-r: 109;
-  --wheel-hub-r: 50;
-  --wheel-lift: 3;
-  --wheel-press-lift: 2;
-  --wheel-inset: 4; /* radial inset of each slice */
-  --wheel-gap: 5; /* tangential gap, px of arc */
-  --wheel-round: 8; /* stroke width that rounds slice corners */
-  /* Wheel: colours */
-  --wheel-wedge-top: #9db8ff;
-  --wheel-wedge-bottom: #5f84ec;
-  --wheel-wedges-opacity: 0.8;
-  --wheel-hub-top: #8aa9fb;
-  --wheel-hub-bottom: #5a80e8;
-  --wheel-hub-opacity: 0.7;
-  --glow-color: #2447f5; /* royal blue (was #3674B5 steel blue in the spec) */
-  --wheel-light-r: 152;
-  --wheel-light-stops: "0.36 1, 0.47 0.92, 0.6 0.62, 0.76 0.26, 0.92 0";
-  --wheel-label: rgba(255, 255, 255, 0.92);
-  --wheel-label-on: #ffffff;
-  --wheel-label-font: 500 12.5px var(--glass-font); /* spec says 600; Instrument Sans ships 400/500 only here */
-  --wheel-icon-stroke: 2.2;
-  --wheel-icon-scale: 0.75;
-  --wheel-hub-title-font: 500 14px var(--glass-font); /* spec 600, see above */
-  --wheel-hub-sub-font: 500 11px var(--font-mono);
-  --wheel-hub-sub: rgba(255, 255, 255, 0.8);
+  --glow-color: #2447f5; /* royal blue; the saved accent replaces it at runtime */
   --wheel-focus: 2px solid var(--glass-accent);
+}
+
+/*
+ * Wheel window: design-refrence/wheel-{light,dark}.png. Values are mockup pixels
+ * (608-unit wheel); the whole window is scaled to the wheel size setting.
+ * Glass surfaces are 90% opaque. Numbers without units are read by JS.
+ */
+:root {
+  /* Layout, origin at the window's top-left; mirrored by WHEEL_DESIGN_* in src/wheel.rs */
+  --wl-width: 700px;
+  --wl-height: 840px;
+  --wl-center-y: 410px;
+  --wl-bar-top: 16px;
+  --wl-caption-y: 753px; /* centre line */
+
+  /* Wheel geometry (SVG units, centred viewBox 680 wide) */
+  --wheel-view: 680;
+  --wheel-r-in: 145;
+  --wheel-r-out: 304;
+  --wheel-hub-r: 138;
+  --wheel-gap: 3; /* half of the parallel gap between slices */
+  --wheel-corner: 14; /* slice corner radius */
+  --wheel-lift: 10; /* selected slice reaches past the rim */
+  --wheel-press-lift: 4;
+  --wheel-content-r: 215; /* icon + label stack centre */
+  --wheel-icon-dy: -25; /* icon centre above the stack centre */
+  --wheel-label-dy: 25; /* label centre below it */
+  --wheel-icon-size: 52;
+  --wheel-icon-stroke: 1.35; /* in the 24-unit icon grid */
+  --wheel-label-size: 21;
+  --wheel-label-line: 23;
+  --wheel-label-font: 500 21px var(--glass-font);
+  --wheel-rim-width: 1.5;
+
+  /* Glass surfaces (wedges, hub, bar, file pill) */
+  --wl-alpha: 0.9;
+  --wl-wedge-top: #eef1fe;
+  --wl-wedge-bottom: #e1e6fc;
+  --wl-rim: rgba(255, 255, 255, 0.95);
+  --wl-shadow-color: rgba(60, 80, 170, 0.16);
+  --wl-shadow-dy: 9;
+  --wl-shadow-blur: 12; /* SVG stdDeviation */
+  --wl-hub-top: #eef1fe;
+  --wl-hub-bottom: #e2e8fc;
+  --wl-hub-rim: #ffffff;
+  --wl-ink: #27345c;
+  --wl-icon: #4a5a85;
+  --wl-ink-soft: #4a5880;
+  --wl-ink-on: #ffffff;
+
+  /* Selected slice: the accent, lighter at the top-left, with a soft glow */
+  --wl-sel-top: color-mix(in oklab, var(--glow-color) 72%, white);
+  --wl-sel-bottom: var(--glow-color);
+  --wl-sel-rim: rgba(255, 255, 255, 0.4);
+  --wl-sel-glow: color-mix(in oklab, var(--glow-color) 55%, transparent);
+  --wl-sel-glow-blur: 14;
+
+  /* Hub content */
+  --wl-thumb-width: 137px;
+  --wl-thumb-height: 125px;
+  --wl-thumb-radius: 16px;
+  --wl-thumb-y: -13px; /* centre offset from the wheel centre */
+  --wl-thumb-shadow: 0 6px 16px rgba(30, 40, 90, 0.22);
+  --wl-hub-icon-size: 84px;
+  --wl-hub-text-y: 81px;
+  --wl-hub-text-max: 236px;
+  --wl-hub-font: 400 18px var(--glass-font);
+
+  /* Caption */
+  --wl-caption-font: 500 27px var(--glass-font);
+  --wl-caption-max: 640px;
+
+  /* Category bar */
+  --wbar-width: 669px;
+  --wbar-height: 64px;
+  --wbar-pad: 5px;
+  --wbar-bg: linear-gradient(180deg, rgba(240, 243, 254, 0.9), rgba(226, 232, 253, 0.9));
+  --wbar-border: 1px solid rgba(255, 255, 255, 0.95);
+  --wbar-shadow: 0 8px 24px rgba(60, 80, 170, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --wbar-sel-bg: linear-gradient(180deg, rgba(252, 253, 255, 0.95), rgba(232, 237, 254, 0.95));
+  --wbar-sel-border: 1px solid rgba(255, 255, 255, 0.95);
+  --wbar-sel-shadow: 0 4px 14px rgba(50, 80, 200, 0.2), 0 1px 2px rgba(30, 40, 90, 0.1);
+  --wbar-label: #33416a;
+  --wbar-label-on: #1b2c8a;
+  --wbar-icon-on: var(--glow-color);
+  --wbar-font: 500 19px var(--glass-font);
+  --wbar-gap: 10px;
+  --wbar-icon-size: 25px;
+  --wbar-icon-stroke: 2;
+  --wbar-badge-font: 500 14px var(--glass-font);
+  --wbar-badge-pad: 4px 7px;
+  --wbar-badge-radius: 7px;
+  --wbar-badge-bg: rgba(205, 212, 236, 0.75);
+  --wbar-badge-fg: #5a6788;
+  --wbar-badge-bg-on: rgba(196, 209, 246, 0.9);
+  --wbar-badge-fg-on: #3c4e7f;
+  --wbar-divider: #cfd6f0;
+  --wbar-divider-height: 30px;
+}
+
+[data-theme="dark"] {
+  --wl-wedge-top: #2f3955;
+  --wl-wedge-bottom: #212a42;
+  --wl-rim: rgba(150, 170, 220, 0.28);
+  --wl-shadow-color: rgba(0, 0, 0, 0.4);
+  --wl-hub-top: #29324b;
+  --wl-hub-bottom: #1f283e;
+  --wl-hub-rim: rgba(130, 150, 200, 0.45);
+  --wl-ink: #e3eaf8;
+  --wl-icon: #cfd9ee;
+  --wl-ink-soft: #c6d2ea;
+  --wl-sel-top: color-mix(in oklab, var(--glow-color) 85%, white);
+  --wl-sel-bottom: color-mix(in oklab, var(--glow-color) 82%, black);
+  --wl-sel-rim: rgba(160, 185, 255, 0.45);
+  --wl-sel-glow: color-mix(in oklab, var(--glow-color) 70%, transparent);
+  --wl-thumb-shadow: 0 6px 16px rgba(0, 0, 0, 0.45);
+  --wbar-bg: linear-gradient(180deg, rgba(36, 45, 70, 0.9), rgba(28, 37, 61, 0.9));
+  --wbar-border: 1px solid rgba(150, 170, 220, 0.22);
+  --wbar-shadow: 0 8px 24px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --wbar-sel-bg: linear-gradient(180deg, rgba(54, 71, 128, 0.95), rgba(36, 51, 105, 0.95));
+  --wbar-sel-border: 1px solid rgba(120, 150, 255, 0.55);
+  --wbar-sel-shadow: 0 0 18px color-mix(in oklab, var(--glow-color) 35%, transparent), 0 2px 6px rgba(0, 0, 0, 0.35);
+  --wbar-label: #e6ebf6;
+  --wbar-label-on: #ffffff;
+  --wbar-icon-on: #ffffff;
+  --wbar-badge-bg: rgba(64, 74, 100, 0.75);
+  --wbar-badge-fg: #d2d9ea;
+  --wbar-badge-bg-on: rgba(72, 88, 140, 0.9);
+  --wbar-badge-fg-on: #e6ebff;
+  --wbar-divider: #4e5b76;
 }
 
 /*

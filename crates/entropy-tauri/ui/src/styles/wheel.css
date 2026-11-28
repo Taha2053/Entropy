@@ -21,33 +21,162 @@ body {
 
 .wheel-root {
   position: relative;
+  width: 100%;
+  height: 100%;
   background: transparent;
+}
+
+/* Everything is laid out in design units and scaled to the window (payload `unit`). */
+.wl-design {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: var(--wl-width);
+  height: var(--wl-height);
+  transform-origin: 0 0;
 }
 
 .wheel-pills {
   position: absolute;
-  top: var(--s-2);
-  left: var(--seg-pad);
-  right: var(--seg-pad);
+  top: var(--wl-bar-top);
+  left: 50%;
+  width: var(--wbar-width);
+  transform: translateX(-50%);
 }
-
 
 .wheel-stage {
   position: absolute;
+  left: calc(var(--wl-width) / 2 - var(--wheel-view) * 0.5px);
+  top: calc(var(--wl-center-y) - var(--wheel-view) * 0.5px);
+  width: calc(var(--wheel-view) * 1px);
+  height: calc(var(--wheel-view) * 1px);
 }
 
-.wheel-badge {
+/* Hub content over the SVG hub; the wheel keeps the pointer. */
+.wl-hub {
   position: absolute;
-  bottom: var(--s-3);
   left: 50%;
-  transform: translateX(-50%);
-  max-width: 80%;
-  padding: var(--s-1) var(--s-3);
-  border-radius: var(--r-pill);
-  background: var(--desk-toast);
-  color: var(--desk-ink);
-  font: var(--weight-medium) var(--text-xs) var(--font-mono);
+  top: var(--wl-center-y);
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  color: var(--wl-icon);
+}
+.wl-thumb,
+.wl-hub-icon {
+  position: absolute;
+  left: 0;
+  top: var(--wl-thumb-y);
+  transform: translate(-50%, -50%);
+}
+.wl-thumb {
+  width: var(--wl-thumb-width);
+  height: var(--wl-thumb-height);
+  border-radius: var(--wl-thumb-radius);
+  box-shadow: var(--wl-thumb-shadow);
+}
+.wl-hub-icon {
+  width: var(--wl-hub-icon-size);
+  height: var(--wl-hub-icon-size);
+  stroke-width: var(--wheel-icon-stroke);
+}
+.wl-hub-text {
+  position: absolute;
+  left: 0;
+  top: var(--wl-hub-text-y);
+  max-width: var(--wl-hub-text-max);
+  transform: translate(-50%, -50%);
+  font: var(--wl-hub-font);
+  color: var(--wl-ink-soft);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.wl-caption {
+  position: absolute;
+  left: 50%;
+  top: var(--wl-caption-y);
+  max-width: var(--wl-caption-max);
+  transform: translate(-50%, -50%);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  font: var(--wl-caption-font);
+  color: var(--wl-ink);
+}
+
+/* Category bar: same Seg motion, the reference's glass look. */
+.seg.wheel-bar {
+  width: 100%;
+  height: var(--wbar-height);
+  padding: var(--wbar-pad);
+  box-sizing: border-box;
+  background: var(--wbar-bg);
+  border: var(--wbar-border);
+  box-shadow: var(--wbar-shadow);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  --seg-pad: var(--wbar-pad);
+}
+.seg.wheel-bar .sel {
+  box-shadow: var(--wbar-sel-shadow);
+  border: var(--wbar-sel-border);
+  box-sizing: border-box;
+  background: var(--wbar-sel-bg);
+}
+.seg.wheel-bar .sel::before,
+.seg.wheel-bar .sel::after,
+.seg.wheel-bar .sel .glow {
+  display: none;
+}
+.seg.wheel-bar button {
+  font: var(--wbar-font);
+  color: var(--wbar-label);
+  text-shadow: none;
+  padding: 0;
+  gap: var(--wbar-gap);
+}
+.seg.wheel-bar button.on {
+  color: var(--wbar-label-on);
+}
+.seg.wheel-bar .ic {
+  display: block;
+  width: var(--wbar-icon-size);
+  height: var(--wbar-icon-size);
+  stroke-width: var(--wbar-icon-stroke);
+}
+.seg.wheel-bar button.on .ic {
+  color: var(--wbar-icon-on);
+}
+.seg.wheel-bar .badge,
+.seg.wheel-bar button:not(.on) .badge {
+  font: var(--wbar-badge-font);
+  line-height: 1;
+  padding: var(--wbar-badge-pad);
+  border-radius: var(--wbar-badge-radius);
+  background: var(--wbar-badge-bg);
+  color: var(--wbar-badge-fg);
+}
+.seg.wheel-bar button.on .badge {
+  background: var(--wbar-badge-bg-on);
+  color: var(--wbar-badge-fg-on);
+}
+/* Dividers only between two unselected tabs. */
+.seg.wheel-bar .sep {
+  display: block;
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 1px;
+  height: var(--wbar-divider-height);
+  transform: translateY(-50%);
+  background: var(--wbar-divider);
+  transition: opacity var(--seg-label-dur) ease;
+}
+.seg.wheel-bar button:first-of-type .sep,
+.seg.wheel-bar button.on .sep,
+.seg.wheel-bar button.on + button .sep {
+  opacity: 0;
 }

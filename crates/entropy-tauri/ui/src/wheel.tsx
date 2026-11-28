@@ -8,7 +8,8 @@ import type { Settings } from "./lib/types";
 import { useAppearance } from "./hooks/useTheme";
 import { sendStandaloneInput, useStandaloneWheel } from "./hooks/useStandaloneWheel";
 import { GlassWheel, type GlassWheelHandle } from "./components/glass/GlassWheel";
-import { iconFor } from "./lib/icons-map";
+import { LUCIDE } from "./components/glass/lucide";
+import { hubIconFor, iconFor } from "./lib/icons-map";
 import "./styles/wheel.css";
 
 type CoreItem = {
@@ -26,6 +27,8 @@ type WheelPayload = {
   hub_title: string;
   hub_sub: string | null;
   size: number;
+  /** Window pixels per design unit (see `--wl-*` in tokens.css). */
+  unit: number;
   opacity: number;
   animate: boolean;
   drag: boolean;
@@ -36,9 +39,9 @@ type WheelPayload = {
 type Category = "Conversion" | "ProcessingTools" | "FileActions";
 
 const CATEGORIES = [
-  { id: "Conversion", label: "Convert", enabled: "conversion_enabled", modifier: "conversion_modifier" },
-  { id: "ProcessingTools", label: "Tools", enabled: "tools_enabled", modifier: "tools_modifier" },
-  { id: "FileActions", label: "Actions", enabled: "actions_enabled", modifier: "actions_modifier" },
+  { id: "Conversion", label: "Convert", icon: "arrow-left-right", enabled: "conversion_enabled", modifier: "conversion_modifier" },
+  { id: "ProcessingTools", label: "Tools", icon: "wrench", enabled: "tools_enabled", modifier: "tools_modifier" },
+  { id: "FileActions", label: "Actions", icon: "zap", enabled: "actions_enabled", modifier: "actions_modifier" },
 ] as const;
 
 function WheelAppearance({ settings }: { settings: Settings }) {
@@ -46,26 +49,66 @@ function WheelAppearance({ settings }: { settings: Settings }) {
   return null;
 }
 
-/** Viewbox radius ratio of the glass wheel (see GlassWheel geometry). */
-const RATIO = 0.74;
-/** Website viewBox is 340 wide with a 152 outer radius. */
-const VIEW_SCALE = 340 / 304;
+/** Native layout: `width: u32 LE, height: u32 LE, RGBA bytes`. */
+function drawThumbnail(canvas: HTMLCanvasElement, buffer: ArrayBuffer): boolean {
+  if (buffer.byteLength < 8) return false;
+  const view = new DataView(buffer);
+  const width = view.getUint32(0, true);
+  const height = view.getUint32(4, true);
+  if (width === 0 || height === 0 || buffer.byteLength !== 8 + width * height * 4) return false;
+  const source = document.createElement("canvas");
+  source.width = width;
+  source.height = height;
+  source.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(buffer, 8), width, height), 0, 0);
+  // Cover-crop into the thumbnail frame.
+  const scale = Math.max(canvas.width / width, canvas.height / height);
+  const sw = canvas.width / scale, sh = canvas.height / scale;
+  const context = canvas.getContext("2d")!;
+  context.clearRect(0, 0, canvas.width, canvas.height);
+  context.drawImage(source, (width - sw) / 2, (height - sh) / 2, sw, sh, 0, 0, canvas.width, canvas.height);
+  return true;
+}
 
-function truncate(name: string, max = 18): string {
-  return name.length > max ? `${name.slice(0, max - 1)}…` : name;
+/** Preview of the session's first file, drawn into the hub; false keeps the file-type icon. */
+function useHubThumbnail(showId: number, canvas: React.RefObject<HTMLCanvasElement | null>) {
+  const [shown, setShown] = useState(false);
+  useEffect(() => {
+    setShown(false);
+    if (showId === 0) return;
+    let live = true;
+    invoke<ArrayBuffer>("wheel_thumbnail")
+      .then((buffer) => {
+        if (live && canvas.current) setShown(drawThumbnail(canvas.current, buffer));
+      })
+      .catch(() => {
+        /* no preview for this file: keep the icon */
+      });
+    return () => {
+      live = false;
+    };
+  }, [showId, canvas]);
+  return shown;
+}
+
+function captionFor(category: string, label: string): string {
+  return category === "Conversion" ? `Convert to ${label}` : label;
 }
 
 export function WheelApp() {
   const [payload, setPayload] = useState<WheelPayload | null>(null);
   const [showId, setShowId] = useState(0);
+  const [selected, setSelected] = useState(0);
   const wheel = useRef<GlassWheelHandle>(null);
   const root = useRef<HTMLDivElement>(null);
+  const thumb = useRef<HTMLCanvasElement>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
+  const hasThumb = useHubThumbnail(showId, thumb);
 
   useEffect(() => {
     let mounted = true;
     const show = listen<WheelPayload>("wheel:show", (event) => {
       setPayload(event.payload);
+      setSelected(event.payload.selected);
       setShowId((id) => id + 1);
     });
     const hover = listen<number>("wheel:hover", (event) => {
@@ -95,67 +138,75 @@ export function WheelApp() {
 
   if (!payload || !settings) return null;
 
-  const size = payload.size;
-  const svg = size * RATIO * VIEW_SCALE;
   const items = payload.items.map((item) => ({
     label: item.label,
-    icon: iconFor(item.icon),
+    icon: iconFor(item.label),
   }));
   const tabs: SegTab<Category>[] = CATEGORIES
     .filter((category) => settings[category.enabled])
     .map((category) => ({
       id: category.id,
       label: category.label,
+      icon: category.icon,
       badge: MODIFIER_LABEL[settings[category.modifier]],
     }));
+  const current = payload.items[selected];
+  const hubLine = [payload.hub_title, payload.hub_sub].filter(Boolean).join(" · ");
 
   return (
     <div
       ref={root}
       tabIndex={token ? -1 : undefined}
       className="wheel-root"
-      style={{ width: size, height: size + 96, opacity: payload.opacity, outline: "none" }}
+      style={{ opacity: payload.opacity, outline: "none" }}
     >
       <WheelAppearance settings={settings} />
-      <div className="wheel-pills">
-        {tabs.length > 0 && (
-        <Seg
-          tabs={tabs}
-          value={payload.category as Category}
-          onChange={(category) => {
-            if (token) void sendStandaloneInput(token, { kind: "category", category });
-            else void invoke("change_wheel_category", { category }).catch(console.error);
-          }}
-          label="Wheel category"
-          small
-        />
-        )}
+      <div className="wl-design" style={{ transform: `scale(${payload.unit})` }}>
+        <div className="wheel-pills">
+          {tabs.length > 0 && (
+            <Seg
+              tabs={tabs}
+              value={payload.category as Category}
+              onChange={(category) => {
+                if (token) void sendStandaloneInput(token, { kind: "category", category });
+                else void invoke("change_wheel_category", { category }).catch(console.error);
+              }}
+              label="Wheel category"
+              className="wheel-bar"
+              icons={LUCIDE}
+            />
+          )}
+        </div>
+        <div className="wheel-stage">
+          {items.length > 0 && (
+            <GlassWheel
+              key={showId}
+              ref={wheel}
+              items={items}
+              start={payload.selected}
+              onSelect={setSelected}
+              label="Entropy actions"
+              animateOpen={payload.animate && settings.animations_enabled}
+            />
+          )}
+        </div>
+        <div className="wl-hub" aria-hidden="true">
+          <canvas ref={thumb} className="wl-thumb" width={274} height={250} hidden={!hasThumb} />
+          {!hasThumb && (
+            <svg
+              className="wl-hub-icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              dangerouslySetInnerHTML={{ __html: LUCIDE[hubIconFor(payload.hub_title)] }}
+            />
+          )}
+          {hubLine && <span className="wl-hub-text">{hubLine}</span>}
+        </div>
+        {current && <div className="wl-caption">{captionFor(payload.category, current.label)}</div>}
       </div>
-      <div
-        className="wheel-stage"
-        style={{
-          left: (size - svg) / 2,
-          top: 62 + (size - svg) / 2,
-          width: svg,
-          height: svg,
-        }}
-      >
-        {items.length > 0 && (
-          <GlassWheel
-            key={showId}
-            ref={wheel}
-            items={items}
-            start={payload.selected}
-            angleOffset={Math.PI / items.length}
-            hubSub={payload.hub_sub ?? undefined}
-            label="Entropy actions"
-            animateOpen={payload.animate && settings.animations_enabled}
-          />
-        )}
-      </div>
-      {payload.hub_title && (
-        <span className="wheel-badge">{truncate(payload.hub_title)}</span>
-      )}
     </div>
   );
 }

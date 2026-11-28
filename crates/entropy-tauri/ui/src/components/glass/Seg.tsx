@@ -14,6 +14,10 @@ type Props<T extends string> = {
   /** Lay the tabs out on this many lines (site addition; the spec bar is one line). */
   rows?: number;
   controls?: string;
+  /** Extra class on the track, e.g. the wheel window's bar. */
+  className?: string;
+  /** Icon markup by key; defaults to the glass icon set. */
+  icons?: Record<string, string>;
 };
 
 type Params = {
@@ -73,10 +77,16 @@ class SegController {
     this.place();
     this.render();
   }
-  slotAt(clientX: number, clientY = 0) {
+  /** Pointer position in the track's own layout pixels (the host may be CSS-scaled). */
+  local(clientX: number, clientY: number) {
     const r = this.root.getBoundingClientRect();
-    const col = clamp(Math.floor((clientX - r.left - this.pad) / this.slotW), 0, this.cols - 1);
-    const row = this.rows > 1 ? clamp(Math.floor((clientY - r.top - this.pad) / this.slotH), 0, this.rows - 1) : 0;
+    const k = r.width / (this.root.offsetWidth || r.width || 1);
+    return { x: (clientX - r.left) / k, y: (clientY - r.top) / k };
+  }
+  slotAt(clientX: number, clientY = 0) {
+    const p = this.local(clientX, clientY);
+    const col = clamp(Math.floor((p.x - this.pad) / this.slotW), 0, this.cols - 1);
+    const row = this.rows > 1 ? clamp(Math.floor((p.y - this.pad) / this.slotH), 0, this.rows - 1) : 0;
     return clamp(row * this.cols + col, 0, this.n - 1);
   }
   setTarget(i: number, notify = true) {
@@ -102,13 +112,13 @@ class SegController {
   onMove(e: PointerEvent) {
     const d = this.down;
     if (!d) return;
-    const r = this.root.getBoundingClientRect();
+    const px = this.local(e.clientX, e.clientY).x;
     if (!d.moved && d.onSel && Math.abs(e.clientX - d.startX) > this.p.dragThreshold) {
       d.moved = true; this.dragging = true;
-      d.grab = e.clientX - r.left - this.pad - (this.x + this.slotW / 2);
+      d.grab = px - this.pad - (this.x + this.slotW / 2);
     }
     if (!this.dragging) return;
-    let x = e.clientX - r.left - this.pad - this.slotW / 2 - d.grab;
+    let x = px - this.pad - this.slotW / 2 - d.grab;
     const max = (this.n - 1) * this.slotW;
     if (x < 0) x = -this.rubber(-x); else if (x > max) x = max + this.rubber(x - max);
     this.x = x;
@@ -177,7 +187,7 @@ class SegController {
   }
 }
 
-export function Seg<T extends string>({ tabs, value, onChange, label, small, rows = 1, controls }: Props<T>) {
+export function Seg<T extends string>({ tabs, value, onChange, label, small, rows = 1, controls, className, icons = GLASS_ICONS }: Props<T>) {
   const root = useRef<HTMLDivElement>(null);
   const sel = useRef<HTMLDivElement>(null);
   const ctrl = useRef<SegController | null>(null);
@@ -237,7 +247,7 @@ export function Seg<T extends string>({ tabs, value, onChange, label, small, row
 
   return (
     <div
-      className={["seg", small && "small", rows > 1 && "multi"].filter(Boolean).join(" ")}
+      className={["seg", small && "small", rows > 1 && "multi", className].filter(Boolean).join(" ")}
       style={{ "--cols": Math.ceil(tabs.length / rows) } as React.CSSProperties}
       role="tablist"
       aria-label={label}
@@ -259,10 +269,11 @@ export function Seg<T extends string>({ tabs, value, onChange, label, small, row
           onClick={(e) => e.detail === 0 && ctrl.current?.setTarget(i)}
         >
           {t.icon && (
-            <svg className="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" dangerouslySetInnerHTML={{ __html: GLASS_ICONS[t.icon] ?? "" }} />
+            <svg className="ic" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" dangerouslySetInnerHTML={{ __html: icons[t.icon] ?? "" }} />
           )}
           {t.label}
           {t.badge && <span className="badge">{t.badge}</span>}
+          <i className="sep" aria-hidden="true" />
         </button>
       ))}
     </div>
