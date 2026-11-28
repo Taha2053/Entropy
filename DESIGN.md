@@ -71,7 +71,7 @@ Windows are one rounded slab: sidebar on the left, content on the right, separat
 | `--error` | `#FF6369`, field bg `rgba(255,99,105,0.10)` | 17 |
 | `--success` | `#4CC38A`, bg `rgba(76,195,138,0.16)` | |
 
-Text colour setting: the default switches with the theme (light `#171A23`, dark `#ECEEF5`). When the user changes theme while the text colour is the other theme's default, the UI writes the new theme's default so the backend contrast check never fails.
+Text colour is not user-selectable: dark ink (`--ink` `#1D1F2A`) on the light theme, light ink (`#ECEEF5`) on the dark theme, following System live. The stored `text_color` setting is kept for compatibility and is always written as the effective theme's ink so the backend contrast check never fails.
 
 ## Accent
 

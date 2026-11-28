@@ -19,15 +19,12 @@ export type InstantSettings = {
 const LIGHT_TEXT = "#171A23";
 const DARK_TEXT = "#ECEEF5";
 
+/** Text colour is not user-selectable: every write stores the ink of the effective theme, so a
+ * colour left over from older versions can never fail the backend's contrast check. */
 function apply(current: Settings, patch: Patch): Settings {
   const fields = typeof patch === "function" ? patch(current) : patch;
   const next = { ...current, ...fields };
-  if (fields.theme !== undefined) {
-    const text = next.text_color.toUpperCase();
-    if (text === LIGHT_TEXT || text === DARK_TEXT) {
-      next.text_color = effectiveTheme(next.theme) === "dark" ? DARK_TEXT : LIGHT_TEXT;
-    }
-  }
+  next.text_color = effectiveTheme(next.theme) === "dark" ? DARK_TEXT : LIGHT_TEXT;
   return next;
 }
 

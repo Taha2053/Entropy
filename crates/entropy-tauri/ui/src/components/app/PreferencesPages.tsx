@@ -11,7 +11,7 @@ import { DesktopDiagnostics } from "./DesktopDiagnostics";
 
 export const PAGE_FIELDS = {
   general: ["autostart_enabled", "select_hold_enabled", "drag_trigger_enabled"],
-  appearance: ["theme", "accent_color", "text_color", "heading_font", "body_font"],
+  appearance: ["theme", "accent_color", "heading_font", "body_font"],
   wheel: ["wheel_size", "wheel_opacity", "hold_delay_ms", "drag_distance_threshold_px", "drag_hover_delay_ms", "animations_enabled", "conversion_enabled", "tools_enabled", "actions_enabled", "hidden_wheel_actions"],
   shortcuts: ["conversion_modifier", "tools_modifier", "actions_modifier", "shortcuts"],
   processing: ["concurrency", "compression_preset", "collision_policy", "output_directory"],
@@ -104,9 +104,6 @@ export function AppearancePage({ model }: { model: InstantSettings }) {
     <SettingsGroup title="Colours">
       <SettingsRow label="Accent colour" htmlFor="accent_color" className="main-wide-control">
         <ColorWell id="accent_color" label="Choose accent colour" value={settings.accent_color} presets error={errors.accent_color} onChange={(value) => set("accent_color", value)} />
-      </SettingsRow>
-      <SettingsRow label="Text colour" htmlFor="text_color" hint="Choose a colour that is readable on your theme.">
-        <ColorWell id="text_color" label="Choose text colour" value={settings.text_color} error={errors.text_color} onChange={(value) => set("text_color", value)} />
       </SettingsRow>
     </SettingsGroup>
     <SettingsGroup title="Typography">
