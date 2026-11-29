@@ -90,15 +90,22 @@ const THEMES: readonly ChoiceOption<ThemeMode>[] = [
 const BODY_FONTS: readonly ChoiceOption<BodyFont>[] = [{ value: "sans", label: "Sans" }, { value: "mono", label: "Mono" }];
 const HEADING_FONTS: readonly ChoiceOption<HeadingFont>[] = [{ value: "serif", label: "Serif" }, ...BODY_FONTS];
 
-/** Welcome and Appearance show a side preview fitted to its column; the Wheel page stacks the
- * preview above the form at the user's real wheel size. */
-function WithPreview({ settings, real, children }: { settings: Settings; real?: boolean; children: ReactNode }) {
-  return <div className={real ? "main-preview-layout" : "main-preview-layout main-preview-side"}>
+/** Welcome and Appearance show a side preview fitted to its column. The Wheel page stacks
+ * `above`, then the preview at the user's real wheel size, then the rest of the form. */
+function WithPreview({ settings, real, above, children }: { settings: Settings; real?: boolean; above?: ReactNode; children: ReactNode }) {
+  if (real) {
+    return <div className="main-preview-layout">
+      {above && <div className="main-form">{above}</div>}
+      <aside className="main-wheel-preview" aria-label="Interactive wheel preview">
+        <WheelPreview size={settings.wheel_size} reserve={WHEEL_SIZE_MAX} opacity={settings.wheel_opacity} settings={settings} />
+      </aside>
+      <div className="main-form">{children}</div>
+    </div>;
+  }
+  return <div className="main-preview-layout main-preview-side">
     <div className="main-form">{children}</div>
     <aside className="main-wheel-preview" aria-label="Interactive wheel preview">
-      {real
-        ? <WheelPreview size={settings.wheel_size} reserve={WHEEL_SIZE_MAX} opacity={settings.wheel_opacity} settings={settings} />
-        : <WheelPreview size={SIDE_PREVIEW_SIZE} fit opacity={settings.wheel_opacity} settings={settings} />}
+      <WheelPreview size={SIDE_PREVIEW_SIZE} fit opacity={settings.wheel_opacity} settings={settings} />
     </aside>
   </div>;
 }
@@ -125,8 +132,7 @@ export function AppearancePage({ model }: { model: InstantSettings }) {
 
 export function WheelPage({ model }: { model: InstantSettings }) {
   const { settings, errors, save, set } = model;
-  return <WithPreview settings={settings} real>
-    <SettingsGroup title="Wheel appearance">
+  return <WithPreview settings={settings} real above={<SettingsGroup title="Wheel appearance">
       <SettingsRow label="Size" className="main-wide-control">
         <Slider aria-label="Wheel size" value={settings.wheel_size} min={WHEEL_SIZE_MIN} max={WHEEL_SIZE_MAX} unit="px" error={errors.wheel_size} onChange={(value) => set("wheel_size", value)} />
       </SettingsRow>
@@ -134,7 +140,7 @@ export function WheelPage({ model }: { model: InstantSettings }) {
         <Slider aria-label="Wheel opacity" value={Math.round(settings.wheel_opacity * 100)} min={65} max={100} unit="%" error={errors.wheel_opacity} onChange={(value) => set("wheel_opacity", value / 100)} />
       </SettingsRow>
       <ToggleSetting model={model} field="animations_enabled" label="Animate the wheel" />
-    </SettingsGroup>
+    </SettingsGroup>}>
     <SettingsGroup title="Gesture timing">
       <NumberSetting model={model} field="hold_delay_ms" label="Hold delay" min={150} max={1000} unit="ms" />
       <NumberSetting model={model} field="drag_distance_threshold_px" label="Drag distance" min={4} max={64} unit="px" />

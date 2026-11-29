@@ -183,17 +183,15 @@ kbd {
 }
 .main-preview-layout { display: grid; gap: var(--group-gap); }
 .main-preview-layout > .main-form { inline-size: 100%; }
-/* The preview draws the wheel at real pixel size, too wide for a side column in the fixed
- * 980 px window, so it sits centred above the page content. */
+/* Wheel page: the preview draws the wheel at real pixel size, too wide for a side column in the
+ * fixed 980 px window, so it sits centred between the appearance group and the rest of the form. */
 .main-wheel-preview {
-  order: -1;
   inline-size: 100%;
   min-inline-size: 0;
 }
 
 /* Side previews (Welcome, Appearance): fitted wheel in a column beside the content. */
 .main-preview-side > .main-wheel-preview {
-  order: 0;
   inline-size: min(100%, var(--settings-preview-width));
   justify-self: center;
   align-self: start;
