@@ -17,9 +17,11 @@ use entropy_core::jobs::{
     JobResult, JobStatus, MediaCompressOptions, MediaConvertOptions, MediaPreset, OperationOptions,
     OutputLocation, OutputNaming, OutputSpec, RotateAngle, RotateOptions,
 };
-use entropy_desktop::launch::{LaunchCommand, parse_launch_command};
 #[cfg(any(windows, test))]
-use entropy_desktop::launch::{OverlayCoalescer, PendingOverlay};
+use entropy_desktop::launch::OverlayCoalescer;
+#[cfg(test)]
+use entropy_desktop::launch::PendingOverlay;
+use entropy_desktop::launch::{LaunchCommand, parse_launch_command};
 use gtk::gio;
 use gtk::glib;
 

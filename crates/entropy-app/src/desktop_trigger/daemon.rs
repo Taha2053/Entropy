@@ -12,13 +12,14 @@ use std::time::Duration;
 
 use entropy_core::config::Settings;
 use gtk::glib;
+#[cfg(unix)]
 use gtk::prelude::*;
 
 use crate::overlay::OverlaySession;
 
-pub use entropy_desktop::desktop_trigger::daemon::{
-    DaemonUiMessage, DaemonUiResponse, TriggerDaemonHandle,
-};
+#[cfg(unix)]
+pub use entropy_desktop::desktop_trigger::daemon::DaemonUiResponse;
+pub use entropy_desktop::desktop_trigger::daemon::{DaemonUiMessage, TriggerDaemonHandle};
 
 /// Start the native desktop trigger daemon.
 ///

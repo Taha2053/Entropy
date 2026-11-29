@@ -208,6 +208,7 @@ fn share_window_handle() -> Option<isize> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
     #[cfg(unix)]
     use std::os::unix::ffi::OsStringExt;
