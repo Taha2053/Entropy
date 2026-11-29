@@ -156,7 +156,7 @@ export function WheelPreview({ size, opacity = 1, category = "Conversion", inter
   }, []);
 
   return (
-    <div ref={viewport} className="wl-preview" data-blur="on"
+    <div ref={viewport} className="wl-preview"
       style={{ "--wl-surface-opacity": opacity, height: frame?.height } as CSSProperties}>
       {frame && (
         <div className="wl-preview-frame" style={{ width: frame.width, height: frame.height }}>

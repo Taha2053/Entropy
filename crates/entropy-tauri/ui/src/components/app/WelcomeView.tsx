@@ -33,7 +33,7 @@ export function WelcomeView({ settings, onStart, error }: {
       </div>
     </section>
     <aside className="main-wheel-preview" aria-label="Interactive wheel preview">
-      <WheelPreview size={settings.wheel_size} fit opacity={settings.wheel_opacity} settings={settings} />
+      <WheelPreview fit opacity={settings.wheel_opacity} settings={settings} />
     </aside>
   </div>;
 }

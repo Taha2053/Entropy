@@ -261,9 +261,8 @@
   --wheel-focus: 2px solid var(--accent);
 
   /*
-   * Frosted surfaces (wedges, hub, bar track, filename chip). Fill alpha comes from the compositor
-   * blur state: `data-blur="on"` (KWin blur active) is airier, off (default) is near-opaque.
-   * The wheel's Opacity setting multiplies the base alpha, never below the floor of the mode:
+   * Surfaces (wedges, hub, bar track, filename chip) are near-opaque so content behind never hurts
+   * readability. The wheel's Opacity setting multiplies the base alpha, never below the floor:
    *   alpha = max(floor, base * opacity)   (wheel.css `.wl-design --wl-alpha`)
    */
   --wl-base: .95;
@@ -310,12 +309,6 @@
   /* Badge on the raised selector: same neutral look, legible on the selector fill in both themes. */
   --wbar-badge-on-bg: rgba(20, 24, 40, .07);
   --wbar-badge-on-fg: #4b5163;
-}
-
-/* Compositor blur available: surfaces may be airier. */
-[data-blur="on"] {
-  --wl-base: .78;
-  --wl-floor: .7;
 }
 
 [data-theme="dark"] {

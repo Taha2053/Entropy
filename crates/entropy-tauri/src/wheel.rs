@@ -536,7 +536,6 @@ pub fn create_window(app: &tauri::AppHandle, settings: &Settings) -> tauri::Resu
         // allocates native resources without mapping or focusing the wheel.
         window.gtk_window()?.realize();
     }
-    crate::wheel_blur::register_window(&window);
     // Keep the surface a plain helper: never a taskbar entry, never activated.
     let _ = window.set_focusable(false);
     let _ = window.set_always_on_top(true);
@@ -556,7 +555,6 @@ pub fn wheel_ready(window: tauri::WebviewWindow) -> Result<(), String> {
         .expect("wheel lock")
         .frontend_ready = true;
     crate::startup::wheel_ready(window.app_handle());
-    crate::wheel_blur::announce(&window);
     Ok(())
 }
 
@@ -620,7 +618,6 @@ fn place_and_show_window(
     let _ = window.set_size(PhysicalSize::new(geometry.2, geometry.3));
     let _ = window.set_position(PhysicalPosition::new(geometry.0, geometry.1));
     let _ = window.show();
-    crate::wheel_blur::on_show(window);
 }
 
 fn payload_for(state: &WheelState, animate: bool, drag: bool) -> WheelPayload {

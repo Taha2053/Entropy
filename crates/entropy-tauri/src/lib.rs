@@ -25,7 +25,6 @@ mod startup;
 mod state;
 mod trigger;
 mod wheel;
-mod wheel_blur;
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -125,7 +124,6 @@ pub fn run() {
             commands::hide_wheel,
             commands::change_wheel_category,
             wheel::wheel_ready,
-            wheel_blur::wheel_blur_shapes,
             wheel::wheel_thumbnail,
             metadata_editor::metadata_payload,
             metadata_editor::metadata_ready,

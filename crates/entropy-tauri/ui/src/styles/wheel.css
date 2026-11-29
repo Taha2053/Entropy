@@ -24,8 +24,8 @@
  * (components/wheel/layout.ts -> `--wls-*`). No zoom and no scale transform, so text and icons
  * rasterize at their final size, and no text container is centred with a translate.
  *
- * Frosted fill alpha: max(floor, base * Opacity setting). `base`/`floor` switch with
- * `data-blur` (tokens.css); the setting multiplies but never drops a surface below its floor.
+ * Surface fill alpha: max(floor, base * Opacity setting) (tokens.css); the setting multiplies
+ * but never drops a surface below its floor.
  * Text, icons and badges never take opacity.
  */
 .wl-design {

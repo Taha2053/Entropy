@@ -208,7 +208,7 @@ The Size setting **is** the wheel diameter in logical px: default 300, range 240
 | Wheel diameter | 300 (outer radius 150) |
 | Hub | 108 diameter frosted disc; thumbnail 64 radius 14, file size only (DM Mono 11/500, never below 11 px) below it — the name is in the chip under the wheel |
 | Wedge ring | inner radius 60, outer 150; gap 3.5 between wedges (parallel-sided), corner fillets 10 outer / 6 inner |
-| Frosted surfaces | wedges, hub, bar track and filename chip are flat translucent fills. Alpha = `max(floor, base × Opacity setting)`; compositor blur on (`data-blur="on"`): base .75 / floor .60; off (default until `wheel:blur` arrives, and in settings previews): base .94 / floor .88. Text, icons and badges never take opacity. The native side blurs the circle (r = 157·unit, wedge pop included) and the two pills the UI reports with `wheel_blur_shapes` |
+| Surfaces | wedges, hub, bar track and filename chip are flat near-opaque fills (no compositor blur). Alpha = `max(floor, base × Opacity setting)`, base .95 / floor .92. Text, icons and badges never take opacity |
 | Borders | one crisp neutral 1 px hairline (real px, `vector-effect: non-scaling-stroke` on SVG): white 50 % light, white 12 % dark. No accent ring, glow, halo, hub-ring gradient or drop shadow |
 | Wedge hover | accent fill only (radial: accent-hover at outer edge → accent), white icon + label, and a 7 px outward pop along its bisector with the wheel spring (offset rounded to whole px). **No glow element** and no blur filters anywhere in the wheel window |
 | Wedge content | Lucide icon 22 (1.5 absolute stroke) above label Inter 13/600 (≥ 11 px); two-line wrap for long labels ("Add to / Shelf") |

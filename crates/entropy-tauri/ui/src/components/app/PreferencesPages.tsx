@@ -90,7 +90,7 @@ function WithPreview({ settings, real, children }: { settings: Settings; real?: 
   return <div className={real ? "main-preview-layout" : "main-preview-layout main-preview-side"}>
     <div className="main-form">{children}</div>
     <aside className="main-wheel-preview" aria-label="Interactive wheel preview">
-      <WheelPreview size={settings.wheel_size} fit={!real} opacity={settings.wheel_opacity} settings={settings} />
+      <WheelPreview size={real ? settings.wheel_size : undefined} fit={!real} opacity={settings.wheel_opacity} settings={settings} />
     </aside>
   </div>;
 }
