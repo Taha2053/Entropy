@@ -3,6 +3,8 @@ import { WHEEL_CATEGORIES, WheelPreview } from "@/components/wheel/WheelPreview"
 import { MODIFIER_LABEL } from "@/lib/format";
 import type { Settings } from "@/lib/types";
 
+const STEPS = ["Press and hold a file to open the wheel.", "Move to an action.", "Release to run it."];
+
 export function WelcomeView({ settings, onStart, error }: {
   settings: Settings;
   onStart: () => void;
@@ -11,10 +13,10 @@ export function WelcomeView({ settings, onStart, error }: {
   return <div className="main-preview-layout">
     <section className="main-welcome">
       <h1>Get started with Entropy</h1>
-      <div className="main-welcome-lead">
-        <p>Press and hold a file to open the wheel.</p>
-        <p>Move to an action.</p>
-        <p>Release to run it.</p>
+      <div className="ctl-settings-inset main-steps">
+        {STEPS.map((text, index) => <div key={text} className="main-step">
+          <span className="main-step-number" aria-hidden="true">{index + 1}</span>{text}
+        </div>)}
       </div>
       <p className="main-hint">When files are selected, hold a modifier to choose a category. Entropy keeps running in the tray when you close this window.</p>
       <SettingsGroup title="Wheel modifiers">

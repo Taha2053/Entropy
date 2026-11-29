@@ -136,9 +136,13 @@ kbd {
 }
 .main-window .ctl-titlebar-left { padding-inline: var(--sp-5); }
 .main-wordmark {
-  font: var(--wordmark-weight) var(--wordmark-size)/var(--wordmark-leading) var(--font-stack-sans);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--wordmark-gap);
+  font: var(--wordmark-weight) var(--wordmark-size)/var(--wordmark-leading) var(--font-stack-serif);
   letter-spacing: var(--wordmark-tracking);
 }
+.main-wordmark img { inline-size: var(--wordmark-logo); block-size: var(--wordmark-logo); flex: none; pointer-events: none; }
 .main-body {
   flex: 1;
   min-block-size: 0;
@@ -215,9 +219,27 @@ kbd {
   font: var(--hero-weight) var(--hero-size)/var(--hero-leading) var(--font-display);
   letter-spacing: var(--hero-tracking);
 }
-.main-welcome-lead {
-  font: var(--lead-weight) var(--lead-size)/var(--lead-leading) var(--font-body);
-  letter-spacing: var(--lead-tracking);
+.main-steps { padding-block: 0; }
+.main-step {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-block-size: var(--row-height);
+  padding-block: var(--row-padding);
+  font: var(--step-text-weight) var(--step-text-size)/var(--lead-leading) var(--font-body);
+}
+.main-step + .main-step { border-block-start: var(--hairline-width) solid var(--hairline); }
+.main-step-number {
+  flex: none;
+  display: grid;
+  place-items: center;
+  inline-size: var(--step-badge-size);
+  block-size: var(--step-badge-size);
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--hint-size);
+  font-weight: var(--weight-strong);
 }
 .main-welcome-start { display: grid; justify-items: start; gap: var(--sp-2); }
 

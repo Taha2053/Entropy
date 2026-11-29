@@ -32,12 +32,12 @@ const NAVIGATION = Object.entries(PAGES) as [Page, (typeof PAGES)[Page]][];
 export function App() {
   const { toasts, push, dismiss } = useToasts();
   const { boot, jobs, clearJobs } = useEntropy(push);
-  const wordmark = <span className="main-wordmark">Entropy</span>;
+  const wordmark = <span className="main-wordmark" data-tauri-drag-region><img src="/logo.png" alt="" draggable={false} />Entropy</span>;
 
   return <WindowFrame className="main-window">
     {boot.state === "ready" ? <Shell wordmark={wordmark} info={boot.info} backend={boot.settings} jobs={jobs} clearJobs={clearJobs} push={push} />
       : <>
-        <TitleBar title={wordmark} />
+        <TitleBar title={wordmark} maximizable={false} />
         <PageScroll className="main-scroll" aria-busy={boot.state === "loading"}>
           {boot.state === "failed" ? <p className="ctl-error" role="alert">{boot.message}</p> : <p className="main-hint" role="status">Starting Entropy…</p>}
         </PageScroll>
@@ -141,7 +141,7 @@ function Shell({ wordmark, info, backend, jobs, clearJobs, push }: {
   }
 
   return <>
-    <TitleBar left={wordmark} title={label} icon={<PageIcon strokeWidth={1.5} />}
+    <TitleBar left={wordmark} maximizable={false} title={label} icon={<PageIcon strokeWidth={1.5} />}
       actions={page === "jobs" ? <JobActions info={info} jobs={jobs} onCleared={clearJobs} notify={push} /> : reset} />
     <div className="main-body">
       <nav className="main-sidebar" aria-label="Settings pages">

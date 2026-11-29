@@ -62,10 +62,10 @@ export function TitleBar({ left, title, icon, actions, maximizable = true, minim
 
   const toggle = () => { if (native) void getCurrentWindow().toggleMaximize().catch(console.error); };
   return <header className="ctl-titlebar" ref={header} data-tauri-drag-region onMouseDown={(event) => {
-    if (event.button !== 0 || event.detail !== 2 || !(event.target instanceof HTMLElement) || !event.target.hasAttribute("data-tauri-drag-region")) return;
+    if (!maximizable || event.button !== 0 || event.detail !== 2 || !(event.target instanceof HTMLElement) || !event.target.hasAttribute("data-tauri-drag-region")) return;
     // Tauri also handles second presses in its document listener; dispatch only once.
     event.stopPropagation();
-    if (maximizable) toggle();
+    toggle();
   }}>
     {left != null && <div className="ctl-titlebar-left" data-tauri-drag-region>{left}</div>}
     <div className="ctl-titlebar-title" data-tauri-drag-region>

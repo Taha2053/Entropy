@@ -85,7 +85,8 @@
   --leading-tight: 1;
   --leading-snug: 1.25;
   --measure: 34ch;
-  --wordmark-logo: 28px;
+  --wordmark-logo: 22px;
+  --wordmark-gap: 8px;
 
   /* Demo desktop (dark wallpaper) */
   --desk-ink: oklch(97% 0.01 80);
@@ -597,10 +598,13 @@
   --weight-medium: 500;
   --weight-strong: 600;
   --weight-bold: 700;
-  --wordmark-size: 20px;
-  --wordmark-weight: 700;
-  --wordmark-leading: 1.2;
-  --wordmark-tracking: -.01em;
+  --wordmark-size: 24px;
+  --wordmark-weight: 400;
+  --wordmark-leading: 1;
+  --wordmark-tracking: -.02em;
+  --step-badge-size: 24px;
+  --step-text-size: 15px;
+  --step-text-weight: 500;
   --page-title-size: 17px;
   --page-title-weight: 650;
   --page-title-leading: 1.2;

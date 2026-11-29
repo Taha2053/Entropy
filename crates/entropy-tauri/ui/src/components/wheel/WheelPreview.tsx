@@ -101,6 +101,30 @@ export function WheelFace({ unit, items, tabs, category, selected, name, sizeTex
   );
 }
 
+/** Generated stand-in for the native hub thumbnail; same canvas and class as the real wheel. */
+function SampleThumbnail() {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  useLayoutEffect(() => {
+    const context = canvas.current!.getContext("2d")!;
+    const { width, height } = context.canvas;
+    const sky = context.createLinearGradient(0, 0, width, height);
+    sky.addColorStop(0, "#7aa8ff");
+    sky.addColorStop(1, "#f6b8a0");
+    context.fillStyle = sky;
+    context.fillRect(0, 0, width, height);
+    context.fillStyle = "rgba(36, 71, 120, .85)";
+    context.beginPath();
+    context.moveTo(0, height);
+    context.lineTo(width * .38, height * .5);
+    context.lineTo(width * .6, height * .78);
+    context.lineTo(width * .78, height * .58);
+    context.lineTo(width, height);
+    context.closePath();
+    context.fill();
+  }, []);
+  return <canvas ref={canvas} className="wl-thumb" width={192} height={192} />;
+}
+
 /** The production wheel face with local sample data. No native session or IPC. */
 export function WheelPreview({ size, opacity = 1, category = "Conversion", interactive = true, settings }: {
   size?: number;
@@ -129,12 +153,12 @@ export function WheelPreview({ size, opacity = 1, category = "Conversion", inter
   }, []);
 
   return (
-    <div ref={viewport} className="wl-preview"
+    <div ref={viewport} className="wl-preview" data-blur="on"
       style={{ "--wl-surface-opacity": opacity, height: frame?.height } as CSSProperties}>
       {frame && (
         <div className="wl-preview-frame" style={{ width: frame.width, height: frame.height }}>
           <WheelFace unit={unit} category={current} items={SAMPLES[current]} tabs={tabs}
-            selected={selected} name="photo.png" sizeText="2.4 MB" label="Wheel preview actions"
+            selected={selected} name="photo.png" sizeText="2.4 MB" hubMedia={<SampleThumbnail />} label="Wheel preview actions"
             onCategory={interactive ? (next) => setChoice({ source: category, category: next, selected: 0 }) : undefined}
             onSelect={interactive ? (index) => setChoice({ source: category, category: current, selected: index }) : undefined} />
         </div>
