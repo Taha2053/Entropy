@@ -277,8 +277,6 @@
   --wl-hub-icon-size: 20px;
   --wl-hub-text-y: 31px;
   --wl-hub-text-max: 88px;
-  --wl-hub-text-gap: 2px;
-  --wl-hub-size-max: 60%;
   --wl-hub-font: 500 11px/13px var(--font-body);
 
   --wbar-width: 340px;

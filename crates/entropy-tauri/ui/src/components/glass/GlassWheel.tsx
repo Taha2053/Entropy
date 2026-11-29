@@ -173,7 +173,7 @@ export function GlassWheel({ items, selected, onSelect, label, animateOpen }: {
         </radialGradient>
       </defs>
       <g className={animateOpen ? "gw-opening" : undefined}>
-        <circle cy={g.pop} r={haloRadius} fill={`url(#${id}-shadow)`} pointerEvents="none" aria-hidden="true" />
+        <circle className="gw-surface" cy={g.pop} r={haloRadius} fill={`url(#${id}-shadow)`} pointerEvents="none" aria-hidden="true" />
         {slices.map(({ label, icon: Icon, dx, dy, path, lines }, i) => {
           const x = dx * g.contentRadius, y = dy * g.contentRadius;
           const shift = (lines.length - 1) * g.line / 2;
@@ -192,9 +192,9 @@ export function GlassWheel({ items, selected, onSelect, label, animateOpen }: {
             </g>
           );
         })}
-        <circle r={g.inner} fill={`url(#${id}-shadow)`} pointerEvents="none" aria-hidden="true" />
+        <circle className="gw-surface" r={g.inner} fill={`url(#${id}-shadow)`} pointerEvents="none" aria-hidden="true" />
         <circle className="gw-hub" r={g.hub} fill={`url(#${id}-hub)`} />
-        <circle r={g.hub} fill={`url(#${id}-hub-ring)`} pointerEvents="none" />
+        <circle className="gw-surface" r={g.hub} fill={`url(#${id}-hub-ring)`} pointerEvents="none" />
       </g>
     </svg>
   );

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { WheelFace, WHEEL_CATEGORIES } from "./components/wheel/WheelPreview";
@@ -124,7 +124,7 @@ export function WheelApp() {
     <>
       {settings && <WheelAppearance settings={settings} />}
       {payload && settings && (
-        <div ref={root} tabIndex={token ? -1 : undefined} className="wheel-root" style={{ opacity: payload.opacity }}>
+        <div ref={root} tabIndex={token ? -1 : undefined} className="wheel-root" style={{ "--wl-surface-opacity": payload.opacity } as CSSProperties}>
           <WheelFace
             unit={payload.unit}
             items={items}

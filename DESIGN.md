@@ -207,7 +207,7 @@ The Size setting **is** the wheel diameter in logical px: default 300, range 240
 | Part | Value |
 |---|---|
 | Wheel diameter | 300 (outer radius 150) |
-| Hub | 108 diameter glass disc with ring; thumbnail 64 radius 14 (32–34), name · size line 11/500 below |
+| Hub | 108 diameter glass disc with ring; thumbnail 64 radius 14 (32–34), file size only (DM Mono 11/500) below it — the name is in the chip under the wheel |
 | Wedge ring | inner radius 60, outer 150; gap 3.5 between wedges (parallel-sided), corner fillets 10 outer / 6 inner |
 | Wedge idle | frosted: vertical gradient white 78%→58% (light) / `rgba(120,135,190,.30)`→`.18` (dark), 1px inner highlight, outer hairline |
 | Wedge hover | accent fill (radial: accent-hover at outer edge → accent), white icon + label, and a 7 px outward pop along its bisector with the wheel spring. **No separate glow element** and no blur filters anywhere in the wheel window |

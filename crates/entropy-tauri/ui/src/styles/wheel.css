@@ -18,26 +18,36 @@
   user-select: none;
 }
 
+/* Laid out at the 300 px design diameter and zoomed to the real size. `zoom` re-lays out and
+ * rasterizes text and SVG at the final resolution; a scale transform would resample them. */
 .wl-design {
   position: absolute;
   inset: 0 auto auto 0;
   width: var(--wl-width);
   height: var(--wl-height);
-  transform: scale(var(--wl-unit));
-  transform-origin: 0 0;
+  zoom: var(--wl-unit);
   font-family: var(--font-body);
   user-select: none;
 }
 
 .wl-preview {
   position: relative;
+  display: flex;
+  justify-content: center;
   width: 100%;
   min-width: 0;
   height: calc(var(--wl-height) * var(--wl-unit));
 }
 
 .wl-preview .wl-design {
-  left: calc((100% - var(--wl-width) * var(--wl-unit)) / 2);
+  position: relative;
+  inset: auto;
+  flex: none;
+}
+
+/* The Opacity setting fades the glass surfaces only; text, icons and badges stay solid. */
+.gw-surface, .gw-wedge, .gw-hub, .wl-thumb {
+  opacity: var(--wl-surface-opacity, 1);
 }
 
 .wheel-pills {
@@ -101,7 +111,7 @@
 .gw-opening {
   transform-box: view-box;
   transform-origin: center;
-  animation: wheel-enter var(--wl-open-duration) ease-out both;
+  animation: wheel-enter var(--wl-open-duration) ease-out backwards;
 }
 
 @keyframes wheel-enter {
@@ -134,22 +144,18 @@
   height: var(--wl-hub-icon-size);
 }
 
+/* Size only (the file name is in the chip below); a fixed centred box avoids half-pixel offsets. */
 .wl-hub-text {
   position: absolute;
   top: var(--wl-hub-text-y);
-  width: max-content;
-  max-width: var(--wl-hub-text-max);
-  transform: translateX(-50%);
-  display: flex;
-  gap: var(--wl-hub-text-gap);
+  left: calc(var(--wl-hub-text-max) / -2);
+  width: var(--wl-hub-text-max);
+  overflow: hidden;
+  text-align: center;
+  text-overflow: ellipsis;
   font: var(--wl-hub-font);
-  white-space: nowrap;
-}
-
-.wl-hub-text span:last-child:not(:only-child) {
   font-family: var(--font-mono);
-  max-width: var(--wl-hub-size-max);
-  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .wl-caption {
@@ -164,7 +170,7 @@
   color: var(--wl-ink);
 }
 
-.wl-action, .wl-filename-text, .wl-hub-text span, .wheel-bar .seg-tab-label {
+.wl-action, .wl-filename-text, .wheel-bar .seg-tab-label {
   max-width: 100%;
   min-width: 0;
   overflow: hidden;
@@ -187,9 +193,24 @@
   padding-inline: var(--wl-chip-pad);
   border-radius: var(--wbar-radius);
   border: var(--wbar-border);
+  border-color: transparent;
+  font: var(--wl-chip-font);
+  isolation: isolate;
+}
+
+/* Bar track and chip: the glass lives on a layer under the text so only it takes the opacity. */
+.wl-filename::before,
+.seg.wheel-bar::before {
+  content: "";
+  position: absolute;
+  inset: calc(var(--wheel-rim-width) * -1);
+  border-radius: inherit;
+  border: var(--wbar-border);
   background: var(--wbar-bg);
   box-shadow: var(--wbar-shadow);
-  font: var(--wl-chip-font);
+  opacity: var(--wl-surface-opacity, 1);
+  pointer-events: none;
+  z-index: -1;
 }
 
 .wl-tooltip {
@@ -221,9 +242,11 @@
   height: var(--wbar-height);
   box-sizing: border-box;
   grid-auto-columns: minmax(0, 1fr);
-  background: var(--wbar-bg);
+  background: none;
   border: var(--wbar-border);
-  box-shadow: var(--wbar-shadow);
+  border-color: transparent;
+  box-shadow: none;
+  isolation: isolate;
   --seg-pad: var(--wbar-pad);
   --seg-radius: var(--wbar-radius);
   --seg-response: var(--wbar-response);
@@ -232,7 +255,7 @@
   --seg-zeta: 1;
 }
 
-.seg.wheel-bar .sel { box-shadow: none; }
+.seg.wheel-bar .sel { box-shadow: none; opacity: var(--wl-surface-opacity, 1); }
 
 .seg.wheel-bar .sel::before {
   inset: var(--wbar-sel-shadow-inset);

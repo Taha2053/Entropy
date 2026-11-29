@@ -76,7 +76,7 @@ export function WheelFace({ unit, items, tabs, category, selected, name, sizeTex
       </div>
       <div className="wl-hub" aria-hidden="true">
         {hubMedia ?? <HubIcon className="wl-hub-icon" strokeWidth={1.5} />}
-        <div className="wl-hub-text"><span>{name}</span>{sizeText && <> · <span>{sizeText}</span></>}</div>
+        {sizeText && <div className="wl-hub-text">{sizeText}</div>}
       </div>
       <div className="wl-caption">
         <span className="wl-action">{current && (category === "Conversion" ? `Convert to ${current.label}` : current.label)}</span>
@@ -113,7 +113,7 @@ export function WheelPreview({ size, opacity = 1, category = "Conversion", inter
   }, []);
 
   return (
-    <div ref={viewport} className="wl-preview" style={{ "--wl-unit": unit, opacity } as CSSProperties}>
+    <div ref={viewport} className="wl-preview" style={{ "--wl-unit": unit, "--wl-surface-opacity": opacity } as CSSProperties}>
       {width > 0 && (
         <WheelFace unit={unit} category={current} items={SAMPLES[current]} tabs={tabs}
           selected={selected} name="photo.png" sizeText="2.4 MB" label="Wheel preview actions"
