@@ -529,6 +529,7 @@
   --content-padding-x: var(--sp-6);
   --content-padding-top: var(--sp-5);
   --settings-max-width: 640px;
+  --settings-preview-width: 320px;
   --group-radius: 12px;
   --group-padding: 14px;
   --group-gap: var(--sp-5);

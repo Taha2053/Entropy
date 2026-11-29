@@ -191,6 +191,25 @@ kbd {
   min-inline-size: 0;
 }
 
+/* Side previews (Welcome, Appearance): fitted wheel in a column beside the content. */
+.main-preview-side > .main-wheel-preview {
+  order: 0;
+  inline-size: min(100%, var(--settings-preview-width));
+  justify-self: center;
+  align-self: start;
+}
+
+@media (min-width: 900px) {
+  .main-preview-side {
+    max-inline-size: calc(var(--settings-max-width) + var(--group-gap) + var(--settings-preview-width));
+    grid-template-columns: minmax(0, 1fr) var(--settings-preview-width);
+    align-items: start;
+  }
+  .main-preview-side .main-wide-control { align-items: flex-start; flex-direction: column; }
+  .main-preview-side .main-wide-control > .ctl-row-control { inline-size: 100%; justify-items: start; }
+  .main-preview-side .main-wide-control .ctl-color-stack { justify-items: start; }
+}
+
 .main-hint {
   color: var(--ink-2);
   font-size: var(--hint-size);
