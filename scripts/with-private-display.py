@@ -70,7 +70,10 @@ def main() -> int:
             os.close(write_fd)
         try:
             number = os.read(read_fd, 64).decode("ascii").strip()
-            if not number.isdecimal() or number == "0":
+            # Xvfb got :0 only if no X server owns it. On a developer machine that is the user's
+            # desktop slot, so refuse; a CI runner (CI=true) has no desktop and :0 is private there.
+            ci = os.environ.get("CI", "").lower() == "true"
+            if not number.isdecimal() or (number == "0" and not ci):
                 raise RuntimeError("Xvfb did not allocate a private nonzero display")
             environment["DISPLAY"] = f":{number}"
             print(f"Private display {environment['DISPLAY']}; isolated session bus", file=sys.stderr, flush=True)
