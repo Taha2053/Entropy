@@ -183,22 +183,12 @@ kbd {
 }
 .main-preview-layout { display: grid; gap: var(--group-gap); }
 .main-preview-layout > .main-form { inline-size: 100%; }
+/* The preview draws the wheel at real pixel size, too wide for a side column in the fixed
+ * 980 px window, so it sits centred above the page content. */
 .main-wheel-preview {
-  inline-size: min(100%, var(--settings-preview-width));
-  justify-self: center;
-  align-self: start;
+  order: -1;
+  inline-size: 100%;
   min-inline-size: 0;
-}
-
-@media (min-width: 900px) {
-  .main-preview-layout {
-    max-inline-size: calc(var(--settings-max-width) + var(--group-gap) + var(--settings-preview-width));
-    grid-template-columns: minmax(0, 1fr) var(--settings-preview-width);
-    align-items: start;
-  }
-  .main-preview-layout .main-wide-control { align-items: flex-start; flex-direction: column; }
-  .main-preview-layout .main-wide-control > .ctl-row-control { inline-size: 100%; justify-items: start; }
-  .main-preview-layout .main-wide-control .ctl-color-stack { justify-items: start; }
 }
 
 .main-hint {

@@ -84,18 +84,21 @@ const THEMES: readonly ChoiceOption<ThemeMode>[] = [
 const BODY_FONTS: readonly ChoiceOption<BodyFont>[] = [{ value: "sans", label: "Sans" }, { value: "mono", label: "Mono" }];
 const HEADING_FONTS: readonly ChoiceOption<HeadingFont>[] = [{ value: "serif", label: "Serif" }, ...BODY_FONTS];
 
-function WithPreview({ settings, children }: { settings: Settings; children: ReactNode }) {
+/** Showcase previews (Welcome, Appearance) draw a 350 px wheel; the Wheel page draws the user's real size. */
+export const SHOWCASE_WHEEL_SIZE = 350;
+
+function WithPreview({ settings, size, children }: { settings: Settings; size: number; children: ReactNode }) {
   return <div className="main-preview-layout">
     <div className="main-form">{children}</div>
     <aside className="main-wheel-preview" aria-label="Interactive wheel preview">
-      <WheelPreview size={settings.wheel_size} opacity={settings.wheel_opacity} settings={settings} />
+      <WheelPreview size={size} opacity={settings.wheel_opacity} settings={settings} />
     </aside>
   </div>;
 }
 
 export function AppearancePage({ model }: { model: InstantSettings }) {
   const { settings, errors, set } = model;
-  return <WithPreview settings={settings}>
+  return <WithPreview settings={settings} size={SHOWCASE_WHEEL_SIZE}>
     <SettingsGroup title="Theme">
       <SettingsRow label="Appearance" className="main-wide-control" error={errors.theme}>
         <Segmented aria-label="Theme" options={THEMES} value={settings.theme} aria-invalid={Boolean(errors.theme)} onChange={(value) => set("theme", value)} />
@@ -115,7 +118,7 @@ export function AppearancePage({ model }: { model: InstantSettings }) {
 
 export function WheelPage({ model }: { model: InstantSettings }) {
   const { settings, errors, save, set } = model;
-  return <WithPreview settings={settings}>
+  return <WithPreview settings={settings} size={settings.wheel_size}>
     <SettingsGroup title="Wheel appearance">
       <SettingsRow label="Size" className="main-wide-control">
         <Slider aria-label="Wheel size" value={settings.wheel_size} min={240} max={400} unit="px" error={errors.wheel_size} onChange={(value) => set("wheel_size", value)} />

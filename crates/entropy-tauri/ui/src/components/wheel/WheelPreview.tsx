@@ -144,7 +144,8 @@ export function WheelPreview({ size, opacity = 1, category = "Conversion", inter
   const current = choice?.source === category && interactive ? choice.category : category;
   const selected = choice?.source === category && interactive ? choice.selected : 0;
   const g = wheelMetrics();
-  const unit = Math.min(g.diameter / g.maxSize * width / g.previewWidth, 1) * (size ?? g.diameter) / g.diameter;
+  // Real pixel size: `size` is the wheel diameter exactly as the native wheel draws it.
+  const unit = (size ?? g.diameter) / g.diameter;
   const frame = width > 0 ? wheelLayout(unit, tabs.length) : null;
   useLayoutEffect(() => {
     const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width));
