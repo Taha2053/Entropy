@@ -7,10 +7,10 @@
 #[cfg(unix)]
 pub use entropy_desktop::desktop_trigger::atspi;
 pub use entropy_desktop::desktop_trigger::paths;
+#[cfg(unix)]
 pub use entropy_desktop::desktop_trigger::state_machine;
+#[cfg(unix)]
 pub use entropy_desktop::desktop_trigger::trigger;
-#[cfg(windows)]
-pub use entropy_desktop::desktop_trigger::win_explorer;
 #[cfg(unix)]
 pub use entropy_desktop::desktop_trigger::x11;
 

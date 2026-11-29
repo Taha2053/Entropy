@@ -427,7 +427,7 @@ class DebTests(unittest.TestCase):
         self.assertTrue(tauri_deb.depends_line((2, 34)).startswith("libc6 (>= 2.39)"))
         self.assertTrue(tauri_deb.depends_line((2, 43)).startswith("libc6 (>= 2.43)"))
 
-    @unittest.skipUnless(shutil.which("true") and shutil.which("readelf"), "needs an ELF binary and readelf")
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("true") and shutil.which("readelf"), "needs Linux ELF binaries and readelf")
     def test_package_tree_is_separate_from_the_gtk_package(self) -> None:
         root = tauri_deb.assemble(self.binary, self.stage, "0.2.0", self.work / "scratch")
         files = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file() or p.is_symlink()}
@@ -459,7 +459,7 @@ class DebTests(unittest.TestCase):
             self.assertIn((ROOT / name).read_bytes(), copyright_text)
         self.assertIn("Version: 0.2.0\n", (root / "DEBIAN/control").read_text())
 
-    @unittest.skipUnless(shutil.which("true") and shutil.which("readelf") and shutil.which("dpkg-deb"), "needs ELF, readelf and dpkg-deb")
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("true") and shutil.which("readelf") and shutil.which("dpkg-deb"), "needs Linux ELF binaries, readelf and dpkg-deb")
     def test_built_deb_lists_the_expected_paths_and_refuses_overwrite(self) -> None:
         out = self.work / "out"
         deb = tauri_deb.build(self.binary, self.stage, "0.2.0~ci.1", out)

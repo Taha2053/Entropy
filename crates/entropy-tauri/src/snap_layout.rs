@@ -13,13 +13,14 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
+    TrackMouseEvent,
 };
 use windows::Win32::UI::Shell::{
     DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_HINSTANCE, GWL_STYLE, GetClientRect,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_STYLE, GWLP_HINSTANCE, GetClientRect,
     GetCursorPos, GetDlgItem, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, HMENU, HTMAXBUTTON,
     HWND_TOP, IDC_ARROW, IsWindowVisible, IsZoomed, LoadCursorW, PostMessageW, RegisterClassW,
     SC_MAXIMIZE, SC_RESTORE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, WINDOW_EX_STYLE,
@@ -106,7 +107,11 @@ fn update_rect(window: WebviewWindow, [x, y, width, height]: [f64; 4]) -> Result
     }
 }
 
-unsafe fn create_overlay(window: WebviewWindow, parent: HWND, layout: Layout) -> Result<HWND, String> {
+unsafe fn create_overlay(
+    window: WebviewWindow,
+    parent: HWND,
+    layout: Layout,
+) -> Result<HWND, String> {
     unsafe {
         let instance = HINSTANCE(GetWindowLongPtrW(parent, GWLP_HINSTANCE) as _);
         let class = WNDCLASSW {
