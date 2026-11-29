@@ -1,0 +1,195 @@
+import { useId, useLayoutEffect, useMemo, useRef } from "react";
+import type { LucideIcon } from "lucide-react";
+import { coeffs, kick, reducedMotion, register, SUBSTEP } from "@/lib/glassLoop";
+import { sectorPath } from "./geometry";
+
+export type WheelItem = { label: string; icon: LucideIcon };
+
+const TAU = Math.PI * 2;
+const METRIC_TOKENS = {
+  diameter: "--wheel-diameter", inner: "--wheel-r-in", hub: "--wheel-hub-r",
+  gap: "--wheel-gap", outerFillet: "--wheel-outer-fillet", innerFillet: "--wheel-inner-fillet",
+  pop: "--wheel-pop", contentRadius: "--wheel-content-r", iconY: "--wheel-icon-dy",
+  iconSize: "--wheel-icon-size", labelY: "--wheel-label-dy", line: "--wheel-label-line",
+  accentRadius: "--wheel-accent-gradient-radius", labelSize: "--wheel-label-size", fontMin: "--wl-font-min",
+  iconStroke: "--wheel-icon-stroke", wrap: "--wheel-label-wrap",
+  response: "--wheel-response", previewWidth: "--wl-width", maxSize: "--wl-max-size",
+};
+type Metrics = Record<keyof typeof METRIC_TOKENS, number>;
+let metrics: Metrics | undefined;
+
+/** Static CSS geometry. The native entry warms it before the first show. */
+export function wheelMetrics(): Metrics {
+  if (!metrics) {
+    const style = getComputedStyle(document.documentElement);
+    metrics = Object.fromEntries(Object.entries(METRIC_TOKENS).map(([key, token]) =>
+      [key, parseFloat(style.getPropertyValue(token))])) as Metrics;
+  }
+  return metrics;
+}
+
+function labelLines(label: string, max: number): string[] {
+  const words = label.split(" ");
+  if (label.length <= max || words.length === 1) return [label];
+  let split = 1;
+  while (split < words.length - 1 && words.slice(0, split + 1).join(" ").length <= label.length / 2 + 2) split++;
+  return [words.slice(0, split).join(" "), words.slice(split).join(" ")];
+}
+
+export function GlassWheel({ items, selected, onSelect, label, animateOpen, size }: {
+  items: readonly WheelItem[];
+  selected: number;
+  onSelect?: (index: number) => void;
+  label: string;
+  animateOpen?: boolean;
+  /** Real CSS px of the square SVG (an even whole number). Design units stay in the viewBox. */
+  size: number;
+}) {
+  const id = useId();
+  const g = wheelMetrics();
+  const outer = g.diameter / 2;
+  const span = TAU / Math.max(1, items.length);
+  // Real px per design unit; text and icon geometry is snapped to whole px through it.
+  const s = size / g.diameter;
+  const snap = (value: number) => Math.round(value * s) / s;
+  const iconUnits = Math.round(g.iconSize * s) / s;
+  const labelUnits = Math.max(g.fontMin, Math.round(g.labelSize * s)) / s;
+  const lineUnits = Math.round(g.line * s) / s;
+  const svg = useRef<SVGSVGElement>(null);
+  const groups = useRef<(SVGGElement | null)[]>([]);
+  const controller = useRef<((index: number) => void) | null>(null);
+  const active = useRef(selected);
+  const slices = useMemo(() => items.map((item, i) => {
+    // Slice zero is centred on twelve o'clock, clockwise thereafter.
+    const angle = -Math.PI / 2 + i * span;
+    const dx = Math.cos(angle), dy = Math.sin(angle);
+    return {
+      ...item, dx, dy,
+      path: sectorPath(angle, span, g.inner, outer, g.gap / 2, g.outerFillet, g.innerFillet),
+      lines: labelLines(item.label, g.wrap),
+    };
+  }), [items, g, outer, span]);
+
+  useLayoutEffect(() => {
+    const motion = slices.map((_, i) => ({ position: i === active.current ? g.pop : 0, velocity: 0 }));
+    const moving = new Set<number>();
+    const { k, c } = coeffs(g.response, 1);
+    const place = (i: number, position: number) => {
+      const { dx, dy } = slices[i];
+      // Whole-px offsets: nothing rests on a fractional pixel.
+      const transform = position === 0 ? "" : `translate(${snap(dx * position)}px, ${snap(dy * position)}px)`;
+      const group = groups.current[i];
+      if (group) group.style.transform = transform;
+    };
+    motion.forEach(({ position }, i) => place(i, position));
+    const stop = register({
+      step(dt) {
+        if (moving.size === 0) return false;
+        const reduce = reducedMotion();
+        for (const i of moving) {
+          const m = motion[i];
+          const target = i === active.current ? g.pop : 0;
+          for (let t = dt; !reduce && t > 0; ) {
+            const h = Math.min(t, SUBSTEP);
+            t -= h;
+            m.velocity += (-k * (m.position - target) - c * m.velocity) * h;
+            m.position += m.velocity * h;
+          }
+          if (reduce || (Math.abs(m.position - target) < 0.05 && Math.abs(m.velocity) < 3)) {
+            m.position = target;
+            m.velocity = 0;
+            moving.delete(i);
+          }
+          place(i, m.position);
+        }
+        return moving.size > 0;
+      },
+    });
+    controller.current = (index) => {
+      if (index === active.current) return;
+      moving.add(active.current);
+      moving.add(index);
+      active.current = index;
+      if (reducedMotion()) {
+        for (const i of moving) {
+          const m = motion[i];
+          m.position = i === index ? g.pop : 0;
+          m.velocity = 0;
+          place(i, m.position);
+        }
+        moving.clear();
+      } else {
+        kick();
+      }
+    };
+    return () => { controller.current = null; stop(); };
+  }, [slices, g, span, s]);
+  useLayoutEffect(() => {
+    if (slices[selected]) controller.current?.(selected);
+  }, [selected, slices]);
+
+  return (
+    <svg
+      ref={svg}
+      className="gwheel"
+      width={size}
+      height={size}
+      viewBox={`${-outer} ${-outer} ${g.diameter} ${g.diameter}`}
+      role="group"
+      aria-label={label}
+      tabIndex={onSelect ? 0 : undefined}
+      onPointerMove={onSelect && ((e) => {
+        const bounds = svg.current!.getBoundingClientRect();
+        const dx = e.clientX - (bounds.left + bounds.width / 2);
+        const dy = e.clientY - (bounds.top + bounds.height / 2);
+        const radius = Math.hypot(dx, dy) * g.diameter / bounds.width;
+        if (radius <= g.inner || radius > outer + g.pop) return;
+        const angle = (Math.atan2(dy, dx) + Math.PI / 2 + TAU) % TAU;
+        const next = Math.round(angle / TAU * slices.length) % slices.length;
+        if (next !== selected) onSelect(next);
+      })}
+      onKeyDown={onSelect && ((e) => {
+        const direction = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1
+          : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
+        if (direction === 0) return;
+        e.preventDefault();
+        onSelect((selected + direction + slices.length) % slices.length);
+      })}
+    >
+      <defs>
+        <linearGradient id={`${id}-wedge`} x2="0%" y2="100%">
+          <stop offset="0" className="gw-wedge-top" />
+          <stop offset="1" className="gw-wedge-bottom" />
+        </linearGradient>
+        <linearGradient id={`${id}-hub`} x2="0%" y2="100%">
+          <stop offset="0" className="gw-hub-top" />
+          <stop offset="1" className="gw-hub-bottom" />
+        </linearGradient>
+        <radialGradient id={`${id}-accent`} r={g.accentRadius}>
+          <stop offset="0" className="gw-accent-core" />
+          <stop offset="1" className="gw-accent-edge" />
+        </radialGradient>
+      </defs>
+      <g className={animateOpen ? "gw-opening" : undefined}>
+        {slices.map(({ label, icon: Icon, dx, dy, path, lines }, i) => {
+          const x = snap(dx * g.contentRadius), y = snap(dy * g.contentRadius);
+          const shift = (lines.length - 1) * lineUnits / 2;
+          const on = selected === i;
+          return (
+            <g key={label} ref={(element) => { groups.current[i] = element; }} className={on ? "gw-active" : undefined}>
+              <path className="gw-wedge" d={path} fill={`url(#${id}-${on ? "accent" : "wedge"})`} />
+              <g role="img" aria-label={label} className="gw-content">
+                <Icon x={snap(x - iconUnits / 2)} y={snap(y + g.iconY - shift - iconUnits / 2)}
+                  size={iconUnits} strokeWidth={g.iconStroke} absoluteStrokeWidth aria-hidden="true" />
+                <text className="gw-label" fontSize={labelUnits} x={x} y={snap(y + g.labelY - shift)}>
+                  {lines.map((line, k) => <tspan key={k} x={x} dy={k === 0 ? 0 : lineUnits}>{line}</tspan>)}
+                </text>
+              </g>
+            </g>
+          );
+        })}
+        <circle className="gw-hub" r={g.hub} fill={`url(#${id}-hub)`} />
+      </g>
+    </svg>
+  );
+}

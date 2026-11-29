@@ -1,0 +1,239 @@
+/* Buttons and light/dark switch, ported from the approved spec. Every value comes from tokens.css. */
+
+@property --tp {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0.72;
+}
+
+.btnrow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--btn-row-gap);
+  align-items: center;
+  justify-content: center;
+}
+.nbtn {
+  --tp: var(--btn-tp-rest);
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--btn-min-width);
+  height: var(--btn-height);
+  padding: 0 var(--btn-pad-x);
+  border: 0;
+  border-radius: var(--btn-radius);
+  cursor: pointer;
+  font: var(--btn-font);
+  letter-spacing: var(--btn-tracking);
+  -webkit-tap-highlight-color: transparent;
+  background: var(--btn-bg);
+  box-shadow: var(--btn-shadow);
+  transition:
+    --tp var(--btn-tp-dur) var(--btn-tp-ease),
+    transform var(--btn-lift-dur) var(--btn-lift-ease),
+    box-shadow var(--btn-lift-dur) ease;
+}
+.nbtn:hover {
+  transform: translateY(var(--btn-hover-lift));
+}
+.nbtn:active {
+  transform: translateY(0) scale(var(--btn-press-scale));
+}
+.nbtn:focus-visible {
+  outline: 2px solid var(--btn-accent);
+  outline-offset: var(--btn-focus-offset);
+}
+.nbtn .blobpos {
+  position: absolute;
+  inset: var(--btn-blob-inset);
+  z-index: -1;
+  pointer-events: none;
+  transform: translate3d(calc((var(--tp) - var(--btn-tp-rest)) * var(--btn-blob-travel)), 0, 0);
+}
+.nbtn .blob {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: var(--btn-blob);
+  animation: blob-float var(--btn-blob-drift, 7s) ease-in-out infinite alternate;
+  will-change: transform;
+}
+@keyframes blob-float {
+  0% {
+    transform: translate3d(-5%, 4%, 0) rotate(-5deg) scale(0.97);
+  }
+  33% {
+    transform: translate3d(6%, -5%, 0) rotate(6deg) scale(1.05);
+  }
+  66% {
+    transform: translate3d(-4%, -6%, 0) rotate(-3deg) scale(1.02);
+  }
+  100% {
+    transform: translate3d(5%, 5%, 0) rotate(7deg) scale(1.08);
+  }
+}
+.nbtn .lbl {
+  display: inline-block;
+  line-height: 1.25;
+  padding: 0.15em 0.08em;
+  margin: -0.15em -0.08em;
+  vertical-align: middle;
+  background-image: linear-gradient(
+    90deg,
+    var(--btn-label-1) 0%,
+    var(--btn-label-2) calc(var(--tp) * 30%),
+    var(--btn-label-3) calc(var(--tp) * 66%),
+    var(--btn-label-4) calc(var(--tp) * 96%),
+    var(--btn-label-4) 100%
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+.nbtn.sec {
+  min-width: 0;
+  height: var(--btn-sec-height);
+  padding: 0 var(--btn-sec-pad-x);
+  font-size: var(--btn-sec-font-size);
+}
+/* Secondary at the primary's size (site addition), so paired buttons match. */
+.nbtn.sec.lg {
+  min-width: var(--btn-min-width);
+  height: var(--btn-height);
+  padding: 0 var(--btn-pad-x);
+  font: var(--btn-font);
+}
+.nbtn.sec .lbl {
+  background: none;
+  color: var(--btn-sec-label);
+  -webkit-text-fill-color: var(--btn-sec-label);
+}
+
+.tgl {
+  --w: var(--tgl-w);
+  --h: var(--tgl-h);
+  --kw: var(--tgl-kw);
+  position: relative;
+  width: var(--w);
+  height: var(--h);
+  padding: 0;
+  border: 0;
+  border-radius: var(--btn-radius);
+  cursor: pointer;
+  flex: none;
+  background: var(--tgl-bg);
+  box-shadow: var(--tgl-shadow);
+  transition:
+    background var(--tgl-surface-dur) ease,
+    box-shadow var(--tgl-surface-dur) ease;
+  -webkit-tap-highlight-color: transparent;
+}
+.tgl:focus-visible {
+  outline: 2px solid var(--btn-accent);
+  outline-offset: var(--tgl-focus-offset);
+}
+.tgl .well {
+  position: absolute;
+  inset: var(--tgl-inset);
+  border-radius: var(--btn-radius);
+  background: var(--tgl-well-bg);
+  box-shadow: var(--tgl-well-shadow);
+  transition: background var(--tgl-surface-dur) ease;
+}
+.tgl .tgl-ghost,
+.tgl .ghost {
+  position: absolute;
+  top: 50%;
+  width: var(--tgl-ghost-size);
+  height: var(--tgl-ghost-size);
+  margin-top: calc(var(--tgl-ghost-size) / -2);
+  margin-left: 0;
+  color: var(--tgl-ghost-color);
+  transition: opacity var(--tgl-ghost-dur) ease;
+  pointer-events: none;
+}
+.tgl .tgl-ghost-l,
+.tgl .ghost.l {
+  left: var(--tgl-ghost-x);
+  right: auto;
+}
+.tgl .tgl-ghost-r,
+.tgl .ghost.r {
+  right: var(--tgl-ghost-x);
+  left: auto;
+}
+.tgl[aria-checked="false"] .tgl-ghost-l,
+.tgl[aria-checked="false"] .ghost.l {
+  opacity: 0;
+}
+.tgl[aria-checked="false"] .tgl-ghost-r,
+.tgl[aria-checked="false"] .ghost.r {
+  opacity: 1;
+}
+.tgl[aria-checked="true"] .tgl-ghost-l,
+.tgl[aria-checked="true"] .ghost.l {
+  opacity: 1;
+}
+.tgl[aria-checked="true"] .tgl-ghost-r,
+.tgl[aria-checked="true"] .ghost.r {
+  opacity: 0;
+}
+.tgl .knob {
+  position: absolute;
+  left: var(--tgl-knob-inset);
+  top: var(--tgl-knob-inset);
+  width: var(--kw);
+  height: calc(var(--h) - var(--tgl-knob-inset) * 2);
+  border-radius: var(--btn-radius);
+  will-change: transform;
+  background: var(--tgl-knob-bg);
+  box-shadow: var(--tgl-knob-shadow);
+  display: grid;
+  place-items: center;
+  scale: 1;
+  transition: scale var(--tgl-knob-press-dur) var(--tgl-knob-press-ease);
+}
+.tgl:active .knob {
+  scale: var(--tgl-knob-press);
+}
+.tgl .knob svg {
+  position: absolute;
+  width: var(--tgl-icon-size);
+  height: var(--tgl-icon-size);
+  color: var(--tgl-icon-color);
+  filter: var(--tgl-icon-glow);
+}
+/* In light mode (aria-checked="false"), knob is on the left: show sun, immediately hide moon so it never rides along to the left */
+.tgl .knob .sun {
+  opacity: 1;
+  transform: none;
+  transition: opacity 160ms ease, transform 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.tgl .knob .moon {
+  opacity: 0;
+  transform: rotate(-40deg) scale(0.7);
+  transition: opacity 50ms ease;
+  pointer-events: none;
+}
+/* In dark mode (aria-checked="true"), knob is on the right: show moon, hide sun immediately so it never rides along to the right */
+.tgl[aria-checked="true"] .knob .sun {
+  opacity: 0;
+  transform: rotate(60deg) scale(0.7);
+  transition: opacity 50ms ease;
+  pointer-events: none;
+}
+.tgl[aria-checked="true"] .knob .moon {
+  opacity: 1;
+  transform: none;
+  transition: opacity 160ms ease, transform 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .nbtn .blob {
+    animation: none;
+  }
+}

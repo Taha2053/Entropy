@@ -1,0 +1,135 @@
+/* Glass bar and wheel, ported from the Glass Selector Lab (ENTROPY_GLASS_SPEC.md 4.3). Values live in tokens.css. */
+
+/* Glass track */
+.seg {
+  position: relative;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  width: min(100%, var(--seg-width));
+  padding: var(--seg-pad);
+  border-radius: var(--seg-radius);
+  background: var(--seg-track);
+  border: var(--seg-track-border);
+  box-shadow: var(--seg-track-shadow);
+  font-family: var(--glass-font);
+  line-height: 1.5;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.seg.small {
+  width: min(100%, var(--seg-width-small));
+}
+/* Two-line bar (site addition): equal slots in rows; rounded-rect track so the corner tabs are not clipped. */
+.seg.multi {
+  grid-auto-flow: row;
+  grid-template-columns: repeat(var(--cols), minmax(0, 1fr));
+  width: 100%;
+  border-radius: var(--seg-radius-multi);
+}
+.seg .sel {
+  position: absolute;
+  left: var(--seg-pad);
+  top: var(--seg-pad);
+  height: calc(100% - var(--seg-pad) * 2);
+  width: 25%;
+  border-radius: var(--seg-radius);
+  pointer-events: none;
+  will-change: transform;
+  --lift: 0;
+  --glow: 0.6;
+  --glowo: 0.3;
+  --clear: 0.35;
+  box-shadow: var(--seg-sel-shadow);
+}
+.seg .sel::before {
+  /* fill: becomes clearer while pressed */
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--seg-sel-fill);
+  opacity: calc((1 - var(--clear) * 0.6) * (1 - var(--lift) * 0.45));
+}
+.seg .sel::after {
+  /* specular highlight, brightest top-left */
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background:
+    var(--seg-sel-specular),
+    radial-gradient(90% 130% at 50% 120%, rgb(var(--seg-sel-inner-glow) / calc(var(--glow) * 0.5)), rgb(var(--seg-sel-inner-glow) / 0) 62%),
+    var(--seg-sel-tint);
+}
+.seg .sel .glow {
+  /* soft halo behind the capsule, pre-blurred gradient (no filter) */
+  position: absolute;
+  inset: var(--seg-halo-inset);
+  z-index: -1;
+  border-radius: var(--seg-radius);
+  pointer-events: none;
+  display: block;
+  background: var(--seg-halo);
+  opacity: var(--glowo);
+}
+.seg button {
+  position: relative;
+  z-index: 1;
+  appearance: none;
+  background: none;
+  border: 0;
+  margin: 0;
+  font: inherit;
+  font-weight: var(--seg-label-weight);
+  font-size: var(--seg-label-size);
+  color: var(--seg-label);
+  text-shadow: var(--seg-label-shadow);
+  padding: var(--seg-button-pad);
+  border-radius: var(--seg-radius);
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--seg-button-gap);
+  transition: color var(--seg-label-dur) ease;
+  -webkit-tap-highlight-color: transparent;
+}
+.seg button:active {
+  transform: none;
+}
+.seg button.on {
+  color: var(--seg-label-on);
+  text-shadow: none;
+}
+.seg button:focus-visible {
+  outline: var(--seg-focus);
+  outline-offset: 2px;
+}
+.seg .ic {
+  flex: none;
+  width: var(--seg-icon-size);
+  height: var(--seg-icon-size);
+  stroke-width: var(--seg-icon-stroke);
+}
+.seg .badge {
+  font-family: var(--font-mono);
+  font-size: var(--seg-badge-size);
+  line-height: 1;
+  padding: var(--seg-badge-pad);
+  border-radius: var(--seg-radius);
+  background: var(--seg-badge-bg-on);
+  color: var(--seg-badge-fg-on);
+}
+.seg button:not(.on) .badge {
+  background: var(--seg-badge-bg);
+  color: var(--seg-badge-fg);
+}
+@media (max-width: 520px) {
+  .seg .ic {
+    display: none;
+  }
+}
+

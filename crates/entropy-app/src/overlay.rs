@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use entropy_core::capabilities::{WheelAction, WheelCategory, wheel_items_for_category};
+use entropy_core::capabilities::{
+    WheelAction, WheelCategory, selection_formats_compatible, wheel_items_for_category,
+};
 use entropy_core::config::{CollisionPolicy as ConfigCollisionPolicy, Settings};
 use gtk::{gdk, glib};
 
@@ -151,6 +153,11 @@ impl OverlaySession {
         paths: &[PathBuf],
         detected: &[entropy_core::detection::DetectedFile],
     ) {
+        // A mixed-format selection gets no wheel in any category.
+        if !selection_formats_compatible(detected) {
+            self.hide();
+            return;
+        }
         self.drag_active.set(false);
         self.paths_ready.set(true);
         self.window.set_focusable(false);
@@ -529,6 +536,16 @@ pub fn build_overlay_window(
         let dialog = adw::AlertDialog::builder()
             .heading("Cannot open selection")
             .body("One or more selected files could not be read. Select the files again.")
+            .build();
+        dialog.add_response("close", "Close");
+        dialog.present(None::<&gtk::Window>);
+        return;
+    }
+    if !selection_formats_compatible(&detected) {
+        status.set_fatal("The selected files are in different formats; select files of one format");
+        let dialog = adw::AlertDialog::builder()
+            .heading("Cannot open selection")
+            .body("The selected files are in different formats. Select files of one format.")
             .build();
         dialog.add_response("close", "Close");
         dialog.present(None::<&gtk::Window>);

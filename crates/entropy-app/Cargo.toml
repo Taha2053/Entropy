@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 async-trait.workspace = true
 entropy-core = { path = "../entropy-core" }
+entropy-desktop = { path = "../entropy-desktop" }
 entropy-engine = { path = "../entropy-engine" }
 gtk.workspace = true
 adw.workspace = true
@@ -29,7 +30,6 @@ zruntime.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 gdk4-win32 = "=0.11.5"
-windows-collections = "=0.3.2"
 windows = { version = "=0.62.2", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
@@ -45,14 +45,4 @@ windows = { version = "=0.62.2", features = [
   "Win32_UI_Shell_Common",
   "Win32_UI_WindowsAndMessaging",
   "Win32_Storage_FileSystem",
-  "ApplicationModel_DataTransfer",
-  "Devices_Bluetooth",
-  "Devices_Bluetooth_Rfcomm",
-  "Devices_Enumeration",
-  "Foundation",
-  "Foundation_Collections",
-  "Networking",
-  "Networking_Sockets",
-  "Storage",
-  "Storage_Streams",
 ] }

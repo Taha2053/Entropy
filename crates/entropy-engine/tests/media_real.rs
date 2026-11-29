@@ -33,12 +33,138 @@ fn output(directory: &Path, suffix: &str) -> OutputSpec {
     }
 }
 
-fn assert_completed(result: &entropy_core::jobs::JobResult) {
+fn assert_completed(result: &entropy_core::jobs::JobResult, ffprobe: &Path) {
     assert_eq!(result.status, JobStatus::Completed, "{:?}", result.errors);
     assert!(!result.outputs.is_empty());
     for path in &result.outputs {
         assert!(path.is_file(), "missing output {}", path.display());
         assert!(path.metadata().unwrap().len() > 0);
+        let probe = Command::new(ffprobe)
+            .env_clear()
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration:stream=codec_name,codec_type",
+                "-of",
+                "json",
+            ])
+            .arg(path)
+            .output()
+            .expect("independent FFprobe validation");
+        assert!(
+            probe.status.success(),
+            "{}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let metadata: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        assert!(metadata["streams"].as_array().is_some_and(|streams| {
+            streams
+                .iter()
+                .any(|stream| matches!(stream["codec_type"].as_str(), Some("audio" | "video")))
+        }));
+        // GIF demuxers may not report a format duration; every other
+        // container must report a positive one.
+        let duration = metadata["format"]["duration"]
+            .as_str()
+            .and_then(|value| value.parse::<f64>().ok());
+        if path.extension().is_some_and(|ext| ext == "gif") {
+            assert!(duration.is_none_or(|value| value > 0.0));
+        } else {
+            assert!(
+                duration.is_some_and(|value| value > 0.0),
+                "{}",
+                path.display()
+            );
+        }
+    }
+}
+
+const MP4_FAMILY: &[&str] = &["mov", "mp4", "m4a"];
+
+async fn convert(
+    backend: &MediaBackend,
+    input: &Path,
+    directory: &Path,
+    format: ConvertFormat,
+    suffix: &str,
+) -> entropy_core::jobs::JobResult {
+    backend
+        .execute(
+            JobRequest {
+                id: JobId::new(),
+                operation: OperationId::Convert,
+                inputs: vec![input.to_path_buf()],
+                output: output(directory, suffix),
+                options: OperationOptions::MediaConvert(MediaConvertOptions {
+                    format,
+                    preset: MediaPreset::Balanced,
+                    custom: None,
+                }),
+            },
+            context(),
+        )
+        .await
+}
+
+/// Independently probe each output: container token must match one of
+/// `containers`; `video`/`audio` are `None` (stream kind must be absent) or
+/// `Some(prefix)` (a stream whose codec starts with `prefix` must exist).
+fn assert_kind(
+    result: &entropy_core::jobs::JobResult,
+    ffprobe: &Path,
+    containers: &[&str],
+    video: Option<&str>,
+    audio: Option<&str>,
+) {
+    for path in &result.outputs {
+        let probe = Command::new(ffprobe)
+            .env_clear()
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=format_name:stream=codec_name,codec_type",
+                "-of",
+                "json",
+            ])
+            .arg(path)
+            .output()
+            .expect("independent FFprobe kind validation");
+        assert!(
+            probe.status.success(),
+            "{}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let metadata: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        let format_name = metadata["format"]["format_name"].as_str().unwrap();
+        assert!(
+            format_name
+                .split(',')
+                .any(|token| containers.contains(&token)),
+            "{}: container {format_name} not in {containers:?}",
+            path.display()
+        );
+        let streams = metadata["streams"].as_array().unwrap();
+        for (kind, expected) in [("video", video), ("audio", audio)] {
+            let codecs: Vec<&str> = streams
+                .iter()
+                .filter(|stream| stream["codec_type"].as_str() == Some(kind))
+                .filter_map(|stream| stream["codec_name"].as_str())
+                .collect();
+            match expected {
+                None => assert!(
+                    codecs.is_empty(),
+                    "{}: unexpected {kind} stream {codecs:?}",
+                    path.display()
+                ),
+                Some(prefix) => assert!(
+                    codecs.iter().any(|codec| codec.starts_with(prefix)),
+                    "{}: no {kind} stream starting with {prefix:?}, got {codecs:?}",
+                    path.display()
+                ),
+            }
+        }
     }
 }
 
@@ -51,6 +177,7 @@ async fn real_ffmpeg_video_audio_and_trim_outputs_validate() {
     );
     let bundle = Arc::new(EngineBundle::open(&root).expect("open verified engine bundle"));
     let ffmpeg = bundle.path(EngineKind::Ffmpeg).unwrap();
+    let ffprobe = bundle.path(EngineKind::Ffprobe).unwrap().to_path_buf();
     let temp = tempdir().unwrap();
     let source = temp.path().join("source.mp4");
 
@@ -80,8 +207,9 @@ async fn real_ffmpeg_video_audio_and_trim_outputs_validate() {
         .status()
         .unwrap();
     assert!(generated.success());
+    let original_hash = blake3::hash(&std::fs::read(&source).unwrap());
 
-    let backend = MediaBackend::with_bundle(bundle);
+    let backend = MediaBackend::with_bundle(Arc::clone(&bundle));
     let converted = backend
         .execute(
             JobRequest {
@@ -98,7 +226,14 @@ async fn real_ffmpeg_video_audio_and_trim_outputs_validate() {
             context(),
         )
         .await;
-    assert_completed(&converted);
+    assert_completed(&converted, &ffprobe);
+    assert_kind(
+        &converted,
+        &ffprobe,
+        &["matroska", "webm"],
+        Some("vp9"),
+        Some("opus"),
+    );
 
     let audio = backend
         .execute(
@@ -116,7 +251,8 @@ async fn real_ffmpeg_video_audio_and_trim_outputs_validate() {
             context(),
         )
         .await;
-    assert_completed(&audio);
+    assert_completed(&audio, &ffprobe);
+    assert_kind(&audio, &ffprobe, &["ogg"], None, Some("opus"));
 
     let aiff = backend
         .execute(
@@ -134,7 +270,8 @@ async fn real_ffmpeg_video_audio_and_trim_outputs_validate() {
             context(),
         )
         .await;
-    assert_completed(&aiff);
+    assert_completed(&aiff, &ffprobe);
+    assert_kind(&aiff, &ffprobe, &["aiff"], None, Some("pcm_"));
 
     let wma = backend
         .execute(
@@ -152,7 +289,8 @@ async fn real_ffmpeg_video_audio_and_trim_outputs_validate() {
             context(),
         )
         .await;
-    assert_completed(&wma);
+    assert_completed(&wma, &ffprobe);
+    assert_kind(&wma, &ffprobe, &["asf"], None, Some("wmav2"));
 
     let m4a = backend
         .execute(
@@ -170,7 +308,8 @@ async fn real_ffmpeg_video_audio_and_trim_outputs_validate() {
             context(),
         )
         .await;
-    assert_completed(&m4a);
+    assert_completed(&m4a, &ffprobe);
+    assert_kind(&m4a, &ffprobe, MP4_FAMILY, None, Some("aac"));
 
     let mov = backend
         .execute(
@@ -188,7 +327,8 @@ async fn real_ffmpeg_video_audio_and_trim_outputs_validate() {
             context(),
         )
         .await;
-    assert_completed(&mov);
+    assert_completed(&mov, &ffprobe);
+    assert_kind(&mov, &ffprobe, MP4_FAMILY, Some("h264"), Some("aac"));
 
     let avi = backend
         .execute(
@@ -206,7 +346,8 @@ async fn real_ffmpeg_video_audio_and_trim_outputs_validate() {
             context(),
         )
         .await;
-    assert_completed(&avi);
+    assert_completed(&avi, &ffprobe);
+    assert_kind(&avi, &ffprobe, &["avi"], Some("mpeg4"), Some("mp3"));
 
     let wmv = backend
         .execute(
@@ -224,13 +365,14 @@ async fn real_ffmpeg_video_audio_and_trim_outputs_validate() {
             context(),
         )
         .await;
-    assert_completed(&wmv);
+    assert_completed(&wmv, &ffprobe);
+    assert_kind(&wmv, &ffprobe, &["asf"], Some("wmv2"), Some("wmav2"));
     let trimmed = backend
         .execute(
             JobRequest {
                 id: JobId::new(),
                 operation: OperationId::Trim,
-                inputs: vec![source],
+                inputs: vec![source.clone()],
                 output: output(temp.path(), "_trim"),
                 options: OperationOptions::Trim(TrimOptions {
                     start_ms: 100,
@@ -240,5 +382,75 @@ async fn real_ffmpeg_video_audio_and_trim_outputs_validate() {
             context(),
         )
         .await;
-    assert_completed(&trimmed);
+    assert_completed(&trimmed, &ffprobe);
+    assert_kind(&trimmed, &ffprobe, MP4_FAMILY, Some(""), Some(""));
+
+    // Remaining video targets from the same MP4 source.
+    for (format, suffix, containers, video, audio) in [
+        (
+            ConvertFormat::Mp4,
+            "_mp4",
+            MP4_FAMILY,
+            Some("h264"),
+            Some("aac"),
+        ),
+        (
+            ConvertFormat::Mkv,
+            "_mkv",
+            &["matroska"][..],
+            Some("h264"),
+            Some("aac"),
+        ),
+        // GIF is silent and video-only; the audio stream must be dropped.
+        (ConvertFormat::Gif, "_gif", &["gif"][..], Some("gif"), None),
+        // MP3 extraction from a video source must drop the video stream.
+        (ConvertFormat::Mp3, "_mp3", &["mp3"][..], None, Some("mp3")),
+    ] {
+        let result = convert(&backend, &source, temp.path(), format, suffix).await;
+        assert_completed(&result, &ffprobe);
+        assert_kind(&result, &ffprobe, containers, video, audio);
+    }
+
+    // Tiny audio-only source generated independently of the engine.
+    let audio_source = temp.path().join("audio_src.wav");
+    let generated = Command::new(ffmpeg)
+        .env_clear()
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=330:sample_rate=44100",
+            "-t",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            "-y",
+        ])
+        .arg(&audio_source)
+        .status()
+        .unwrap();
+    assert!(generated.success());
+    let audio_hash = blake3::hash(&std::fs::read(&audio_source).unwrap());
+    for (format, suffix, containers, codec) in [
+        (ConvertFormat::Mp3, "_mp3", &["mp3"][..], "mp3"),
+        (ConvertFormat::Wav, "_wav", &["wav"][..], "pcm_"),
+        (ConvertFormat::Flac, "_flac", &["flac"][..], "flac"),
+        (ConvertFormat::Ogg, "_ogg", &["ogg"][..], "vorbis"),
+        (ConvertFormat::Aac, "_aac", MP4_FAMILY, "aac"),
+    ] {
+        let result = convert(&backend, &audio_source, temp.path(), format, suffix).await;
+        assert_completed(&result, &ffprobe);
+        assert_kind(&result, &ffprobe, containers, None, Some(codec));
+    }
+    assert_eq!(
+        blake3::hash(&std::fs::read(&audio_source).unwrap()),
+        audio_hash
+    );
+    assert_eq!(
+        blake3::hash(&std::fs::read(&source).unwrap()),
+        original_hash
+    );
 }

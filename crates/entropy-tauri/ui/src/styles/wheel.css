@@ -1,0 +1,313 @@
+/* Shared by the transparent native wheel and the settings preview. */
+@import "./tokens.css";
+@import "./glass.css";
+
+.wheel-window,
+.wheel-window body,
+.wheel-window #root,
+.wheel-root {
+  height: 100%;
+  margin: 0;
+  background: transparent;
+  overflow: hidden;
+}
+
+.wheel-root {
+  position: relative;
+  outline: none;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+/*
+ * Real-pixel layout: wheel.tsx/WheelPreview compute every size and position in whole px
+ * (components/wheel/layout.ts -> `--wls-*`). No zoom and no scale transform, so text and icons
+ * rasterize at their final size, and no text container is centred with a translate.
+ *
+ * Surface fill alpha: max(floor, base * Opacity setting) (tokens.css); the setting multiplies
+ * but never drops a surface below its floor.
+ * Text, icons and badges never take opacity.
+ */
+.wl-design {
+  --wl-alpha: max(var(--wl-floor), calc(var(--wl-base) * var(--wl-surface-opacity, 1)));
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: var(--wls-width);
+  height: var(--wls-height);
+  font-family: var(--font-body);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+.wl-preview {
+  position: relative;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+
+.wl-preview-frame {
+  position: relative;
+  flex: none;
+}
+
+.wheel-pills {
+  position: absolute;
+  left: var(--wls-bar-left);
+  top: var(--wls-bar-top);
+  width: var(--wls-bar-width);
+  height: var(--wls-bar-height);
+}
+
+.wheel-stage {
+  position: absolute;
+  left: var(--wls-wheel-left);
+  top: var(--wls-wheel-top);
+  width: var(--wls-wheel-size);
+  height: var(--wls-wheel-size);
+}
+
+.gwheel {
+  display: block;
+  overflow: visible;
+  outline: none;
+}
+
+.gwheel:focus-visible {
+  outline: var(--wheel-focus);
+  border-radius: 50%;
+}
+
+.gw-wedge-top { stop-color: var(--wl-wedge-color); stop-opacity: var(--wl-alpha); }
+.gw-wedge-bottom { stop-color: var(--wl-wedge-color); stop-opacity: calc(var(--wl-alpha) * var(--wl-wedge-fade)); }
+.gw-hub-top { stop-color: var(--wl-hub-top); stop-opacity: var(--wl-alpha); }
+.gw-hub-bottom { stop-color: var(--wl-hub-bottom); stop-opacity: var(--wl-alpha); }
+.gw-accent-core { stop-color: var(--accent); }
+.gw-accent-edge { stop-color: var(--accent-hover); }
+
+/* One crisp neutral 1 px hairline in real px; the selected wedge differs by accent fill only. */
+.gw-wedge, .gw-hub {
+  stroke: var(--wl-hairline);
+  stroke-width: var(--wl-hairline-width);
+  vector-effect: non-scaling-stroke;
+}
+
+.gw-content { color: var(--wl-ink); pointer-events: none; }
+.gw-active .gw-content { color: var(--on-accent); }
+
+.gw-label {
+  font-family: var(--font-body);
+  font-weight: var(--wheel-label-weight);
+  fill: currentColor;
+  text-anchor: middle;
+  dominant-baseline: central;
+}
+
+.gw-opening {
+  transform-box: view-box;
+  transform-origin: center;
+  animation: wheel-enter var(--wl-open-duration) ease-out backwards;
+}
+
+@keyframes wheel-enter {
+  from { opacity: 0; transform: scale(var(--wl-open-scale)); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+.wl-hub {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  color: var(--wl-ink);
+}
+
+.wl-thumb {
+  position: absolute;
+  left: var(--wls-thumb-left);
+  top: var(--wls-thumb-top);
+  width: var(--wls-thumb-size);
+  height: var(--wls-thumb-size);
+  border-radius: var(--wls-thumb-radius);
+  box-shadow: var(--wl-thumb-shadow);
+}
+
+.wl-hub-icon {
+  position: absolute;
+  left: var(--wls-hub-icon-left);
+  top: var(--wls-hub-icon-top);
+  width: var(--wls-hub-icon);
+  height: var(--wls-hub-icon);
+}
+
+/* File size only (the file name is in the chip below); a fixed integer box, no centring transform. */
+.wl-hub-text {
+  position: absolute;
+  left: var(--wls-hub-text-left);
+  top: var(--wls-hub-text-top);
+  width: var(--wls-hub-text-width);
+  overflow: hidden;
+  text-align: center;
+  text-overflow: ellipsis;
+  font-family: var(--font-mono);
+  font-size: var(--wls-hub-font);
+  font-weight: 500;
+  line-height: var(--wls-hub-line);
+  white-space: nowrap;
+}
+
+.wl-filename-probe {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: max-content;
+  visibility: hidden;
+  pointer-events: none;
+  white-space: nowrap;
+  font-family: var(--font-body);
+  font-size: var(--wls-chip-font);
+  font-weight: var(--wl-chip-font-weight);
+}
+
+.wl-filename {
+  position: absolute;
+  top: var(--wls-chip-top);
+  box-sizing: border-box;
+  height: var(--wls-chip-height);
+  padding-inline: var(--wls-chip-pad);
+  border-radius: var(--wbar-radius);
+  border: var(--wl-hairline-width) solid var(--wl-hairline);
+  background: rgb(var(--wl-bar-rgb) / var(--wl-alpha));
+  color: var(--wl-ink);
+  font-family: var(--font-body);
+  font-size: var(--wls-chip-font);
+  font-weight: var(--wl-chip-font-weight);
+  line-height: calc(var(--wls-chip-height) - 2 * var(--wl-hairline-width));
+}
+
+.wl-filename-text {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wl-tooltip {
+  position: absolute;
+  z-index: 1;
+  left: 0;
+  top: calc(100% + var(--wls-tooltip-gap));
+  box-sizing: border-box;
+  width: 100%;
+  padding: var(--wls-tooltip-pad);
+  border-radius: var(--wls-tooltip-radius);
+  background: var(--wl-tooltip-bg);
+  color: var(--wl-tooltip-fg);
+  overflow-wrap: anywhere;
+  text-align: center;
+  font-size: var(--wls-tooltip-font);
+  font-weight: var(--wl-chip-font-weight);
+  line-height: 1.35;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.wl-filename:is(:hover, :focus-visible) .wl-tooltip {
+  opacity: 1;
+  transition: opacity var(--wl-tooltip-duration) var(--wl-tooltip-delay) ease-out;
+}
+
+/* Bar track: frosted fill + one hairline; the selector is a clean raised neutral pill. */
+.seg.wheel-bar {
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  grid-auto-columns: minmax(0, 1fr);
+  background: rgb(var(--wl-bar-rgb) / var(--wl-alpha));
+  border: var(--wl-hairline-width) solid var(--wl-hairline);
+  box-shadow: none;
+  --seg-pad: var(--wls-bar-pad);
+  --seg-radius: var(--wbar-radius);
+  --seg-response: var(--wbar-response);
+  --seg-stretch: 0;
+  --seg-press: 1;
+  --seg-zeta: 1;
+}
+
+.seg.wheel-bar .sel { box-shadow: none; }
+.seg.wheel-bar .sel::before { display: none; }
+
+.seg.wheel-bar .sel::after {
+  background: var(--wbar-sel-bg);
+  border: 0;
+  box-shadow: var(--wbar-sel-shadow);
+}
+
+.wheel-bar .sel .glow { display: none; }
+
+.seg.wheel-bar button {
+  min-width: 0;
+  font-family: var(--font-body);
+  font-size: var(--wls-bar-font);
+  font-weight: var(--wbar-font-weight);
+  line-height: 1;
+  color: var(--wl-ink);
+  text-shadow: none;
+  padding: 0 var(--wls-tab-pad);
+  gap: var(--wls-tab-gap);
+  transition: none;
+}
+
+.seg.wheel-bar button:disabled { cursor: default; }
+/* Selected: accent on icon and label only. */
+.seg.wheel-bar button.on { color: var(--accent); }
+
+.seg.wheel-bar .ic {
+  display: block;
+  flex: none;
+  width: var(--wls-bar-icon);
+  height: var(--wls-bar-icon);
+}
+
+/* Never truncate the category name: the bar is sized so the label always fits. */
+.seg.wheel-bar .seg-tab-label {
+  flex: none;
+  line-height: calc(var(--wls-bar-height) - 2 * var(--wl-hairline-width) - 2 * var(--wls-bar-pad));
+  white-space: nowrap;
+}
+
+/* Key badge: Inter 500, plain neutral text on a subtle neutral chip; identical on the selected tab. */
+.seg.wheel-bar button:not(.on) .badge,
+.seg.wheel-bar button.on .badge {
+  display: block;
+  flex: none;
+  box-sizing: border-box;
+  height: var(--wls-badge-height);
+  margin-inline-start: calc(var(--wls-badge-gap) - var(--wls-tab-gap));
+  padding: 0 var(--wls-badge-pad);
+  border-radius: var(--wls-badge-radius);
+  background: var(--wbar-badge-bg);
+  color: var(--wbar-badge-fg);
+  font-family: var(--font-body);
+  font-size: var(--wls-badge-font);
+  font-weight: var(--wbar-badge-font-weight);
+  line-height: var(--wls-badge-height);
+  text-align: center;
+}
+
+.seg.wheel-bar button.on .badge {
+  background: var(--wbar-badge-on-bg);
+  color: var(--wbar-badge-on-fg);
+}
+
+html[data-motion="reduced"] .gw-opening { animation: none; }
+html[data-motion="reduced"] .wl-filename:is(:hover, :focus-visible) .wl-tooltip { transition: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .gw-opening { animation: none; }
+  .wl-filename:is(:hover, :focus-visible) .wl-tooltip { transition: none; }
+}

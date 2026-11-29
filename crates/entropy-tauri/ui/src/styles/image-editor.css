@@ -1,0 +1,69 @@
+/* The preview and side panel share one scrolling body; actions stay outside it. */
+.ie-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: var(--sp-4);
+  min-block-size: 100%;
+}
+
+.ie-preview {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-inline-size: 0;
+  margin: 0;
+}
+
+.ie-stage {
+  position: relative;
+  flex: 1;
+  min-block-size: var(--ie-stage-min);
+  overflow: hidden;
+  border: var(--hairline-width) solid var(--field-border);
+  border-radius: var(--group-radius);
+  background: var(--group-bg);
+}
+
+.ie-canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+  touch-action: none;
+}
+
+.ie-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--group-gap);
+  min-inline-size: 0;
+  padding-inline-start: var(--sp-4);
+  border-inline-start: var(--hairline-width) solid var(--hairline);
+}
+
+.ie-panel .ctl-settings-inset {
+  padding-inline: var(--sp-2);
+}
+
+.ie-panel .ctl-settings-row {
+  gap: var(--sp-2);
+}
+
+.ie-rotation {
+  margin-block: auto;
+}
+
+.ie-turns {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding-block: var(--row-padding);
+}
+
+.ie-degrees {
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: var(--tech-size);
+}

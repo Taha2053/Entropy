@@ -58,7 +58,7 @@ pub enum TriggerStatus {
 
 #[cfg(unix)]
 pub fn trigger_status() -> TriggerStatus {
-    if crate::platform::is_wayland_session() {
+    if entropy_desktop::platform::is_wayland_session() {
         TriggerStatus::WaylandUnavailable
     } else if TRIGGERS_PAUSED.load(Ordering::Relaxed) {
         TriggerStatus::Paused
@@ -74,7 +74,7 @@ pub fn set_triggers_paused(paused: bool) {
 
 #[cfg(unix)]
 pub fn triggers_paused() -> bool {
-    crate::platform::is_wayland_session() || TRIGGERS_PAUSED.load(Ordering::Relaxed)
+    entropy_desktop::platform::is_wayland_session() || TRIGGERS_PAUSED.load(Ordering::Relaxed)
 }
 
 #[cfg(unix)]
@@ -124,7 +124,7 @@ fn activate_menu_item(app: &adw::Application, id: i32) {
     match id {
         1 => app.activate(),
         2 => {
-            if !crate::platform::is_wayland_session() {
+            if !entropy_desktop::platform::is_wayland_session() {
                 TRIGGERS_PAUSED.fetch_xor(true, Ordering::Relaxed);
             }
         }

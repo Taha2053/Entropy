@@ -1,0 +1,162 @@
+name: Tauri package
+# Manual only. Builds the experimental Tauri-frontend migration packages as workflow artifacts.
+# It never publishes a release and never produces the artifact names release.yml publishes
+# (entropy_*_amd64.deb, Entropy-*-x64-setup.exe), so the retained GTK release path is untouched.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without leading v (default: Cargo.toml version + -ci.<run number>)"
+        required: false
+        type: string
+concurrency:
+  group: tauri-package-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            v="$INPUT_VERSION"
+          else
+            base=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+            v="${base}-ci.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Building version $v"
+
+  linux-deb:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      ENTROPY_CACHE_DIR: ${{ github.workspace }}/.ci-cache
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: .ci-cache
+          key: linux-dl-${{ hashFiles('packaging/engines/*.lock.json') }}
+          restore-keys: linux-dl-
+      - name: Install Tauri build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config build-essential python3 binutils dpkg-dev \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: crates/entropy-tauri/ui/package-lock.json
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: tauri-linux
+      - name: Prefetch engine mirror
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci/prefetch-mirror.sh "$ENTROPY_CACHE_DIR"
+      - name: Build entropy-tauri .deb
+        env:
+          # .cargo/config.toml points at a developer-local .sysroot; use system pkg-config here.
+          PKG_CONFIG_PATH: /usr/lib/x86_64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+          LIBRARY_PATH: /usr/lib/x86_64-linux-gnu
+        run: scripts/ci/build-tauri-linux.sh "${{ needs.version.outputs.version }}" "$RUNNER_TEMP/out"
+      - name: Clean-install check
+        run: scripts/test-tauri-deb-clean.sh "$(ls "$RUNNER_TEMP"/out/entropy-tauri_*_amd64.deb)" 24.04
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tauri-linux-deb
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+
+  windows-stage:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      ENTROPY_CACHE_DIR: ${{ github.workspace }}/.ci-cache
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: .ci-cache
+          key: windows-dl-${{ hashFiles('packaging/windows/*.lock.json') }}
+          restore-keys: windows-dl-
+      - name: Install staging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ca-certificates curl xz-utils zstd 7zip python3 python3-olefile
+      - name: Prefetch engine mirror
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci/prefetch-mirror.sh "$ENTROPY_CACHE_DIR"
+      - name: Stage Windows engines (download, verify, stage; nothing is executed)
+        run: scripts/ci/build-tauri-windows-stage.sh "$RUNNER_TEMP/stage-out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tauri-windows-engine-stage
+          path: ${{ runner.temp }}/stage-out/*
+          if-no-files-found: error
+
+  windows-installer:
+    needs: [version, windows-stage]
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: tauri-windows-engine-stage
+          path: ${{ runner.temp }}/stage-in
+      - name: Verify and extract the engine stage
+        shell: pwsh
+        run: |
+          $in = "$env:RUNNER_TEMP\stage-in"
+          $expected = (Get-Content "$in\entropy-windows-engine-stage.tar.sha256").Split(' ')[0]
+          $actual = (Get-FileHash "$in\entropy-windows-engine-stage.tar" -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $expected) { throw "engine stage tar hash mismatch" }
+          New-Item -ItemType Directory "$env:RUNNER_TEMP\engine-stage" | Out-Null
+          tar -xf "$in\entropy-windows-engine-stage.tar" -C "$env:RUNNER_TEMP\engine-stage"
+          if ($LASTEXITCODE -ne 0) { throw "tar extraction failed" }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: crates/entropy-tauri/ui/package-lock.json
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: tauri-windows-installer
+      - name: Install tauri-cli (pinned)
+        run: cargo install tauri-cli --version "=2.12.6" --locked
+      - name: Install frontend dependencies
+        shell: bash
+        run: npm --prefix crates/entropy-tauri/ui ci --ignore-scripts
+      - name: Build NSIS installer (native Windows; per-machine; WebView2 prerequisite, no downloads)
+        shell: pwsh
+        run: >
+          python scripts/build-tauri-windows.py
+          --stage "$env:RUNNER_TEMP\engine-stage"
+          --version "${{ needs.version.outputs.version }}"
+          --output-dir "$env:RUNNER_TEMP\out"
+          --target-dir "$env:RUNNER_TEMP\entropy-tauri-target"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tauri-windows-installer
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error

@@ -8,6 +8,12 @@ GTK and libadwaita are normal desktop runtime requirements. Every file-processin
 
 KDE Plasma / X11 supports the signature drag gesture through an active XDND v5 destination, not passive payload observation. XFixes reports `XdndSelection` owner changes; button-1 state and pointer motion establish a drag; an override-redirect `XdndAware` window maps under the cursor before Dolphin resolves its target. The destination accepts only `text/uri-list`, negotiates Copy exclusively, validates every local filesystem object, and unmaps on every terminal state. Shift, Ctrl, and Alt state selects the wheel category without reading key content. Wayland intentionally disables this global trigger because its compositor security model does not expose equivalent positioning or cross-client drag targeting; KIO ServiceMenu and Nautilus actions launch the preselected overlay there.
 
+On XRes 1.2 servers, the XDND adapter identifies the source's local process and
+ignores drags owned by Entropy before mapping the destination. Internal page
+reordering must not be intercepted by the global wheel. This is source
+eligibility, not a change to the hold/release state machines or Copy-only drop
+negotiation; Windows already limits drag-origin probing to Explorer surfaces.
+
 ## Workspace
 
 - `entropy-core`: platform-independent file detection, capability registry, operation values, configuration, and organizer document model.
@@ -15,6 +21,112 @@ KDE Plasma / X11 supports the signature drag gesture through an active XDND v5 d
 - `entropy-app`: GTK/libadwaita UI and Linux desktop adapters. No processing algorithms live here.
 
 Only these three crates are allowed initially. A new crate requires a demonstrated build or ownership boundary.
+
+### Tauri migration branch
+
+GTK remains the supported frontend until all migration acceptance checks pass.
+The in-progress migration adds two concrete ownership boundaries:
+
+- `entropy-desktop`: shared processing bridge, selection detection, private bundle
+  location and native X11/Windows trigger adapters. It may use desktop APIs behind
+  platform guards, but imports no GTK/libadwaita UI.
+- `entropy-tauri`: Tauri v2 windows, tray, scoped commands and React/Tailwind
+  presentation. Its frontend reuses the local website's glass components and
+  bundled assets; see root `DESIGN.md` and `design-tokens.json`.
+
+`entropy-core` and `entropy-engine` remain independent of both frontend toolkits
+and desktop APIs. Native gesture state machines are shared rather than rewritten
+in JavaScript. Migration source presence does not establish feature parity.
+
+The GTK and Tauri file-action adapters call the same bounded
+`entropy-desktop::file_ops` routines and native terminal launcher. Extraction
+does not change Copy/Duplicate/Move algorithms, collision handling, budgets or
+cross-device Move behavior.
+
+Launcher resolution, autostart overrides, desktop service-menu generation and
+Windows registry integration now live in `entropy-desktop::platform`; GTK and
+Tauri reuse that implementation. Settings read the native startup state at
+startup. Only a changed login preference edits its OS entry, so unrelated saves
+do not replace an existing installed launcher.
+
+Explicit launches share `entropy-desktop::launch` with GTK. The Tauri daemon
+forwards native argv and the caller's working directory through a bounded local
+socket/named pipe, without UTF-8 conversion. Frames cap at 4 MiB with a three-second
+I/O budget. Linux authenticates both peers by effective UID; Windows namespaces
+by SID/session, restricts the pipe DACL and verifies the server owner. Explorer
+batching reuses the original coalescer and quiet period.
+
+Explicit wheel sessions use an opaque token and native selection/hit testing.
+Only these sessions take focus; modifier/drag sessions remain passive. The
+committed renderer acknowledges readiness before an explicit window is shown.
+Paths never round-trip through the renderer to choose an action.
+
+Default launches preserve GTK's activation policy: Welcome until onboarding is
+completed, Settings afterwards. Explicit daemon launches stay windowless.
+The X11 wheel's GTK widget is realized at startup, allocating its native surface
+without mapping/focusing it; the first trigger reuses that surface rather than
+paying first-show realization cost.
+
+GTK and Tauri share the job-notification message policy. Tauri delivers finished
+job notifications through its native SDK from the backend event bridge, honoring
+the saved enable flag. Notification preparation failures use the existing status
+channel; actual delivery is asynchronous. No notification IPC permission is
+granted to frontend windows.
+Essential action-error notifications remain enabled independently of optional
+job-result notifications, matching GTK's windowless-daemon behavior.
+
+The Tauri processing event bridge blocks on its existing bounded channel after
+engine initialization; it does not poll at idle. GTK retains its nonblocking
+main-loop receiver. Both consumers use the same processing worker and shutdown
+cancellation semantics.
+
+Tauri history output access uses bounded native job-ID/output-index references.
+Rendered paths and errors are display-only UTF-8 strings; native paths never
+round-trip through the renderer. Opening an output revalidates its cached path
+before using the platform file association. The deferred main window requests
+current-session results even when persistent history is disabled, and finished
+rows obey the existing history limit without discarding active jobs.
+
+Wheel sound is native presentation feedback, not an engine operation. Linux
+keeps bounded overlapping playback processes and one private cached asset;
+shutdown kills and reaps only owned players. Windows plays the embedded wave
+asynchronously through its system API. Idle playback leaves no polling thread.
+
+Local application shortcuts observe only the main window's own key events.
+Native code parses the saved GTK-style accelerator schema and owns remembered
+file/action snapshots; the renderer sends a closed intent, never paths or an
+arbitrary operation. Picker and repeat validation run off the async/UI loops.
+Snapshots share path ownership and repeat revalidates current files and catalog
+availability. Obsolete renderer path/action commands have been removed.
+
+Native sharing resides in `entropy-desktop::share`, with the existing bounded
+OBEX client in `entropy-desktop::obex`. Frontends provide UI-thread dispatch and
+the Windows owner handle through `ShareHost`. Linux retains the absolute-path
+desktop recipient picker and validated private ZIP staging; Windows retains the
+system share sheet and Bluetooth device picker/RFCOMM transport. No processing
+engine lookup or conversion algorithm changes.
+
+The native shelf keeps a 500-item opaque-ID model and revalidates its paths before
+Copy-only OS drags. GTK consumes the physical release during a native drag, so
+drag-end clears the originating WebView's local press outside its content before
+accepting another click. This dispatch never changes global pointer/button state
+or the desktop gesture state machines. Shelf close clears its model and hides
+the reusable utility window.
+
+Tauri editors keep input paths in native sessions. Their commands require the
+dedicated window label and session ID; renderers receive display metadata,
+opaque page IDs and bounded preview bytes. Image edits reuse typed engine
+options. The PDF organizer reuses `OrganizerDocument`, structural exports and
+the isolated parser. The Tauri binary handles PDF-worker mode before starting
+any GUI, just like the retained GTK entrypoint.
+
+Image previews are EXIF-oriented RGBA with a maximum edge of 1400 pixels. PDF
+previews retain the GTK 160×208/32 MiB per-PNG bounds; native and browser encoded
+caches each cap at 128 MiB. The browser rejects a preview when its active set
+fills the budget rather than repeatedly evicting and requesting visible pages.
+Only image CSP sources gain `blob:` for these previews; no renderer filesystem
+or shell permission is introduced.
+
 
 ## Stable domain interfaces
 
@@ -88,7 +200,7 @@ pub trait OutputValidator: Send + Sync {
 
 ## Required invariants
 
-1. Read type signatures from bounded file headers; extension is only a hint. Mixed selections receive the intersection of per-file capabilities.
+1. Read type signatures from bounded file headers; extension is only a hint. A wheel is offered only when every selected file has the same detected format (`selection_formats_compatible`: same kind and canonical content MIME, with aliases such as JPG/JPEG and TIF/TIFF folded together, and the extension compared only for generic `text/plain`). Mixed formats, even within one kind, and multi-file selections whose format cannot be established receive no wheel in any category; a single file always keeps its file actions. `wheel_items_for_category` is the one catalog boundary all frontends use.
 2. Inputs are read-only. A job stages output in a hidden sibling on the destination filesystem, validates it, then publishes with no-clobber semantics. Cancellation or failure removes staging data.
 3. Engine paths come only from `EngineBundle::from_install_root` / `EngineBundle::open`, which verify SHA-256, ELF identity, private `$ORIGIN` RPATHs, SONAMEs, ancestors, and resource trees (see `docs/PACKAGING.md`). Missing or unverified engines fail closed. Child processes run without a shell or `PATH`, with `env_clear`, a private 0700 `TMPDIR`/`HOME`/XDG root, rlimits, their own process group, and (Linux x86-64) a seccomp filter denying IP sockets and `io_uring`.
 4. Scheduler concurrency is bounded by persisted settings. Each job has a cancellation token and immutable request. Progress is monotonic and never implies success.

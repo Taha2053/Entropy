@@ -35,33 +35,14 @@ pub const WHEEL_TOP_PADDING: f64 = 62.0;
 /// Extra vertical space in the widget allocation for top buttons and bottom badge.
 pub const WHEEL_EXTRA_HEIGHT: f64 = 96.0;
 
-/// Format byte count into human-readable representation (e.g. "310 KB", "1.4 MB").
-pub fn format_file_size(bytes: u64) -> String {
-    if bytes == 0 {
-        return String::new();
-    }
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.0} KB", (bytes as f64) / 1024.0)
-    } else if bytes < 1024 * 1024 * 1024 {
-        format!("{:.1} MB", (bytes as f64) / (1024.0 * 1024.0))
-    } else {
-        format!("{:.2} GB", (bytes as f64) / (1024.0 * 1024.0 * 1024.0))
-    }
-}
-/// Wheel outer ring radius as a fraction of widget diameter.
-const RING_DIAMETER_RATIO: f64 = 0.74;
-/// Center dead-zone radius as a fraction of the outer radius. Large enough
-/// for the hub to show the selected short label inside the cancel zone.
-const DEAD_ZONE_FRACTION: f64 = 0.38;
+pub use entropy_core::wheel::{
+    DEAD_ZONE_FRACTION, HitZone, MAX_WEDGES, RING_DIAMETER_RATIO, format_file_size, hit_test,
+};
 const SELECTED_EXPAND_PX: f64 = 3.0;
 /// Visual gap between neighbouring petals and between petals and hub.
 const PETAL_GAP_PX: f64 = 5.0;
 /// Minimum clearance between a petal label box and its petal outline.
 const LABEL_MARGIN_PX: f64 = 3.0;
-/// Ten 36° wedges remain readable at the minimum supported size.
-const MAX_WEDGES: usize = 10;
 
 // ── Animation durations ─────────────────────────────────────────────
 
@@ -97,80 +78,6 @@ const PALETTE_DARK: Palette = Palette {
     petal_bottom: (0.173, 0.184, 0.212), // #2C2F36
     edge: (1.0, 1.0, 1.0, 0.07),
 };
-
-// ── Hit testing ─────────────────────────────────────────────────────
-
-/// Result of polar hit-testing a point against the wheel geometry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HitZone {
-    /// Inside the center dead zone – cancels the selection.
-    Center,
-    /// Inside wedge at the given zero-based index.
-    Wedge(usize),
-    /// Outside the wheel entirely.
-    Outside,
-}
-
-/// Pure, deterministic hit-test against wheel geometry.
-///
-/// `point` is relative to the wheel centre (positive-x right,
-/// positive-y down in screen coordinates). `outer_radius` and
-/// `inner_radius` define the ring boundaries. `wedge_count` is the
-/// number of displayed wedges (1..=MAX_WEDGES).
-///
-/// Wedges are laid out starting from −π/2 (top of screen), proceeding
-/// clockwise. Each wedge spans `TAU / wedge_count` radians.
-pub fn hit_test(
-    point: (f64, f64),
-    outer_radius: f64,
-    inner_radius: f64,
-    wedge_count: usize,
-) -> HitZone {
-    if wedge_count == 0
-        || wedge_count > MAX_WEDGES
-        || !point.0.is_finite()
-        || !point.1.is_finite()
-        || !outer_radius.is_finite()
-        || !inner_radius.is_finite()
-        || outer_radius <= 0.0
-        || inner_radius < 0.0
-        || inner_radius >= outer_radius
-    {
-        return HitZone::Outside;
-    }
-    let (x, y) = point;
-    let dist_sq = x * x + y * y;
-
-    // Inner boundary: centre dead zone (inclusive).
-    if dist_sq <= inner_radius * inner_radius {
-        return HitZone::Center;
-    }
-    // Outer boundary: outside (exclusive on the boundary → inside).
-    if dist_sq > outer_radius * outer_radius {
-        return HitZone::Outside;
-    }
-
-    // Direct polar angle clockwise from 12 o'clock (top = -y).
-    // `x.atan2(-y)` gives 0 at top, π/2 at right (+x), π at bottom (+y),
-    // and -π/2 at left (-x), increasing clockwise.
-    let mut angle = x.atan2(-y);
-    if angle < 0.0 {
-        angle += TAU;
-    }
-    if angle >= TAU || angle <= 0.0 {
-        angle = 0.0;
-    }
-    let wedge_angle = TAU / wedge_count as f64;
-    let mut val = angle / wedge_angle;
-    // Snap to nearest integer if within floating-point error of a boundary
-    // to preserve deterministic clockwise boundary assignment.
-    let nearest = val.round();
-    if (val - nearest).abs() < 1e-9 {
-        val = nearest;
-    }
-    let idx = (val as usize) % wedge_count;
-    HitZone::Wedge(idx)
-}
 
 // ── Wheel entry ─────────────────────────────────────────────────────
 
@@ -251,6 +158,7 @@ enum WheelState {
 }
 struct CategoryChipWidgets {
     unit: gtk::Box,
+    icon: gtk::Image,
     keycap: gtk::Label,
     desc: gtk::Label,
 }
@@ -381,26 +289,32 @@ impl RadialWheel {
         selection_badge.set_can_target(false);
         content.put(&selection_badge, 0.0, 0.0);
 
-        // Modifier hints above the wheel: one compact row of
-        // "Shift Convert · Ctrl Tools · Alt Actions" pills.
+        // Category switcher above the wheel: one pill-shaped track. Every
+        // category shows its icon; the active one is a raised inner pill that
+        // also shows its name and the modifier key that selects it.
         let category_chip_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(4)
+            .spacing(2)
             .halign(gtk::Align::Center)
             .css_classes(["wheel-category-chips"])
             .build();
-        let chip_data = [("Shift", "Convert"), ("Ctrl", "Tools"), ("Alt", "Actions")];
+        let chip_data = [
+            ("Shift", "Convert", "entropy-convert-symbolic"),
+            ("Ctrl", "Tools", "entropy-advanced-symbolic"),
+            ("Alt", "Actions", "entropy-folder-symbolic"),
+        ];
         let mut category_chips = Vec::new();
-        for (key, desc_text) in chip_data {
+        for (key, desc_text, icon_name) in chip_data {
             let unit = gtk::Box::builder()
                 .orientation(gtk::Orientation::Horizontal)
-                .spacing(5)
+                .spacing(6)
                 .valign(gtk::Align::Center)
                 .css_classes(["wheel-category-unit"])
                 .build();
-            let keycap = gtk::Label::builder()
-                .label(key)
-                .css_classes(["wheel-keycap"])
+            let icon = gtk::Image::builder()
+                .icon_name(icon_name)
+                .pixel_size(16)
+                .css_classes(["wheel-category-icon"])
                 .valign(gtk::Align::Center)
                 .build();
             let desc = gtk::Label::builder()
@@ -408,13 +322,24 @@ impl RadialWheel {
                 .css_classes(["wheel-keycap-desc"])
                 .valign(gtk::Align::Center)
                 .build();
-            unit.append(&keycap);
+            let keycap = gtk::Label::builder()
+                .label(key)
+                .css_classes(["wheel-keycap"])
+                .valign(gtk::Align::Center)
+                .build();
+            unit.append(&icon);
             unit.append(&desc);
+            unit.append(&keycap);
             unit.update_property(&[gtk::accessible::Property::Label(&format!(
                 "Hold {key} for {desc_text}"
             ))]);
             category_chip_box.append(&unit);
-            category_chips.push(CategoryChipWidgets { unit, keycap, desc });
+            category_chips.push(CategoryChipWidgets {
+                unit,
+                icon,
+                keycap,
+                desc,
+            });
         }
         category_chip_box.set_can_target(false);
         content.put(&category_chip_box, 0.0, 0.0);
@@ -452,7 +377,7 @@ impl RadialWheel {
             select_tick: RefCell::new(None),
             pointer_held: Cell::new(false),
             is_dark: Cell::new(false),
-            accent: Cell::new((0.192, 0.341, 0.835)), // #3157D5
+            accent: Cell::new((0.141, 0.278, 0.961)), // #2447F5
             on_action_activate: RefCell::new(None),
             on_cancel: RefCell::new(None),
             wheel_size: Cell::new(DEFAULT_WHEEL_SIZE),
@@ -669,7 +594,7 @@ impl RadialWheel {
                         crate::file_actions::bluetooth_send_available()
                     }
                     WheelAction::FileAction(FileManagementAction::Terminal) => {
-                        crate::file_actions::terminal_available()
+                        entropy_desktop::terminal::available()
                     }
                     _ => true,
                 })
@@ -1000,18 +925,8 @@ fn position_static_widgets(inner: &WheelInner) {
     let ring_bottom = cy + outer + SELECTED_EXPAND_PX + 6.0;
     let side_width = size - 12.0;
 
-    // Modifier hints: every hint shows its word when the row fits; otherwise
-    // inactive hints collapse to their key so the row never exceeds the wheel.
-    for chip in &inner.category_chips {
-        chip.desc.set_visible(true);
-    }
-    let (mut cw, mut ch) = natural_size(&inner.category_chip_box);
-    if cw > side_width {
-        for chip in &inner.category_chips {
-            chip.desc.set_visible(chip.unit.has_css_class("active"));
-        }
-        (cw, ch) = natural_size(&inner.category_chip_box);
-    }
+    // Category switcher: only the active pill carries words (set in update_hub).
+    let (cw, ch) = natural_size(&inner.category_chip_box);
     inner.content.move_(
         &inner.category_chip_box,
         (cx - cw / 2.0).max(0.0),
@@ -1307,6 +1222,7 @@ fn update_hub(inner: &WheelInner) {
         let active = index == active_chip;
         for widget in [
             chip.unit.upcast_ref::<gtk::Widget>(),
+            chip.icon.upcast_ref(),
             chip.keycap.upcast_ref(),
             chip.desc.upcast_ref(),
         ] {
@@ -1316,6 +1232,8 @@ fn update_hub(inner: &WheelInner) {
                 widget.remove_css_class("active");
             }
         }
+        chip.desc.set_visible(active);
+        chip.keycap.set_visible(active);
         chip.unit
             .update_state(&[gtk::accessible::State::Selected(Some(active))]);
     }

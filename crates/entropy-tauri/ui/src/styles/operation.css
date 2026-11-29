@@ -1,0 +1,68 @@
+/* Shared chrome for operation, metadata, and image editing windows. */
+.tool-window {
+  overflow: hidden;
+}
+
+.tool-form {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-block-size: 0;
+}
+
+.tool-body {
+  padding: var(--content-padding-top) var(--content-padding-x) var(--sp-5);
+}
+
+.tool-note {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: var(--hint-size);
+  line-height: var(--hint-leading);
+  overflow-wrap: anywhere;
+}
+
+.tool-body > .tool-note + .ctl-settings-group {
+  margin-block-start: var(--group-gap);
+}
+
+.tool-body .ctl-row-control {
+  flex: 0 1 60%;
+}
+
+.tool-body .ctl-row-control > :is(.ctl-field-stack, .ctl-select, .ctl-error) {
+  inline-size: 100%;
+  min-inline-size: 0;
+}
+
+.ctl-settings-inset > .tool-note {
+  padding-block: var(--row-padding);
+}
+
+.op-static {
+  inline-size: 100%;
+  text-align: end;
+  overflow-wrap: anywhere;
+}
+
+.tool-footer {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--content-padding-x);
+  border-block-start: var(--hairline-width) solid var(--hairline);
+}
+
+.tool-footer .tool-error {
+  flex: 1;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.tool-actions {
+  display: flex;
+  flex: none;
+  gap: var(--sp-2);
+}

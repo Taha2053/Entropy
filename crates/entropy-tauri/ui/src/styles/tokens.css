@@ -1,0 +1,748 @@
+/* Entropy desktop design tokens (DESIGN.md). Fonts are self-hosted latin woff2. */
+@font-face {
+  font-family: "Instrument Serif";
+  src: url("/fonts/instrument-serif-latin-400-normal.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Instrument Serif";
+  src: url("/fonts/instrument-serif-latin-400-italic.woff2") format("woff2");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Inter";
+  src: url("/fonts/inter-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "DM Mono";
+  src: url("/fonts/dm-mono-latin-400-normal.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "DM Mono";
+  src: url("/fonts/dm-mono-latin-500-normal.woff2") format("woff2");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+/* Metric-matched fallbacks (size-adjust from the woff2 files vs Arial/Times/Courier metrics) so the swap does not shift layout. */
+@font-face {
+  font-family: "Inter Fallback";
+  src: local("Arial"), local("Liberation Sans"), local("Helvetica");
+  /* Approximate metric match against Arial; local fallback metrics vary. */
+  size-adjust: 107%;
+  ascent-override: 90.5%;
+  descent-override: 22.5%;
+  line-gap-override: 0%;
+}
+@font-face {
+  font-family: "Instrument Serif Fallback";
+  src: local("Times New Roman"), local("Liberation Serif"), local("Times");
+  font-style: normal;
+  size-adjust: 84.64%;
+  ascent-override: 116.96%;
+  descent-override: 36.63%;
+  line-gap-override: 0%;
+}
+@font-face {
+  font-family: "Instrument Serif Fallback";
+  src: local("Times New Roman Italic"), local("Liberation Serif Italic"), local("Times New Roman"), local("Liberation Serif");
+  font-style: italic;
+  size-adjust: 89.39%;
+  ascent-override: 110.75%;
+  descent-override: 34.68%;
+  line-gap-override: 0%;
+}
+@font-face {
+  font-family: "DM Mono Fallback";
+  src: local("Courier New"), local("Liberation Mono"), local("Courier");
+  size-adjust: 99.98%;
+  ascent-override: 99.22%;
+  descent-override: 31.01%;
+  line-gap-override: 0%;
+}
+
+:root {
+  color-scheme: light;
+
+  /* Fonts */
+  /* Font stacks: stable aliases. The saved heading/body choice (html[data-heading-font], html[data-body-font]) picks one below. */
+  --font-stack-serif: "Instrument Serif", "Instrument Serif Fallback", ui-serif, Georgia, serif;
+  --font-stack-sans: "Inter", "Inter Fallback", system-ui, sans-serif;
+  --font-stack-mono: "DM Mono", "DM Mono Fallback", ui-monospace, monospace;
+  --font-display: var(--font-stack-serif);
+  --font-body: var(--font-stack-sans);
+  --font-mono: var(--font-stack-mono);
+  --leading-tight: 1;
+  --leading-snug: 1.25;
+  --measure: 34ch;
+  --wordmark-logo: 22px;
+  --wordmark-gap: 8px;
+
+  /* Demo desktop (dark wallpaper) */
+  --desk-ink: oklch(97% 0.01 80);
+  --desk-line: rgb(255 255 255 / 0.12);
+  --desk-toast: rgb(20 18 14 / 0.84);
+
+  /* Spacing (4px scale) */
+  --s-10: 40px;
+  --s-14: 56px;
+  --s-16: 64px;
+  /* Pinned wheel: radius, and hub x as a fraction of the radius (crop by the left edge). */
+  --wheel-r: min(62dvh, 34vw);
+  --wheel-cx: 0.46;
+
+  /* Radii */
+  --shadow-desk: 0 0 0 1px rgb(0 0 0 / 0.08), 0 30px 60px -36px rgb(40 30 10 / 0.55);
+  --shadow-wheel: 0 26px 60px -14px rgb(0 0 0 / 0.65);
+  --shadow-file: 0 4px 8px rgb(0 0 0 / 0.4);
+  --shadow-text-on-photo: 0 1px 2px rgb(0 0 0 / 0.6);
+
+  /* Image editor: retained stage margin/hit geometry; crop paint from mockup 22. */
+  --ie-margin: 16px;
+  --ie-hit: 10px;
+  --ie-handle: 12px;
+  --ie-handle-width: 3px;
+  --ie-edge-width: 1.5px;
+  --ie-guide-width: 1px;
+  --ie-dim: rgba(0, 0, 0, 0.55);
+  --ie-edge: rgba(255, 255, 255, 0.95);
+  --ie-guide: rgba(255, 255, 255, 0.35);
+  --ie-handle-fill: rgba(255, 255, 255, 1);
+  --ie-stage-min: 240px;
+  /* Compact application controls, retained from app.css. */
+  --app-control-leading: 1.2;
+  --kbd-shadow: inset 0 -1px 0 var(--line);
+
+  /* Glow (pre-rendered gradients, never blur filters) */
+  --glow: var(--accent-soft);
+  --glow-soft: var(--accent-soft);
+  --glow-sky: oklch(82% 0.08 250 / .55);
+  --glow-peach: oklch(84% 0.08 60 / .5);
+  --rings-opacity: 0.07;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-pop: cubic-bezier(0.2, 0.9, 0.3, 1.15);
+  --dur-fade: 0.45s;
+  /* Springs (read by JS): angular frequency; higher = faster settle. */
+  --spring-wheel: 11;
+}
+
+/* Saved typeface choices (set by useAppearance). Heading and body resolve independently; defaults are serif / sans. */
+:root[data-heading-font="sans"] { --font-display: var(--font-stack-sans); }
+:root[data-heading-font="mono"] { --font-display: var(--font-stack-mono); }
+:root[data-body-font="mono"] { --font-body: var(--font-stack-mono); }
+
+/*
+ * Glass bar and wheel: values from ENTROPY_GLASS_SPEC.md (final, approved).
+ * Do not change without sign-off. Numbers without units are read by JS.
+ */
+:root {
+  --glass-font: var(--font-body);
+  --glass-ink: #0f1530;
+  --glass-accent: #2447f5;
+
+  /* Bar: spring and behaviour */
+  --seg-response: 0.28;
+  --seg-zeta: 0.82;
+  --seg-stretch: 5; /* % max scaleX while fast; scaleY shrinks by 0.45x */
+  --seg-stretch-y: 0.45;
+  --seg-stretch-speed: 2200; /* px/s for full stretch */
+  --seg-press: 1.06;
+  --seg-press-response: 0.15;
+  --seg-glow: 0.6;
+  --seg-clear: 0.35;
+  --seg-rubber: 0.55;
+  --seg-lookahead: 0.15; /* s */
+  --seg-drag-threshold: 4; /* px */
+  --seg-velocity-window: 90; /* ms */
+  --seg-release-stale: 80; /* ms */
+
+  /* Bar: look */
+  --seg-pad: 4px;
+  --seg-width: 560px;
+  --seg-width-small: 420px;
+  --seg-radius-multi: 26px; /* site addition: track radius for the two-line category bar */
+  --seg-radius: 999px;
+  --seg-track:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.3), rgba(255, 255, 255, 0) 46%),
+    linear-gradient(180deg, rgba(104, 140, 242, 0.78), rgba(66, 104, 226, 0.66));
+  --seg-track-border: 1px solid rgba(70, 106, 226, 0.55);
+  --seg-track-shadow:
+    inset 0 1px 0 rgba(196, 214, 255, 0.65), inset 0 -8px 14px -8px rgba(160, 186, 255, 0.3),
+    0 1px 2px rgba(20, 30, 80, 0.08), 0 16px 34px -12px rgba(49, 87, 213, 0.45);
+  --seg-sel-shadow:
+    inset 0 1px 0 rgba(176, 198, 255, 0.9), inset 0 0 0 1px rgba(120, 152, 246, 0.55),
+    0 6px 16px -4px rgba(49, 87, 213, 0.38), 0 1px 2px rgba(20, 30, 80, 0.14);
+  --seg-sel-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.97), rgba(226, 235, 255, 0.78));
+  --seg-sel-specular: radial-gradient(120% 150% at 14% 0%, rgba(255, 255, 255, 0.95), rgba(255, 255, 255, 0) 52%);
+  --seg-sel-inner-glow: 120 155 255; /* rgb, alpha = glow x 0.5 */
+  --seg-sel-tint: linear-gradient(135deg, rgba(255, 255, 255, 0) 55%, rgba(49, 87, 213, 0.1));
+  --seg-halo: radial-gradient(closest-side, rgba(255, 255, 255, 0.95), rgba(214, 226, 255, 0.5) 52%, rgba(214, 226, 255, 0) 100%);
+  --seg-halo-inset: -16px -20px;
+  --seg-label: rgba(255, 255, 255, 0.86);
+  --seg-label-shadow: 0 1px 1px rgba(20, 40, 130, 0.25);
+  --seg-label-on: var(--glass-ink);
+  --seg-label-size: 14px;
+  --seg-label-weight: 500;
+  --seg-label-dur: 120ms;
+  --seg-button-pad: 11px 6px;
+  --seg-button-gap: 7px;
+  --seg-icon-size: 16px;
+  --seg-icon-stroke: 1.9;
+  --seg-badge-size: 10.5px;
+  --seg-badge-pad: 4px 6px;
+  --seg-badge-bg-on: var(--glass-accent);
+  --seg-badge-fg-on: #fff;
+  --seg-badge-bg: rgba(255, 255, 255, 0.22);
+  --seg-badge-fg: rgba(255, 255, 255, 0.9);
+  --seg-focus: 2px solid var(--glass-accent);
+}
+
+/*
+ * Wheel window (DESIGN.md "Wheel window"). Native layout is mirrored in wheel.rs.
+ * Lengths below are design values at the 300 px diameter; ui/src/components/wheel/layout.ts
+ * multiplies them by the size unit and rounds to whole device-independent px (no zoom, no scale).
+ */
+:root {
+  --wl-width: 400px;
+  --wl-height: 480px;
+  --wl-center-y: 225px;
+  --wl-max-size: 400;
+  --wl-bar-gap: 15px;
+  --wl-chip-gap: 14px;
+  --wl-chip-height: 26px;
+  --wl-chip-max: 240px;
+  --wl-chip-pad: 12px;
+  --wl-chip-font-size: 12px;
+  --wl-chip-font-weight: 500;
+  --wl-font-min: 11px;
+  --wl-badge-font-min: 10px;
+  --wl-tooltip-delay: 500ms;
+  --wl-tooltip-duration: 140ms;
+  --wl-tooltip-pad-y: 4px;
+  --wl-tooltip-pad-x: 8px;
+  --wl-tooltip-radius: 6px;
+  --wl-tooltip-gap: 6px;
+  --wl-tooltip-bg: rgba(29, 31, 42, .92);
+  --wl-tooltip-fg: #fff;
+  --wl-open-duration: 120ms;
+  --wl-open-scale: 0.94;
+
+  /* SVG design units, centred on its viewBox origin. */
+  --wheel-diameter: 300;
+  --wheel-r-in: 60;
+  --wheel-hub-r: 54;
+  --wheel-gap: 3.5;
+  --wheel-outer-fillet: 10;
+  --wheel-inner-fillet: 6;
+  --wheel-pop: 7;
+  --wheel-accent-gradient-radius: .7;
+  --wheel-response: .12;
+  --wheel-content-r: 107;
+  --wheel-icon-dy: -11;
+  --wheel-icon-size: 22;
+  --wheel-icon-stroke: 1.5;
+  --wheel-label-dy: 12;
+  --wheel-label-line: 14;
+  --wheel-label-wrap: 9;
+  --wheel-label-size: 13;
+  --wheel-label-weight: 600;
+  --wheel-focus: 2px solid var(--accent);
+
+  /*
+   * Surfaces (wedges, hub, bar track, filename chip) are near-opaque so content behind never hurts
+   * readability. The wheel's Opacity setting multiplies the base alpha, never below the floor:
+   *   alpha = max(floor, base * opacity)   (wheel.css `.wl-design --wl-alpha`)
+   */
+  --wl-base: .95;
+  --wl-floor: .92;
+  --wl-wedge-fade: .9;
+  --wl-hairline-width: 1px;
+  --wl-hairline: rgba(255, 255, 255, .5);
+  --wl-wedge-color: #fff;
+  --wl-hub-top: #fff;
+  --wl-hub-bottom: #eef0fb;
+  --wl-bar-rgb: 244 246 255;
+  --wl-ink: var(--ink);
+
+  --wl-thumb-size: 64px;
+  --wl-thumb-radius: 14px;
+  --wl-thumb-y: -6px;
+  --wl-thumb-shadow: 0 1px 3px rgba(0, 0, 0, .18);
+  --wl-hub-icon-size: 20px;
+  --wl-hub-text-y: 31px;
+  --wl-hub-text-max: 88px;
+  --wl-hub-font-size: 11px;
+  --wl-hub-line: 13px;
+
+  --wbar-width: 392px;
+  --wbar-height: 44px;
+  --wbar-pad: 3px;
+  --wbar-radius: 999px;
+  --wbar-response: .26;
+  --wbar-sel-bg: rgba(255, 255, 255, .98);
+  --wbar-sel-shadow: 0 1px 2px rgba(20, 24, 40, .16);
+  --wbar-font-size: 13px;
+  --wbar-font-weight: 500;
+  --wbar-tab-pad: 6px;
+  --wbar-gap: 4px;
+  --wbar-badge-gap: 5px;
+  --wbar-icon-size: 16px;
+  --wbar-badge-font-size: 11px;
+  --wbar-badge-font-weight: 500;
+  --wbar-badge-height: 18px;
+  --wbar-badge-pad: 5px;
+  --wbar-badge-radius: 5px;
+  --wbar-badge-bg: rgba(20, 24, 40, .07);
+  --wbar-badge-fg: #4b5163;
+  /* Badge on the raised selector: same neutral look, legible on the selector fill in both themes. */
+  --wbar-badge-on-bg: rgba(20, 24, 40, .07);
+  --wbar-badge-on-fg: #4b5163;
+}
+
+[data-theme="dark"] {
+  --wl-hairline: rgba(255, 255, 255, .12);
+  --wl-wedge-color: #2a3050;
+  --wl-hub-top: #2c3354;
+  --wl-hub-bottom: #232944;
+  --wl-bar-rgb: 35 41 67;
+  --wl-tooltip-bg: rgba(236, 238, 245, .96);
+  --wl-tooltip-fg: #1d1f2a;
+  --wl-thumb-shadow: 0 1px 3px rgba(0, 0, 0, .4);
+  --wbar-sel-bg: rgba(239, 243, 255, .96);
+  --wbar-sel-shadow: 0 1px 2px rgba(0, 0, 0, .4);
+  --wbar-badge-bg: rgba(255, 255, 255, .12);
+  --wbar-badge-fg: #c9cde0;
+}
+
+/*
+ * Buttons and light/dark switch: values from the approved button spec. Do not change without sign-off.
+ * Light values here; dark overrides in the [data-theme="dark"] block below.
+ */
+:root {
+  --btn-accent: #2447f5;
+  --btn-row-gap: 18px 22px;
+
+  /* Primary button (.nbtn) */
+  --btn-min-width: 300px;
+  --btn-height: 72px;
+  --btn-pad-x: 44px;
+  --btn-radius: 999px;
+  --btn-font: 500 27px/1.2 var(--font-body);
+  --btn-tracking: -0.02em;
+  --btn-bg: linear-gradient(180deg, #fcfcfd 0%, #ebebee 100%);
+  --btn-shadow:
+    inset 0 2px 1px rgba(255, 255, 255, 0.95), inset 0 -12px 20px -8px rgba(30, 34, 60, 0.09),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.55), 0 1px 2px rgba(20, 24, 40, 0.1), 0 20px 30px -16px rgba(20, 24, 40, 0.38);
+  --btn-tp-rest: 0.72;
+  --btn-tp-dur: 520ms;
+  --btn-tp-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --btn-lift-dur: 180ms;
+  --btn-lift-ease: cubic-bezier(0.2, 0.9, 0.3, 1.25);
+  --btn-hover-lift: -1px;
+  --btn-press-scale: 0.985;
+  --btn-focus-offset: 4px;
+  --btn-blob-inset: -34% -14% -34% 34%;
+  --btn-blob-travel: 120px;
+  --btn-blob:
+    radial-gradient(42% 46% at 52% 40%, #4b92f4 0%, rgba(75, 146, 244, 0.85) 38%, rgba(75, 146, 244, 0) 74%),
+    radial-gradient(46% 34% at 46% 88%, #f07c8e 0%, rgba(240, 124, 142, 0.8) 40%, rgba(240, 124, 142, 0) 76%),
+    radial-gradient(34% 40% at 86% 46%, #f6cfa4 0%, rgba(246, 207, 164, 0.8) 40%, rgba(246, 207, 164, 0) 74%),
+    radial-gradient(32% 36% at 26% 58%, rgba(150, 124, 240, 0.9) 0%, rgba(150, 124, 240, 0) 74%);
+  --btn-blob-drift: 7s;
+  --btn-label-1: #cbb9df;
+  --btn-label-2: #6c7190;
+  --btn-label-3: #3a3e5c;
+  --btn-label-4: #ffffff;
+  /* Pointer tracking: --tp = min + span x pointer position. */
+  --btn-tp-min: 0.3;
+  --btn-tp-span: 0.7;
+
+  /* Secondary button (.nbtn.sec) */
+  --btn-sec-height: 56px;
+  --btn-sec-pad-x: 30px;
+  --btn-sec-font-size: 18px;
+  --btn-sec-label: #3a3e5c;
+
+  /* Theme switch (.tgl) */
+  --tgl-w: 232px;
+  --tgl-h: 116px;
+  --tgl-kw: 98px;
+  --tgl-inset: 14px;
+  --tgl-knob-inset: 22px;
+  --tgl-bg: linear-gradient(180deg, #d6d9e4, #b5bacb);
+  --tgl-shadow:
+    inset 0 3px 2px rgba(255, 255, 255, 0.75), inset 0 -5px 8px rgba(60, 70, 110, 0.28),
+    0 28px 46px -18px rgba(60, 90, 210, 0.5), 0 2px 4px rgba(20, 30, 70, 0.18);
+  --tgl-surface-dur: 300ms;
+  --tgl-focus-offset: 5px;
+  --tgl-well-bg: linear-gradient(180deg, #a6acc1, #bcc1d1);
+  --tgl-well-shadow: inset 0 5px 9px rgba(40, 50, 90, 0.3), inset 0 -1px 0 rgba(255, 255, 255, 0.55);
+  --tgl-ghost-size: 30px;
+  --tgl-ghost-x: 36px;
+  --tgl-ghost-color: rgba(70, 84, 140, 0.55);
+  --tgl-ghost-dur: 250ms;
+  --tgl-knob-bg: radial-gradient(120% 150% at 50% 112%, #62a8ff 0%, #2250f2 46%, #0a24c4 100%);
+  --tgl-knob-shadow:
+    inset 0 -9px 15px rgba(130, 196, 255, 0.85), inset 0 3px 7px rgba(0, 8, 110, 0.55), inset 0 0 0 1px rgba(150, 190, 255, 0.25),
+    0 0 26px 5px rgba(50, 112, 255, 0.55), 0 0 64px 16px rgba(62, 122, 255, 0.28);
+  --tgl-knob-press: 1.06;
+  --tgl-knob-press-dur: 160ms;
+  --tgl-knob-press-ease: cubic-bezier(0.2, 0.9, 0.3, 1.2);
+  --tgl-icon-size: 38px;
+  --tgl-icon-color: #fff;
+  --tgl-icon-glow: drop-shadow(0 0 7px rgba(255, 255, 255, 0.85));
+  --tgl-icon-fade: 220ms;
+  --tgl-icon-turn: 320ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  /* Switch spring (read by JS): response s, damping ratio, max stretch, scaleY share. */
+  --tgl-header-scale: 0.4828; /* site: header switch scaled so its height equals the header button (56 / 116) */
+  --tgl-response: 0.28;
+  --tgl-zeta: 0.82;
+  --tgl-stretch: 0.05;
+  --tgl-stretch-y: 0.45;
+
+  /* Test page surface */
+  --btn-page-bg: #f1f1f3;
+}
+
+[data-theme="dark"] {
+  --btn-bg: linear-gradient(180deg, #2b2f46 0%, #1d2034 100%);
+  --btn-shadow:
+    inset 0 2px 1px rgba(255, 255, 255, 0.16), inset 0 -12px 20px -8px rgba(0, 0, 0, 0.45),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.07), 0 1px 2px rgba(0, 0, 0, 0.5), 0 20px 30px -16px rgba(0, 0, 0, 0.8);
+  --btn-label-1: #c4b5e8;
+  --btn-label-2: #aab0cf;
+  --btn-label-3: #d8dcf0;
+  --btn-sec-label: #d8dcf0;
+  --tgl-bg: linear-gradient(180deg, #343a55, #20243a);
+  --tgl-shadow:
+    inset 0 3px 2px rgba(255, 255, 255, 0.14), inset 0 -5px 8px rgba(0, 0, 0, 0.5),
+    0 28px 46px -18px rgba(40, 80, 230, 0.55), 0 2px 4px rgba(0, 0, 0, 0.6);
+  --tgl-well-bg: linear-gradient(180deg, #14172a, #1e2238);
+  --tgl-well-shadow: inset 0 5px 10px rgba(0, 0, 0, 0.6), inset 0 -1px 0 rgba(255, 255, 255, 0.08);
+  --tgl-ghost-color: rgba(150, 170, 240, 0.5);
+  --btn-page-bg: #14172a;
+
+  color-scheme: dark;
+  --glow-sky: oklch(55% 0.12 262 / .4);
+  --glow-peach: oklch(45% 0.08 40 / .3);
+}
+
+/* Desktop surfaces and shared controls. Legacy callers use aliases at the end. */
+:root {
+  --win-bg: linear-gradient(160deg, #F1F1FC 0%, #E9EAFA 55%, #E4E7FB 100%);
+  --sidebar-bg: rgba(226, 228, 250, .72);
+  --material-mica: rgba(233, 234, 250, .54);
+  --scroll-thumb: rgba(24, 28, 64, .19);
+  --scroll-thumb-hover: rgba(24, 28, 64, .34);
+  --scrollbar-size: 8px;
+  --window-inset: 14px;
+  --window-shadow: 0 4px 12px rgba(24, 28, 64, .22);
+  --sidebar-material: rgba(226, 228, 250, .42);
+  --titlebar-bg: transparent;
+  --group-bg: rgba(255, 255, 255, .55);
+  --group-border: rgba(255, 255, 255, .75);
+  --group-edge: rgba(24, 28, 64, .06);
+  --group-shadow: 0 1px 2px rgba(24, 28, 64, .04);
+  --field-bg: rgba(255, 255, 255, .88);
+  --field-border: rgba(24, 28, 64, .10);
+  --hairline: rgba(24, 28, 64, .08);
+  --ink: #1D1F2A;
+  --ink-2: #5E6273;
+  --ink-3: #8A8E9F;
+  --track: rgba(24, 28, 64, .07);
+  --track-off: #CFD0E2;
+  --seg-thumb: #FFFFFF;
+  --seg-thumb-ink: #1D1F2A;
+  --btn-secondary-bg: rgba(255, 255, 255, .78);
+  --hover-tint: rgba(24, 28, 64, .04);
+  --popover-bg: rgba(250, 250, 255, .97);
+  --tooltip-bg: rgba(29, 31, 42, .92);
+  --tooltip-ink: #FFFFFF;
+  --error: #E5484D;
+  --error-text: #C8282E;
+  --error-bg: rgba(229, 72, 77, .08);
+  --success: #2E9E62;
+  --success-bg: #E2F6EA;
+  --warning: #D98A00;
+  --running-bg: var(--accent-soft);
+  --white: #FFFFFF;
+  --black: #000000;
+  --key-on-accent-bg: rgba(255, 255, 255, .18);
+  --accent: #2447F5;
+  --accent-hover: #3656F6;
+  --accent-pressed: #203ED8;
+  --accent-soft: rgba(36, 71, 245, .14);
+  --accent-ring: rgba(36, 71, 245, .45);
+  --accent-glow: rgba(36, 71, 245, .55);
+  --on-accent: var(--white);
+  --preset-blue: #2447F5;
+  --preset-purple: #9B5CF6;
+  --preset-pink: #E0559E;
+  --preset-red: #EF4A45;
+  --preset-orange: #F68A2C;
+  --preset-yellow: #F5C02B;
+  --preset-green: #35C759;
+  --preset-teal: #1FBFAE;
+  --preset-cyan: #2CC6E8;
+  --preset-graphite: #8E92A0;
+  --hue-ramp: linear-gradient(to right, #FF0000, #FFFF00, #00FF00, #00FFFF, #0000FF, #FF00FF, #FF0000);
+  --noise-texture: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.83' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='.035'/%3E%3C/svg%3E");
+
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+  --hairline-width: 1px;
+  --win-radius: 12px;
+  --titlebar-height: 48px;
+  --win-control-width: 32px;
+  --win-control-height: 28px;
+  --win-control-radius: 6px;
+  --win-control-icon: 14px;
+  --sidebar-width: 208px;
+  --sidebar-padding: var(--sp-3);
+  --sidebar-item-height: 34px;
+  --sidebar-item-radius: 8px;
+  --sidebar-item-gap: 10px;
+  --content-padding-x: var(--sp-6);
+  --content-padding-top: var(--sp-5);
+  --settings-max-width: 640px;
+  --settings-preview-width: 320px;
+  --group-radius: 12px;
+  --group-padding: 14px;
+  --group-gap: var(--sp-5);
+  --section-gap: 6px;
+  --row-height: 44px;
+  --row-padding: var(--sp-2);
+  --control-height: 28px;
+  --control-height-lg: 34px;
+  --control-radius: 7px;
+  --pill-radius: 999px;
+  --segmented-radius: 8px;
+  --segmented-thumb-radius: 6px;
+  --segmented-inset: 2px;
+  --switch-width: 38px;
+  --switch-height: 22px;
+  --switch-knob: 18px;
+  --switch-travel: 16px;
+  --switch-inset: 2px;
+  --slider-rail: 4px;
+  --slider-thumb: 18px;
+  --slider-value-width: 64px;
+  --slider-width: 160px;
+  --stepper-width: 18px;
+  --stepper-icon: 12px;
+  --color-well: 22px;
+  --color-ring: 2px;
+  --color-ring-gap: 2px;
+  --preset-dot: 18px;
+  --preset-gap: 10px;
+  --color-square: 130px;
+  --key-height: 18px;
+  --key-height-lg: 24px;
+  --key-pad: 6px;
+  --key-radius: 5px;
+  --popover-radius: 12px;
+  --popover-padding: 6px;
+  --popover-content-padding: 14px;
+  --popover-arrow: 8px;
+  --popover-gap: 8px;
+  --popover-gutter: 8px;
+  --popover-width: 280px;
+  --menu-item-radius: 6px;
+  --toast-width: 320px;
+  --toast-radius: 12px;
+  --toast-icon: 22px;
+  --progress-height: 6px;
+  --progress-radius: 3px;
+  --progress-segment: 30%;
+  --status-height: 24px;
+  --status-icon: 14px;
+  --job-thumbnail: 40px;
+  --icon-sm: 16px;
+  --icon-md: 18px;
+  --icon-lg: 20px;
+  --icon-stroke: 1.5;
+  --focus-width: 3px;
+  --focus-offset: 2px;
+  --focus-shadow: 0 0 0 var(--focus-width) var(--accent-ring);
+  --focus-error-shadow: 0 0 0 var(--focus-width) var(--error-bg);
+  --ctl-disabled-opacity: .45;
+  --ctl-disabled-ink: rgba(255, 255, 255, .70);
+  --overlay-z: 50;
+  --toast-z: 40;
+
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-strong: 600;
+  --weight-bold: 700;
+  --wordmark-size: 24px;
+  --wordmark-weight: 400;
+  --wordmark-leading: 1;
+  --wordmark-tracking: -.02em;
+  --step-badge-size: 24px;
+  --step-text-size: 15px;
+  --step-text-weight: 500;
+  --page-title-size: 17px;
+  --page-title-weight: 650;
+  --page-title-leading: 1.2;
+  --page-title-tracking: -.01em;
+  --hero-size: 26px;
+  --hero-weight: 700;
+  --hero-leading: 1.15;
+  --hero-tracking: -.015em;
+  --lead-size: 18px;
+  --lead-weight: 500;
+  --lead-leading: 1.45;
+  --lead-tracking: -.005em;
+  --section-size: 11px;
+  --section-weight: 600;
+  --section-leading: 1.2;
+  --section-tracking: .06em;
+  --label-size: 13px;
+  --label-leading: 1.35;
+  --hint-size: 12px;
+  --hint-leading: 1.35;
+  --control-size: 13px;
+  --control-weight: 500;
+  --button-lg-size: 14px;
+  --button-lg-weight: 600;
+  --error-size: 12px;
+  --error-weight: 500;
+  --key-size: 11px;
+  --key-weight: 500;
+  --key-tracking: .01em;
+  --tech-size: 12px;
+  --tech-weight: 400;
+
+  --sh-1: 0 1px 2px rgba(24, 28, 64, .05);
+  --sh-thumb: 0 1px 3px rgba(24, 28, 64, .16), 0 0 0 .5px rgba(24, 28, 64, .06);
+  --sh-btn: 0 1px 1.5px rgba(24, 28, 64, .10), inset 0 .5px 0 rgba(255, 255, 255, .9);
+  --sh-primary: 0 1px 2px var(--accent-shadow, rgba(36, 71, 245, .30));
+  --sh-pop: 0 12px 32px rgba(24, 28, 64, .16), 0 2px 6px rgba(24, 28, 64, .08);
+  --sh-edge: inset 0 1px 0 rgba(255, 255, 255, .7);
+  --sh-pressed: inset 0 1px 2px var(--hairline);
+  --motion-hover: 120ms;
+  --motion-pop-in: 140ms;
+  --motion-pop-out: 100ms;
+  --motion-toast: 180ms;
+  --motion-switch: 160ms;
+  --motion-tooltip-delay: 500ms;
+  --motion-progress: 1.2s;
+  --motion-pop-offset: 4px;
+  --motion-toast-offset: 8px;
+  --motion-press-scale: .98;
+  --motion-segmented-response: .22;
+  --progress-travel: 333.333%;
+  --motion-segmented-rest: .001;
+}
+
+[data-theme="dark"] {
+  --win-bg: linear-gradient(160deg, #1E2236 0%, #1B1F31 55%, #1A1D2E 100%);
+  --sidebar-bg: rgba(36, 40, 72, .72);
+  --material-mica: rgba(27, 31, 49, .58);
+  --scroll-thumb: rgba(255, 255, 255, .22);
+  --scroll-thumb-hover: rgba(255, 255, 255, .38);
+  --window-shadow: 0 4px 12px rgba(0, 0, 0, .50);
+  --sidebar-material: rgba(36, 40, 72, .44);
+  --group-bg: rgba(255, 255, 255, .035);
+  --group-border: rgba(255, 255, 255, .08);
+  --group-edge: transparent;
+  --group-shadow: var(--sh-1);
+  --field-bg: rgba(255, 255, 255, .06);
+  --field-border: rgba(255, 255, 255, .10);
+  --hairline: rgba(255, 255, 255, .08);
+  --ink: #ECEEF5;
+  --ink-2: #A6ABBD;
+  --ink-3: #7E8397;
+  --track: rgba(255, 255, 255, .08);
+  --track-off: #3A3E52;
+  --seg-thumb: #D9DAE4;
+  --btn-secondary-bg: rgba(255, 255, 255, .10);
+  --hover-tint: rgba(255, 255, 255, .04);
+  --popover-bg: rgba(44, 49, 68, .98);
+  --tooltip-bg: rgba(236, 238, 245, .92);
+  --tooltip-ink: #1D1F2A;
+  --error: #FF6369;
+  --error-text: var(--error);
+  --error-bg: rgba(255, 99, 105, .10);
+  --success: #4CC38A;
+  --success-bg: rgba(76, 195, 138, .16);
+  --sh-1: 0 1px 2px rgba(0, 0, 0, .25);
+  --sh-thumb: 0 1px 3px rgba(0, 0, 0, .45);
+  --sh-btn: 0 1px 1.5px rgba(0, 0, 0, .35), inset 0 .5px 0 rgba(255, 255, 255, .08);
+  --sh-pop: 0 16px 40px rgba(0, 0, 0, .45), 0 2px 6px rgba(0, 0, 0, .3);
+  --sh-edge: inset 0 1px 0 rgba(255, 255, 255, .06);
+}
+
+html[data-platform="windows"][data-material="mica"] {
+  --win-bg: var(--material-mica);
+  --sidebar-bg: var(--sidebar-material);
+  --noise-texture: none;
+}
+
+/* Aliases for existing entry styles and legacy glass/controls. */
+:root, [data-theme="dark"] {
+  --blue: var(--accent);
+  --blue-press: var(--accent-pressed);
+  --on-blue: var(--on-accent);
+  --btn-accent: var(--accent);
+  --glass-accent: var(--accent);
+  --focus: var(--accent);
+  --canvas: var(--win-bg);
+  --surface: var(--field-bg);
+  --wash: var(--track);
+  --muted: var(--ink-2);
+  --line: var(--hairline);
+  --line-strong: var(--field-border);
+  --selection: var(--accent-soft);
+  --highlight-inset: var(--sh-edge);
+  --shadow-soft: var(--sh-pop);
+  --s-1: var(--sp-1);
+  --s-2: var(--sp-2);
+  --s-3: var(--sp-3);
+  --s-4: var(--sp-4);
+  --s-5: var(--sp-5);
+  --s-6: var(--sp-6);
+  --s-8: var(--sp-8);
+  --r-sm: var(--win-control-radius);
+  --r-md: var(--control-radius);
+  --r-lg: var(--group-radius);
+  --r-pill: var(--pill-radius);
+  --gutter: var(--content-padding-x);
+  --header-h: var(--titlebar-height);
+  --content-max: var(--settings-max-width);
+  --text-xs: var(--hint-size);
+  --text-sm: var(--label-size);
+  --text-md: var(--control-size);
+  --text-body: var(--label-size);
+  --text-lede: var(--lead-size);
+  --text-title: var(--page-title-size);
+  --text-display: var(--hero-size);
+  --leading-body: var(--label-leading);
+  --leading-display: var(--hero-leading);
+  --tracking-title: var(--page-title-tracking);
+  --tracking-display: var(--hero-tracking);
+  --dur-fast: var(--motion-switch);
+  --press-scale: var(--motion-press-scale);
+}
+
+/* PDF organizer (mockups 28–29). */
+:root {
+  --po-page-width: 128px;
+}

@@ -42,13 +42,13 @@ Left-align instructional copy. Center only the drop target and wheel because the
 ## Wheel behavior
 
 - Maximum ten primary wedges (`MAX_WEDGES` in `wheel.rs`). Additional operations use one explicit “More actions” wedge.
-- A center dead zone cancels. Selected wedge expands by at most 4 px and changes fill; no glow or particle effect.
+- The 60-unit radius inside the wedge ring cancels. The selected wedge fills with the user’s accent and pops 7 units outward with a soft, static blurred glow.
 - Hold mode starts on shortcut press and commits on release outside the dead zone. Toggle mode commits with click or Enter; Escape cancels.
 - Arrow keys rotate selection; Home clears; Enter confirms. Labels remain horizontal and never rotate with wedges.
-- Motion duration: 120 ms open, 80 ms selection. Reduced-motion removes interpolation but preserves state changes.
-- The wheel defaults to 320 logical px, adjustable from 240 to 440; explicit saved sizes remain unchanged.
+- The wheel pop settles in 120–160 ms; the category selector slides in 350–450 ms. Reduced motion removes interpolation but preserves state changes.
+- At the default size setting (320), the Tauri window uses a 400 × 480 logical design box with its 300 px wheel centred at (200, 225). The design scales by `wheel_size / 320`; the stored range remains 240–440.
 - Drawing, labels, hover, and pointer activation share the configured wheel geometry. Rectangular label bounds do not override wedge selection. X11 placement and drag targets account for display scale; sampled root coordinates map through the actual window origin into logical widget coordinates.
-- Petals are separated rounded segments; labels are measured and fitted inside their petal (ellipsized with full name in tooltip and caption), never overlapping. The center shows the selected item; a caption below names the action. Modifier hints sit above the ring as compact pills.
+- Rounded frosted wedges have 3.5-unit parallel gaps. Slice 0 is centred at twelve o’clock, with a Lucide icon above each label; long labels wrap to two lines. A 108-unit hub shows the first file’s preview or type icon with its name and size. A 340 × 40 category bar above the ring shows each category’s icon, label and modifier. Below the ring are the selected action and a filename chip with the full name on hover.
 - Drags show nothing until a fully validated local file selection with available actions exists. Sources that do not offer `text/uri-list` (browser text, tabs) release the target immediately.
 - Share is platform-specific. Linux: Share opens the desktop Bluetooth sender (BlueDevil or GNOME Bluetooth). Windows: Share opens the system share sheet (icon: share), and a separate **Send via Bluetooth** wedge (Bluetooth icon; absent from the wheel and Settings → Actions on other platforms) shows the system device picker at the pointer, filtered to paired devices that offer OBEX Object Push, then sends each file over an encrypted RFCOMM link with the in-process OBEX client (`obex.rs`; folders are zipped first, files up to 4 GiB). Progress appears in the status line, success as a tray notification (when notifications are on), and failures as an error notification; one transfer runs at a time. Dismissing the picker sends nothing.
 - Settings → Actions lets users hide individual wedges per file type; a mixed selection hides an action if any selected type hides it.

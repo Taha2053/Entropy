@@ -2,6 +2,7 @@
 # Build the Entropy Ubuntu .deb from a clean checkout, with no input from the developer machine.
 #
 #   scripts/ci/build-linux-release.sh <version> <outdir>
+#   scripts/ci/build-linux-release.sh --stage-only <stage-dir>   # only the verified private engine stage
 #   scripts/ci/build-linux-release.sh --refresh-lock     # maintainers: re-resolve ubuntu-debs.lock.json
 #
 # Produces <outdir>/entropy_<debversion>_amd64.deb and prints its SHA-256. <version> is the
@@ -48,13 +49,19 @@ step() { echo; echo "=== $* ($(date +%H:%M:%S))"; }
 host_main() {
   command -v docker >/dev/null 2>&1 || die "docker is required (the build runs in a pinned ubuntu:24.04 container)"
   command -v python3 >/dev/null 2>&1 || die "python3 is required on the host to read the lock"
-  local image refresh=0 version="" out=""
+  local image refresh=0 version="" out="" stage_only=0 stage_out="" inner_mode=build
   image=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["base_image"])' "$debs_lock")
 
   if [ "${1:-}" = "--refresh-lock" ]; then
     refresh=1
+  elif [ "${1:-}" = "--stage-only" ]; then
+    # Engine stage only (no app build, no package): consumed by scripts/ci/build-tauri-linux.sh.
+    [ $# -eq 2 ] || die "usage: $0 --stage-only <stage-dir>"
+    stage_only=1 inner_mode=stage
+    stage_out=$(realpath -m "$2")
+    out=$(dirname "$stage_out")
   else
-    [ $# -eq 2 ] || die "usage: $0 <version> <outdir> | --refresh-lock"
+    [ $# -eq 2 ] || die "usage: $0 <version> <outdir> | --stage-only <stage-dir> | --refresh-lock"
     version=$1
     [[ $version =~ ^[0-9][0-9A-Za-z.+~-]*$ ]] || die "version '$version' is not a valid package version"
     out=$(realpath -m "$2")
@@ -73,7 +80,11 @@ host_main() {
   fi
 
   local debversion=${version/-/\~}
-  [ ! -e "$out/entropy_${debversion}_amd64.deb" ] || die "$out/entropy_${debversion}_amd64.deb already exists; refusing to overwrite"
+  if [ "$stage_only" = 1 ]; then
+    [ ! -e "$stage_out" ] && [ ! -L "$stage_out" ] || die "$stage_out already exists; refusing to overwrite"
+  else
+    [ ! -e "$out/entropy_${debversion}_amd64.deb" ] || die "$out/entropy_${debversion}_amd64.deb already exists; refusing to overwrite"
+  fi
   mkdir -p "$out" "$target"
   work=$(realpath -m "${ENTROPY_WORK_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/entropy-ci-work.XXXXXX")}")
   mkdir -p "$work"
@@ -96,15 +107,21 @@ host_main() {
   [ "${ENTROPY_KEEP_CONTAINER:-0}" != 1 ] || lifetime=(--name entropy-ci-linux-build)
   set +e
   docker run "${lifetime[@]}" --init \
-    -e ENTROPY_CI_INNER=build -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+    -e ENTROPY_CI_INNER="$inner_mode" -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
     -e ENTROPY_CACHE_DIR="$cache" -e CARGO_TARGET_DIR="$target" -e ENTROPY_WORK_DIR="$work" \
-    -e SOURCE_DATE_EPOCH="$epoch" -e ENTROPY_VERSION="$version" -e ENTROPY_OUT="$out" \
+    -e SOURCE_DATE_EPOCH="$epoch" -e ENTROPY_VERSION="$version" -e ENTROPY_OUT="${stage_out:-$out}" \
     "${passthrough[@]}" "${mounts[@]}" -w "$repo" "$image" bash "$repo/scripts/ci/build-linux-release.sh"
   status=$?
   set -e
   if [ "${ENTROPY_KEEP_WORK:-0}" != 1 ]; then rm -rf "$work"; fi
   [ $status -eq 0 ] || exit $status
 
+  if [ "$stage_only" = 1 ]; then
+    [ -f "$stage_out/share/entropy/engine-manifest.json" ] || die "stage build finished without a manifest in $stage_out"
+    echo
+    echo "Staged engines at $stage_out"
+    return
+  fi
   local deb="$out/entropy_${debversion}_amd64.deb"
   [ -f "$deb" ] || die "build finished without producing $deb"
   echo
@@ -300,11 +317,17 @@ inner_main() {
   fi
   cache=$ENTROPY_CACHE_DIR work=$ENTROPY_WORK_DIR
   trap fix_ownership EXIT
-  mkdir -p "$cache" "$work" "$ENTROPY_OUT"
+  mkdir -p "$cache" "$work"
+  [ "${ENTROPY_CI_INNER}" = stage ] || mkdir -p "$ENTROPY_OUT"
   bootstrap_apt
   install_locked_packages
   build_engines
   stage_engines
+  if [ "${ENTROPY_CI_INNER}" = stage ]; then
+    step "Publishing the engine stage"
+    mv "$stage" "$ENTROPY_OUT"
+    return
+  fi
   install_rust
   build_app
   package_deb

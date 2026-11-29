@@ -15,7 +15,8 @@ use entropy_core::capabilities::{
     FileManagementAction, HiddenWheelAction, WheelAction, WheelCategory, configurable_wheel_items,
 };
 use entropy_core::config::{
-    CollisionPolicy, CompressionPreset, HexColor, ModifierKey, Settings, ThemeMode, WheelMode,
+    BodyFont, CollisionPolicy, CompressionPreset, HeadingFont, HexColor, ModifierKey, Settings,
+    ThemeMode, WheelMode,
 };
 use entropy_core::detection::FileKind;
 
@@ -130,6 +131,8 @@ pub struct SettingsState {
     pub theme: ThemeMode,
     pub accent_color: String,
     pub text_color: String,
+    pub heading_font: HeadingFont,
+    pub body_font: BodyFont,
     pub animations_enabled: bool,
 
     // Wheel
@@ -239,6 +242,8 @@ impl SettingsState {
             theme: s.theme,
             accent_color: s.accent_color.to_string(),
             text_color: s.text_color.to_string(),
+            heading_font: s.heading_font,
+            body_font: s.body_font,
             animations_enabled: s.animations_enabled,
             wheel_mode: s.wheel_mode,
             conversion_modifier: s.conversion_modifier,
@@ -291,7 +296,7 @@ impl SettingsState {
         let accent = match HexColor::parse(self.accent_color.trim()) {
             Some(c) => c,
             None => {
-                errs.push("Accent color must be a valid hex string like #3157D5".into());
+                errs.push("Accent color must be a valid hex string like #2447F5".into());
                 HexColor { r: 0, g: 0, b: 0 }
             }
         };
@@ -341,6 +346,8 @@ impl SettingsState {
             theme: self.theme,
             accent_color: accent,
             text_color: text,
+            heading_font: self.heading_font,
+            body_font: self.body_font,
             wheel_mode: self.wheel_mode,
             conversion_modifier: self.conversion_modifier,
             tools_modifier: self.tools_modifier,
@@ -385,7 +392,7 @@ impl SettingsState {
         // Accent color format
         let parsed_accent = HexColor::parse(self.accent_color.trim());
         if parsed_accent.is_none() {
-            self.accent_error = Some("Accent color must be a valid hex code like #3157D5".into());
+            self.accent_error = Some("Accent color must be a valid hex code like #2447F5".into());
             self.is_valid = false;
         }
 
@@ -1993,6 +2000,8 @@ mod tests {
                 g: 0xF6,
                 b: 0xFA,
             },
+            heading_font: HeadingFont::Sans,
+            body_font: BodyFont::Mono,
             wheel_mode: WheelMode::Toggle,
             shortcuts,
             output_directory: "/tmp/processed".into(),
@@ -2012,6 +2021,8 @@ mod tests {
         assert_eq!(recovered.theme, original.theme);
         assert_eq!(recovered.accent_color, original.accent_color);
         assert_eq!(recovered.text_color, original.text_color);
+        assert_eq!(recovered.heading_font, original.heading_font);
+        assert_eq!(recovered.body_font, original.body_font);
         assert_eq!(recovered.wheel_mode, original.wheel_mode);
         assert_eq!(recovered.shortcuts, original.shortcuts);
         assert_eq!(recovered.output_directory, original.output_directory);

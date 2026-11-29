@@ -2,6 +2,71 @@
 
 Versions are pinned in `Cargo.lock`, packaging manifests, and engine checksum files. Updates are reviewed independently; no runtime downloads are allowed.
 
+## Experimental Tauri frontend
+
+The `tauri-migration` branch additionally locks Tauri v2, its dialog plugin and
+the platform WebView integration in `Cargo.lock`; frontend versions are locked
+in `crates/entropy-tauri/ui/package-lock.json`. React, Tailwind and website-derived
+controls render local bundled assets only. No Electron or bundled Chromium is
+introduced. GTK remains available pending full acceptance.
+
+The separate Ubuntu Tauri package uses the distribution's WebKitGTK 4.1, GTK 3,
+appindicator and XDG portal infrastructure; it does not require the retained
+frontend's GTK4/libadwaita presentation stack. Windows requires a preinstalled
+WebView2 runtime. NSIS uses `webviewInstallMode: skip`, with a pre-install check
+that rejects missing/empty runtime versions rather than downloading a bootstrapper.
+Provision the runtime offline before installation. Native Windows installer
+execution and clean-Ubuntu desktop execution remain acceptance work.
+The real preview `.deb` passed a fresh Ubuntu 24.04 container install, dependency
+and shared-library resolution, version and removal check. Minimal Ubuntu images
+filter ordinary documentation; the package also retains the unchanged project
+license and notices in `/usr/share/doc/entropy-tauri/copyright`.
+
+The native clipboard and Linux system folder chooser use GTK 3 already linked
+by Wry. Explicit settings/dialog activation on X11 uses its GDK X11 bindings and
+the existing workspace `x11rb` protocol library; these are native presentation
+adapters, not processing-engine dependencies. No new runtime engine lookup is
+introduced. GTK4 presentation remains only in the retained frontend.
+
+Linux file dialogs select the dialog plugin's XDG portal backend. The `rfd`
+GTK backend starts its own GTK initialization/event-loop thread, which conflicts
+with Tauri's existing GTK loop; native folder confirmation produced GTK event
+errors during integration checks. Ubuntu needs `xdg-desktop-portal` and its
+installed desktop provider (KDE or GNOME). Windows keeps native Win32 dialogs.
+Native Linux alerts and the Move chooser stay on Tauri's GTK main thread and
+explicitly destroy their widgets on completion.
+
+The existing `x11rb` dependency also enables the XRes protocol. Where the X11
+server supports XRes 1.2, XDND checks the selection owner's local process ID
+before mapping its destination, excluding internal application drags without
+reading their payload. This adds no native library or processing engine.
+
+Job-result notifications use `tauri-plugin-notification` 2.8.1 (MIT/Apache-2.0),
+locked with Tauri 2.12.7. Its native desktop backend uses D-Bus on Linux and WinRT
+toasts on Windows, without shell commands or runtime downloads. Delivery is
+backend-only; frontend notification permissions are not enabled. Windows toast
+identity/delivery still requires installed-app validation on native Windows.
+
+Native single-instance forwarding uses `interprocess` 2.4.10 local sockets/named
+pipes, not TCP or a shell. Its framed argv/working-directory protocol preserves
+Unix bytes and Windows UTF-16; the SDK single-instance plugin's string-only
+callback cannot preserve every native filename. Windows security descriptors
+use `widestring` and the existing Windows SDK bindings.
+
+Wheel feedback embeds the existing WAV asset. Linux uses absolute native
+`pw-play`, `paplay` or `aplay` paths, with at most four owned players, a five-second
+playback budget and private owner-only temporary staging. These are desktop audio
+helpers, not processing engines. Windows uses the OS `PlaySoundW` API and static
+asset storage. No audio library, runtime download or renderer audio permission is
+introduced.
+
+Migration packages are built separately from GTK releases: Ubuntu uses the
+validated private-engine stage and `package-tauri-deb.py`; Windows uses native
+Windows runners and NSIS through Tauri CLI 2.12.6. NSIS tooling downloads happen
+only at build time. Neither installer downloads processing engines or a WebView
+runtime when installed or run.
+
+
 ## Selected components
 
 | Component | Selected line | License | Distribution decision |
@@ -66,7 +131,8 @@ The implemented artifact is a standalone AppDir/AppImage built by `scripts/packa
 The application relies on documented Ubuntu 24.04 desktop infrastructure: glibc, GTK 4.14, libadwaita 1.5, and D-Bus. It does not search host `PATH` for processing utilities.
 
 File actions use local desktop services, not processing-engine fallbacks:
-Bluetooth sharing invokes `/usr/bin/bluetooth-sendto`, and Terminal selects an
+Bluetooth sharing invokes `/usr/bin/bluedevil-sendfile` on KDE or
+`/usr/bin/bluetooth-sendto` on GNOME, and Terminal selects an
 installed Konsole, GNOME Terminal, Xfce Terminal, or xterm from explicit absolute
 paths. These applications and Bluetooth hardware are optional host integrations;
 the corresponding wheel entries are omitted when their application is absent.
@@ -78,7 +144,7 @@ Bluetooth transfer has not been verified end to end: it needs paired Bluetooth
 hardware, which no recorded test exercised.
 On Windows the equivalent is built in: Send via Bluetooth uses the WinRT device
 picker and RFCOMM `StreamSocket` (no external helper) plus the in-process OBEX
-Object Push client in `crates/entropy-app/src/obex.rs`.
+Object Push client in `crates/entropy-desktop/src/obex.rs`, shared by both frontends.
 
 ## Reproducibility and updates
 
