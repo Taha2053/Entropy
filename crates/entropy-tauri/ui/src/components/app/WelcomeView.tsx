@@ -1,5 +1,6 @@
 import { Button, KeyBadge, SettingsGroup, SettingsRow } from "@/components/ui";
 import { WHEEL_CATEGORIES, WheelPreview } from "@/components/wheel/WheelPreview";
+import { SIDE_PREVIEW_SIZE } from "@/components/app/PreferencesPages";
 import { MODIFIER_LABEL } from "@/lib/format";
 import type { Settings } from "@/lib/types";
 
@@ -33,7 +34,7 @@ export function WelcomeView({ settings, onStart, error }: {
       </div>
     </section>
     <aside className="main-wheel-preview" aria-label="Interactive wheel preview">
-      <WheelPreview fit opacity={settings.wheel_opacity} settings={settings} />
+      <WheelPreview size={SIDE_PREVIEW_SIZE} fit opacity={settings.wheel_opacity} settings={settings} />
     </aside>
   </div>;
 }

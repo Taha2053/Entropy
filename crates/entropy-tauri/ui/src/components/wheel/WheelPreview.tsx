@@ -126,13 +126,15 @@ function SampleThumbnail() {
 }
 
 /** The production wheel face with local sample data. No native session or IPC. */
-export function WheelPreview({ size, opacity = 1, category = "Conversion", interactive = true, settings, fit = false }: {
+export function WheelPreview({ size, opacity = 1, category = "Conversion", interactive = true, settings, fit = false, reserve }: {
   size?: number;
   opacity?: number;
   category?: WheelCategory;
   interactive?: boolean;
   settings?: Settings;
   fit?: boolean;
+  /** Keep the box as tall as a wheel of this size, so resizing never moves content below it. */
+  reserve?: number;
 }) {
   const tabs = useMemo(() => settings
     ? WHEEL_CATEGORIES.filter(({ enabled }) => settings[enabled]).map(({ id, label, icon, modifier }) => ({
@@ -149,6 +151,7 @@ export function WheelPreview({ size, opacity = 1, category = "Conversion", inter
   // wheel diameter exactly as the native wheel draws it.
   const unit = (fit ? Math.min(g.diameter / g.maxSize * width / g.previewWidth, 1) : 1) * (size ?? g.diameter) / g.diameter;
   const frame = width > 0 ? wheelLayout(unit, tabs.length) : null;
+  const height = reserve !== undefined ? wheelLayout(reserve / g.diameter, tabs.length).height : frame?.height;
   useLayoutEffect(() => {
     const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width));
     observer.observe(viewport.current!);
@@ -157,7 +160,7 @@ export function WheelPreview({ size, opacity = 1, category = "Conversion", inter
 
   return (
     <div ref={viewport} className="wl-preview"
-      style={{ "--wl-surface-opacity": opacity, height: frame?.height } as CSSProperties}>
+      style={{ "--wl-surface-opacity": opacity, height } as CSSProperties}>
       {frame && (
         <div className="wl-preview-frame" style={{ width: frame.width, height: frame.height }}>
           <WheelFace unit={unit} category={current} items={SAMPLES[current]} tabs={tabs}

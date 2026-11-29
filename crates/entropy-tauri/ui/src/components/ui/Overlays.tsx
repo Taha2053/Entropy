@@ -77,7 +77,7 @@ export function Popover({ anchorRef, open, onClose, align = "end", matchWidth = 
       if (active && (layer.current?.contains(active) || anchorRef.current?.contains(active))) {
         event.preventDefault();
         const anchor = anchorRef.current;
-        (anchor?.matches("button, [tabindex]") ? anchor : anchor?.querySelector<HTMLElement>("button, [tabindex]"))?.focus();
+        (anchor?.matches("button, [tabindex]") ? anchor : anchor?.querySelector<HTMLElement>("button, [tabindex]"))?.focus({ preventScroll: true });
       }
       close.current();
     };
@@ -113,7 +113,7 @@ export function ConfirmPopover({ trigger, title, body, onConfirm, confirmLabel =
   const id = useId();
   const dismiss = () => {
     setOpen(false);
-    anchor.current?.querySelector("button")?.focus();
+    anchor.current?.querySelector("button")?.focus({ preventScroll: true });
   };
   return <>
     <span ref={anchor} className="ctl-popover-anchor">{cloneElement(trigger, {

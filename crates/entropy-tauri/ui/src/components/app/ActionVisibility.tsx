@@ -33,6 +33,8 @@ export function ActionVisibility({ hidden, onChange, saveErrors }: Props) {
     let cancelled = false;
     setLoading(true);
     setError(null);
+    // Keep the current rows on screen until the new list arrives so the page height (and the
+    // reader's scroll position) does not collapse and jump while switching file type or category.
     api.configurableActions(kind, category)
       .then((catalog) => { if (!cancelled) setItems(catalog); })
       .catch((reason) => { if (!cancelled) setError(friendlyError(reason, "Entropy could not load actions for this file type.")); })
@@ -46,7 +48,7 @@ export function ActionVisibility({ hidden, onChange, saveErrors }: Props) {
       <Segmented value={category} onChange={setCategory} options={CATEGORIES} aria-label="Action category" />
     </SettingsRow>
     {error ? <p className="ctl-error main-group-note" role="alert">{error}</p>
-      : loading ? <p className="main-hint main-group-note" role="status">Loading actions…</p>
+      : loading && items.length === 0 ? <p className="main-hint main-group-note" role="status">Loading actions…</p>
         : items.length === 0 ? <p className="main-hint main-group-note">No actions in this category for this file type.</p>
           : items.map((item) => {
             const actionKey = JSON.stringify(item.action);

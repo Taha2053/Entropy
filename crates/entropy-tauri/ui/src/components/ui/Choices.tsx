@@ -122,12 +122,20 @@ export function Select<T extends ChoiceValue>({ value, options, onChange, disabl
     setExpanded(true);
   };
   const choose = (i: number) => {
-    if (options[i] && !options[i].disabled) { onChange(options[i].value); close(); anchor.current?.focus(); }
+    if (options[i] && !options[i].disabled) { onChange(options[i].value); close(); anchor.current?.focus({ preventScroll: true }); }
   };
 
+  // Reveal the active option inside the list only; `scrollIntoView` would also scroll the page.
   useLayoutEffect(() => {
     if (!open || active < 0) return;
-    document.getElementById(`${id}-option-${active}`)?.scrollIntoView({ block: "nearest" });
+    const option = document.getElementById(`${id}-option-${active}`);
+    const list = option?.parentElement;
+    if (!option || !list) return;
+    const scroller = list.scrollHeight > list.clientHeight ? list : list.parentElement;
+    if (!scroller) return;
+    const box = option.getBoundingClientRect(), view = scroller.getBoundingClientRect();
+    if (box.top < view.top) scroller.scrollTop -= view.top - box.top;
+    else if (box.bottom > view.bottom) scroller.scrollTop += box.bottom - view.bottom;
   }, [active, id, open]);
 
   return <>

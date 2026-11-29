@@ -9,6 +9,12 @@ import type { AppInfo, BodyFont, CollisionPolicy, CompressionPreset, HeadingFont
 import { ActionVisibility } from "./ActionVisibility";
 import { DesktopDiagnostics } from "./DesktopDiagnostics";
 
+/** The Size setting range (entropy-core config). */
+const WHEEL_SIZE_MIN = 240;
+const WHEEL_SIZE_MAX = 400;
+/** Welcome and Appearance previews are fixed: the largest wheel, fitted to the side column. */
+export const SIDE_PREVIEW_SIZE = WHEEL_SIZE_MAX;
+
 export const PAGE_FIELDS = {
   general: ["autostart_enabled", "select_hold_enabled", "drag_trigger_enabled"],
   appearance: ["theme", "accent_color", "heading_font", "body_font"],
@@ -90,7 +96,9 @@ function WithPreview({ settings, real, children }: { settings: Settings; real?: 
   return <div className={real ? "main-preview-layout" : "main-preview-layout main-preview-side"}>
     <div className="main-form">{children}</div>
     <aside className="main-wheel-preview" aria-label="Interactive wheel preview">
-      <WheelPreview size={real ? settings.wheel_size : undefined} fit={!real} opacity={settings.wheel_opacity} settings={settings} />
+      {real
+        ? <WheelPreview size={settings.wheel_size} reserve={WHEEL_SIZE_MAX} opacity={settings.wheel_opacity} settings={settings} />
+        : <WheelPreview size={SIDE_PREVIEW_SIZE} fit opacity={settings.wheel_opacity} settings={settings} />}
     </aside>
   </div>;
 }
@@ -120,7 +128,7 @@ export function WheelPage({ model }: { model: InstantSettings }) {
   return <WithPreview settings={settings} real>
     <SettingsGroup title="Wheel appearance">
       <SettingsRow label="Size" className="main-wide-control">
-        <Slider aria-label="Wheel size" value={settings.wheel_size} min={240} max={400} unit="px" error={errors.wheel_size} onChange={(value) => set("wheel_size", value)} />
+        <Slider aria-label="Wheel size" value={settings.wheel_size} min={WHEEL_SIZE_MIN} max={WHEEL_SIZE_MAX} unit="px" error={errors.wheel_size} onChange={(value) => set("wheel_size", value)} />
       </SettingsRow>
       <SettingsRow label="Opacity" className="main-wide-control">
         <Slider aria-label="Wheel opacity" value={Math.round(settings.wheel_opacity * 100)} min={65} max={100} unit="%" error={errors.wheel_opacity} onChange={(value) => set("wheel_opacity", value / 100)} />
