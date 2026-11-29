@@ -1,0 +1,56 @@
+name: Publish public release
+# Manual promotion: copy an already-built, already-tested private release to the public
+# Taha2053/entropy-releases repository. Nothing is rebuilt; the exact files of the private
+# release are verified against its SHA256SUMS and re-published with hand-written notes.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Private release tag to publish (plain vX.Y.Z only)"
+        required: true
+        type: string
+concurrency:
+  group: publish-public-${{ inputs.tag }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+env:
+  PUBLIC_REPO: Taha2053/entropy-releases
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the tag and release notes
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Only plain vX.Y.Z tags are published publicly (got '$TAG')."; exit 1; }
+          notes="release-notes/$TAG.md"
+          [ -s "$notes" ] || { echo "::error::Write $notes on the default branch first."; exit 1; }
+      - name: Download the private release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir dist
+          gh release download "$TAG" --repo "${{ github.repository }}" --dir dist
+          cd dist
+          ls -l
+          sha256sum -c SHA256SUMS
+      - name: Publish to the public repository
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [ -n "$GH_TOKEN" ] || { echo "::error::Secret RELEASES_TOKEN is not set."; exit 1; }
+          if gh release view "$TAG" --repo "$PUBLIC_REPO" >/dev/null 2>&1; then
+            echo "::error::$TAG is already published in $PUBLIC_REPO."
+            exit 1
+          fi
+          gh release create "$TAG" --repo "$PUBLIC_REPO" --target main \
+            --title "Entropy ${TAG#v}" --notes-file "release-notes/$TAG.md" \
+            dist/entropy-tauri_*_amd64.deb dist/entropy-tauri_*_x64-setup.exe dist/SHA256SUMS
