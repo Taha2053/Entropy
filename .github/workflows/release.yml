@@ -36,69 +36,15 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "Building version $v"
 
-  linux:
+  # The shipped app is the Tauri frontend: build its Ubuntu .deb and Windows NSIS installer.
+  package:
     needs: version
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      ENTROPY_CACHE_DIR: ${{ github.workspace }}/.ci-cache
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: .ci-cache
-          key: linux-dl-${{ hashFiles('packaging/engines/*.lock.json') }}
-          restore-keys: linux-dl-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-linux
-      - name: Prefetch engine mirror
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: scripts/ci/prefetch-mirror.sh "$ENTROPY_CACHE_DIR"
-      - name: Build .deb
-        run: scripts/ci/build-linux-release.sh "${{ needs.version.outputs.version }}" "$RUNNER_TEMP/out"
-      - name: Clean-install gate
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq python3-pil
-          scripts/test-deb-clean.sh "$(ls "$RUNNER_TEMP"/out/entropy_*_amd64.deb)" 24.04
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linux-deb
-          path: ${{ runner.temp }}/out/*
-          if-no-files-found: error
-
-  windows:
-    needs: version
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      ENTROPY_CACHE_DIR: ${{ github.workspace }}/.ci-cache
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: .ci-cache
-          key: windows-dl-${{ hashFiles('packaging/windows/*.lock.json') }}
-          restore-keys: windows-dl-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-windows
-      - name: Prefetch engine mirror
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: scripts/ci/prefetch-mirror.sh "$ENTROPY_CACHE_DIR"
-      - name: Build installer
-        run: scripts/ci/build-windows-release.sh "${{ needs.version.outputs.version }}" "$RUNNER_TEMP/out"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-installer
-          path: ${{ runner.temp }}/out/*
-          if-no-files-found: error
+    uses: ./.github/workflows/tauri-package.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
 
   publish:
-    needs: [version, linux, windows]
+    needs: [version, package]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -106,8 +52,12 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          name: tauri-linux-deb
           path: dist
-          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: tauri-windows-installer
+          path: dist
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -117,9 +67,9 @@ jobs:
           set -euo pipefail
           cd dist
           ls -l
-          sha256sum entropy_*_amd64.deb Entropy-*-x64-setup.exe > SHA256SUMS
+          sha256sum entropy-tauri_*_amd64.deb entropy-tauri_*_x64-setup.exe > SHA256SUMS
           cat SHA256SUMS
           flags=()
           case "$TAG" in *-*) flags+=(--prerelease);; esac
           gh release create "$TAG" --verify-tag --title "Entropy ${TAG#v}" --generate-notes \
-            "${flags[@]}" entropy_*_amd64.deb Entropy-*-x64-setup.exe SHA256SUMS
+            "${flags[@]}" entropy-tauri_*_amd64.deb entropy-tauri_*_x64-setup.exe SHA256SUMS

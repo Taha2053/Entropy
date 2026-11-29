@@ -1,7 +1,6 @@
 name: Tauri package
-# Manual only. Builds the experimental Tauri-frontend migration packages as workflow artifacts.
-# It never publishes a release and never produces the artifact names release.yml publishes
-# (entropy_*_amd64.deb, Entropy-*-x64-setup.exe), so the retained GTK release path is untouched.
+# Builds the Tauri app packages (Ubuntu .deb, Windows NSIS installer) as workflow artifacts.
+# Run manually for test builds; release.yml calls it for tagged releases and publishes the results.
 on:
   workflow_dispatch:
     inputs:
@@ -9,9 +8,12 @@ on:
         description: "Version without leading v (default: Cargo.toml version + -ci.<run number>)"
         required: false
         type: string
-concurrency:
-  group: tauri-package-${{ github.ref }}
-  cancel-in-progress: false
+  workflow_call:
+    inputs:
+      version:
+        description: "Version without leading v"
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
