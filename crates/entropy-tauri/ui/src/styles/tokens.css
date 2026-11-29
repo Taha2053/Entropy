@@ -208,28 +208,33 @@
   --seg-focus: 2px solid var(--glass-accent);
 }
 
-/* Wheel window (DESIGN.md; mockups 32–34). Native layout is mirrored in wheel.rs. */
+/*
+ * Wheel window (DESIGN.md "Wheel window"). Native layout is mirrored in wheel.rs.
+ * Lengths below are design values at the 300 px diameter; ui/src/components/wheel/layout.ts
+ * multiplies them by the size unit and rounds to whole device-independent px (no zoom, no scale).
+ */
 :root {
   --wl-width: 400px;
   --wl-height: 480px;
   --wl-center-y: 225px;
   --wl-max-size: 400;
   --wl-bar-gap: 15px;
-  --wl-caption-gap: 12px;
-  --wl-caption-font: 600 15px/20px var(--font-body);
-  --wl-caption-tracking: -0.005em;
-  --wl-chip-gap: 8px;
+  --wl-chip-gap: 14px;
   --wl-chip-height: 26px;
   --wl-chip-max: 240px;
   --wl-chip-pad: 12px;
-  --wl-chip-font: 500 12px/16px var(--font-body);
+  --wl-chip-font-size: 12px;
+  --wl-chip-font-weight: 500;
+  --wl-font-min: 11px;
+  --wl-badge-font-min: 10px;
   --wl-tooltip-delay: 500ms;
   --wl-tooltip-duration: 140ms;
-  --wl-tooltip-pad: 4px 8px;
+  --wl-tooltip-pad-y: 4px;
+  --wl-tooltip-pad-x: 8px;
   --wl-tooltip-radius: 6px;
+  --wl-tooltip-gap: 6px;
   --wl-tooltip-bg: rgba(29, 31, 42, .92);
   --wl-tooltip-fg: #fff;
-  --wl-tooltip-font: 500 12px/16px var(--font-body);
   --wl-open-duration: 120ms;
   --wl-open-scale: 0.94;
 
@@ -241,7 +246,6 @@
   --wheel-outer-fillet: 10;
   --wheel-inner-fillet: 6;
   --wheel-pop: 7;
-  --wheel-halo-reach: 18;
   --wheel-accent-gradient-radius: .7;
   --wheel-response: .12;
   --wheel-content-r: 107;
@@ -251,85 +255,81 @@
   --wheel-label-dy: 12;
   --wheel-label-line: 14;
   --wheel-label-wrap: 9;
-  --wheel-label-font: 600 13px/14px var(--font-body);
-  --wheel-rim-width: 1px;
+  --wheel-label-size: 13;
+  --wheel-label-weight: 600;
   --wheel-focus: 2px solid var(--accent);
 
-  /* Static glass and one movable, pre-painted accent halo. */
+  /*
+   * Frosted surfaces (wedges, hub, bar track, filename chip). Fill alpha comes from the compositor
+   * blur state: `data-blur="on"` (KWin blur active) is airier, off (default) is near-opaque.
+   * The wheel's Opacity setting multiplies the base alpha, never below the floor of the mode:
+   *   alpha = max(floor, base * opacity)   (wheel.css `.wl-design --wl-alpha`)
+   */
+  --wl-base: .95;
+  --wl-floor: .92;
+  --wl-wedge-fade: .9;
+  --wl-hairline-width: 1px;
+  --wl-hairline: rgba(255, 255, 255, .5);
   --wl-wedge-color: #fff;
-  --wl-wedge-top: .78;
-  --wl-wedge-bottom: .58;
-  --wl-rim-highlight: rgba(255, 255, 255, .98);
-  --wl-rim: rgba(255, 255, 255, .86);
-  --wl-wedge-shadow: rgba(60, 80, 170, .14);
-  --wl-hub-top: rgba(255, 255, 255, .84);
-  --wl-hub-bottom: rgba(235, 237, 253, .78);
-  --wl-hub-rim: rgba(255, 255, 255, .94);
-  --wl-hub-ring: rgba(255, 255, 255, .7);
-  --wl-hub-ring-start: .82;
+  --wl-hub-top: #fff;
+  --wl-hub-bottom: #eef0fb;
+  --wl-bar-rgb: 244 246 255;
   --wl-ink: var(--ink);
-  --wl-sel-rim: rgba(255, 255, 255, .8);
 
   --wl-thumb-size: 64px;
   --wl-thumb-radius: 14px;
   --wl-thumb-y: -6px;
-  --wl-thumb-shadow: 0 2px 8px rgba(24, 28, 64, .16);
+  --wl-thumb-shadow: 0 1px 3px rgba(0, 0, 0, .18);
   --wl-hub-icon-size: 20px;
   --wl-hub-text-y: 31px;
   --wl-hub-text-max: 88px;
-  --wl-hub-font: 500 11px/13px var(--font-body);
+  --wl-hub-font-size: 11px;
+  --wl-hub-line: 13px;
 
-  --wbar-width: 340px;
-  --wbar-height: 40px;
+  --wbar-width: 392px;
+  --wbar-height: 44px;
   --wbar-pad: 3px;
   --wbar-radius: 999px;
   --wbar-response: .26;
-  --wbar-bg: linear-gradient(180deg, rgba(246, 247, 255, .82), rgba(229, 234, 252, .74));
-  --wbar-border: 1px solid rgba(255, 255, 255, .84);
-  --wbar-shadow: 0 4px 12px rgba(60, 80, 170, .14), inset 0 1px 0 rgba(255, 255, 255, .7);
-  --wbar-sel-bg: #fff;
-  --wbar-sel-border: 1px solid rgba(255, 255, 255, .94);
-  --wbar-sel-shadow-inset: 0 -3px -4px;
-  --wbar-sel-shadow: radial-gradient(ellipse closest-side, rgba(24, 28, 64, .16) 78%, transparent);
-  --wbar-font: 500 13px/16px var(--font-body);
-  --wbar-gap: 3px;
-  --wbar-tab-pad: 1px;
+  --wbar-sel-bg: rgba(255, 255, 255, .98);
+  --wbar-sel-shadow: 0 1px 2px rgba(20, 24, 40, .16);
+  --wbar-font-size: 13px;
+  --wbar-font-weight: 500;
+  --wbar-tab-pad: 6px;
+  --wbar-gap: 4px;
+  --wbar-badge-gap: 5px;
   --wbar-icon-size: 16px;
-  --wbar-badge-font: 500 11px/1 var(--font-mono);
+  --wbar-badge-font-size: 11px;
+  --wbar-badge-font-weight: 500;
   --wbar-badge-height: 18px;
-  --wbar-badge-min: 28px;
-  --wbar-badge-pad: 2px;
+  --wbar-badge-pad: 5px;
   --wbar-badge-radius: 5px;
-  --wbar-badge-bg: rgba(196, 205, 232, .7);
-  --wbar-badge-fg: #394569;
-  --wbar-badge-fg-on: #394569;
-  --wbar-divider: rgba(24, 28, 64, .08);
-  --wbar-divider-height: 18px;
+  --wbar-badge-bg: rgba(20, 24, 40, .07);
+  --wbar-badge-fg: #4b5163;
+  /* Badge on the raised selector: same neutral look, legible on the selector fill in both themes. */
+  --wbar-badge-on-bg: rgba(20, 24, 40, .07);
+  --wbar-badge-on-fg: #4b5163;
+}
+
+/* Compositor blur available: surfaces may be airier. */
+[data-blur="on"] {
+  --wl-base: .78;
+  --wl-floor: .7;
 }
 
 [data-theme="dark"] {
-  --wl-wedge-color: #7887be;
-  --wl-wedge-top: .30;
-  --wl-wedge-bottom: .18;
-  --wl-rim-highlight: rgba(225, 234, 255, .56);
-  --wl-rim: rgba(187, 204, 249, .38);
-  --wl-wedge-shadow: rgba(0, 0, 0, .32);
-  --wl-hub-top: rgba(124, 144, 203, .46);
-  --wl-hub-bottom: rgba(74, 88, 136, .42);
-  --wl-hub-rim: rgba(188, 202, 245, .6);
-  --wl-hub-ring: rgba(188, 202, 245, .4);
+  --wl-hairline: rgba(255, 255, 255, .12);
+  --wl-wedge-color: #2a3050;
+  --wl-hub-top: #2c3354;
+  --wl-hub-bottom: #232944;
+  --wl-bar-rgb: 35 41 67;
   --wl-tooltip-bg: rgba(236, 238, 245, .96);
   --wl-tooltip-fg: #1d1f2a;
-  --wl-thumb-shadow: 0 2px 8px rgba(0, 0, 0, .38);
-  --wbar-bg: linear-gradient(180deg, rgba(70, 84, 123, .8), rgba(41, 53, 86, .78));
-  --wbar-border: 1px solid rgba(150, 170, 220, .4);
-  --wbar-shadow: 0 4px 12px rgba(0, 0, 0, .32), inset 0 1px 0 rgba(255, 255, 255, .06);
-  --wbar-sel-bg: linear-gradient(180deg, rgba(239, 243, 255, .96), rgba(203, 214, 249, .97));
-  --wbar-sel-border: 1px solid rgba(239, 244, 255, .8);
-  --wbar-sel-shadow: radial-gradient(ellipse closest-side, rgba(0, 0, 0, .45) 78%, transparent);
-  --wbar-badge-bg: rgba(124, 142, 184, .32);
-  --wbar-badge-fg: #eceef5;
-  --wbar-divider: rgba(255, 255, 255, .08);
+  --wl-thumb-shadow: 0 1px 3px rgba(0, 0, 0, .4);
+  --wbar-sel-bg: rgba(239, 243, 255, .96);
+  --wbar-sel-shadow: 0 1px 2px rgba(0, 0, 0, .4);
+  --wbar-badge-bg: rgba(255, 255, 255, .12);
+  --wbar-badge-fg: #c9cde0;
 }
 
 /*

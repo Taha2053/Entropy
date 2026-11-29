@@ -109,7 +109,6 @@ Inter everywhere ("sans"). The heading/body font settings still switch families:
 | Key badge | DM Mono 11 / 500, height 18 | 0.01em | |
 | Tech values (paths, sizes, hex, px/ms) | DM Mono 12 / 400 | 0 | |
 | Wheel label | 13 / 600 | 0 | |
-| Wheel action label | 15 / 600 | -0.005em | 32 "Convert to WebP" |
 
 ## Spacing, size, radius
 
@@ -202,19 +201,20 @@ Settings pages that host a live wheel preview (Wheel, Appearance) use two column
 
 ## Wheel window
 
-The Size setting **is** the wheel diameter in logical px: default 300, range 240–400. The layout below is drawn at 300; everything (hub, ring radii, gaps, pop, icons, labels, bar, caption, chip) scales by `unit = size / 300`, multiplied by the OS scale factor for physical pixels.
+The Size setting **is** the wheel diameter in logical px: default 300, range 240–400. The layout below is drawn at 300 and scaled by `unit = size / 300`, but never with `zoom` or a CSS scale: `components/wheel/layout.ts` multiplies the tokens by `unit` and rounds to whole px (`--wls-*` variables, even sizes so centred boxes land on integer lefts), the SVG gets real `width`/`height` (viewBox stays in design units), label/icon anchors are snapped to whole px, and the wedge pop offset is rounded to whole px. Native layout (window size, centre, hit-testing) stays in Rust.
 
 | Part | Value |
 |---|---|
 | Wheel diameter | 300 (outer radius 150) |
-| Hub | 108 diameter glass disc with ring; thumbnail 64 radius 14 (32–34), file size only (DM Mono 11/500) below it — the name is in the chip under the wheel |
+| Hub | 108 diameter frosted disc; thumbnail 64 radius 14, file size only (DM Mono 11/500, never below 11 px) below it — the name is in the chip under the wheel |
 | Wedge ring | inner radius 60, outer 150; gap 3.5 between wedges (parallel-sided), corner fillets 10 outer / 6 inner |
-| Wedge idle | frosted: vertical gradient white 78%→58% (light) / `rgba(120,135,190,.30)`→`.18` (dark), 1px inner highlight, outer hairline |
-| Wedge hover | accent fill (radial: accent-hover at outer edge → accent), white icon + label, and a 7 px outward pop along its bisector with the wheel spring. **No separate glow element** and no blur filters anywhere in the wheel window |
-| Wedge content | Lucide icon 22 (1.5 stroke) above label 13/600; two-line wrap for long labels ("Add to / Shelf") |
-| Bar | ≈340×40 pill, 15 above the wheel; per tab: icon 16 + label 13/500 + key badge (11 mono, 18 tall); selector = white raised thumb (light) / light glass (dark) with accent text, slides with spring |
-| Action label | 15/600 below the wheel, 12 gap, leading action icon optional |
-| Filename chip | 26 tall pill, 8 below the label, 12/500, max-width 240, ellipsis, tooltip with the full name |
+| Frosted surfaces | wedges, hub, bar track and filename chip are flat translucent fills. Alpha = `max(floor, base × Opacity setting)`; compositor blur on (`data-blur="on"`): base .75 / floor .60; off (default until `wheel:blur` arrives, and in settings previews): base .94 / floor .88. Text, icons and badges never take opacity. The native side blurs the circle (r = 157·unit, wedge pop included) and the two pills the UI reports with `wheel_blur_shapes` |
+| Borders | one crisp neutral 1 px hairline (real px, `vector-effect: non-scaling-stroke` on SVG): white 50 % light, white 12 % dark. No accent ring, glow, halo, hub-ring gradient or drop shadow |
+| Wedge hover | accent fill only (radial: accent-hover at outer edge → accent), white icon + label, and a 7 px outward pop along its bisector with the wheel spring (offset rounded to whole px). **No glow element** and no blur filters anywhere in the wheel window |
+| Wedge content | Lucide icon 22 (1.5 absolute stroke) above label Inter 13/600 (≥ 11 px); two-line wrap for long labels ("Add to / Shelf") |
+| Bar | 392×44 pill at size 300 (315×36 at 240, 523×58 at 400; width = one 128-wide slot per enabled category plus 3 padding and 1 hairline each side), 15 above the wheel; per tab: icon 16 + label 13/500 + key badge (Inter 11/500, 18 tall, subtle neutral chip, plain text, identical on the selected tab); 6 px tab padding, no divider lines; labels never truncate. Selector = clean raised neutral pill (white light / light glass dark) sliding with the spring; only the selected tab's icon and label turn accent |
+| Filename chip | 26 tall frosted pill centred 14 below the wheel (no action label under the wheel), 12/500, max-width 240, ellipsis, tooltip with the full name |
+| Text rendering | `-webkit-font-smoothing: antialiased`; Inter Variable 500/600 only; no text-shadow; no transform on text containers at rest |
 | Window | transparent, created at startup, hidden; no backdrop-filter |
 
 Dark wheel: wedges smoky glass on navy, hub glass ring with light edge, bar dark glass with light selector (33).

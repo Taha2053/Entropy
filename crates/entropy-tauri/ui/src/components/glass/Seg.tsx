@@ -273,7 +273,6 @@ export function Seg<T extends string>({ tabs, value, onChange, label, small, row
           {Icon && <Icon className="ic" strokeWidth={1.5} aria-hidden="true" />}
           <span className="seg-tab-label">{t.label}</span>
           {t.badge && <span className="badge">{t.badge}</span>}
-          <i className="sep" aria-hidden="true" />
         </button>
       ))}
     </div>

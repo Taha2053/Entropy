@@ -6,6 +6,7 @@ import { MODIFIER_LABEL } from "@/lib/format";
 import { hubIconFor, iconFor } from "@/lib/icons-map";
 import { GlassWheel, wheelMetrics, type WheelItem } from "@/components/glass/GlassWheel";
 import { Seg, type SegTab } from "@/components/glass/Seg";
+import { wheelLayout, type WheelLayout } from "./layout";
 import "@/styles/wheel.css";
 
 export const WHEEL_CATEGORIES = [
@@ -24,24 +25,41 @@ const SAMPLES = {
   FileActions: wheelItems(["Rename", "Copy", "Add to Shelf", "Share"]),
 };
 
-function FilenameChip({ name }: { name: string }) {
+/** Frosted file-name chip, centred under the wheel. Its width is measured so `left` is a whole px. */
+function FilenameChip({ name, layout }: { name: string; layout: WheelLayout }) {
   const text = useRef<HTMLSpanElement>(null);
+  const measure = useRef<HTMLSpanElement>(null);
+  const [width, setWidth] = useState(layout.chipMax);
   const [truncated, setTruncated] = useState(false);
+  const { chipMax, chipPad, hairline, cx } = layout;
+
+  useLayoutEffect(() => {
+    const probe = measure.current!;
+    const fit = () => {
+      const natural = Math.ceil(probe.getBoundingClientRect().width) + 2 * (chipPad + hairline);
+      // Even widths keep the centred left edge on a whole px.
+      setWidth(Math.min(chipMax, natural + (natural % 2)));
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(probe);
+    return () => observer.disconnect();
+  }, [name, chipMax, chipPad, hairline]);
 
   useLayoutEffect(() => {
     const element = text.current!;
-    const measure = () => setTruncated(element.scrollWidth > element.clientWidth);
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [name]);
+    setTruncated(element.scrollWidth > element.clientWidth);
+  }, [name, width]);
 
   return (
-    <span className="wl-filename" tabIndex={truncated ? 0 : undefined}>
-      <span ref={text} className="wl-filename-text">{name}</span>
-      {truncated && <span className="wl-tooltip" aria-hidden="true">{name}</span>}
-    </span>
+    <>
+      <span ref={measure} className="wl-filename-probe" aria-hidden="true">{name}</span>
+      <span className="wl-filename" tabIndex={truncated ? 0 : undefined}
+        style={{ left: cx - width / 2, width }}>
+        <span ref={text} className="wl-filename-text">{name}</span>
+        {truncated && <span className="wl-tooltip" aria-hidden="true">{name}</span>}
+      </span>
+    </>
   );
 }
 
@@ -61,10 +79,10 @@ export function WheelFace({ unit, items, tabs, category, selected, name, sizeTex
   onCategory?: (category: WheelCategory) => void;
   version?: number;
 }) {
-  const current = items[selected];
   const HubIcon = hubIconFor(name);
+  const layout = useMemo(() => wheelLayout(unit, tabs.length), [unit, tabs.length]);
   return (
-    <div className="wl-design" style={{ "--wl-unit": unit } as CSSProperties}>
+    <div className="wl-design" style={layout.vars}>
       {tabs.length > 0 && (
         <div className="wheel-pills">
           <Seg tabs={tabs} value={category} onChange={onCategory} label="Wheel category" className="wheel-bar" />
@@ -72,16 +90,13 @@ export function WheelFace({ unit, items, tabs, category, selected, name, sizeTex
       )}
       <div className="wheel-stage">
         <GlassWheel key={version ?? category} items={items} selected={selected}
-          onSelect={onSelect} label={label} animateOpen={animateOpen} />
+          onSelect={onSelect} label={label} animateOpen={animateOpen} size={layout.diameter} />
       </div>
       <div className="wl-hub" aria-hidden="true">
         {hubMedia ?? <HubIcon className="wl-hub-icon" strokeWidth={1.5} />}
         {sizeText && <div className="wl-hub-text">{sizeText}</div>}
       </div>
-      <div className="wl-caption">
-        <span className="wl-action">{current && (category === "Conversion" ? `Convert to ${current.label}` : current.label)}</span>
-        <FilenameChip name={name} />
-      </div>
+      <FilenameChip name={name} layout={layout} />
     </div>
   );
 }
@@ -106,6 +121,7 @@ export function WheelPreview({ size, opacity = 1, category = "Conversion", inter
   const selected = choice?.source === category && interactive ? choice.selected : 0;
   const g = wheelMetrics();
   const unit = Math.min(g.diameter / g.maxSize * width / g.previewWidth, 1) * (size ?? g.diameter) / g.diameter;
+  const frame = width > 0 ? wheelLayout(unit, tabs.length) : null;
   useLayoutEffect(() => {
     const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width));
     observer.observe(viewport.current!);
@@ -113,12 +129,15 @@ export function WheelPreview({ size, opacity = 1, category = "Conversion", inter
   }, []);
 
   return (
-    <div ref={viewport} className="wl-preview" style={{ "--wl-unit": unit, "--wl-surface-opacity": opacity } as CSSProperties}>
-      {width > 0 && (
-        <WheelFace unit={unit} category={current} items={SAMPLES[current]} tabs={tabs}
-          selected={selected} name="photo.png" sizeText="2.4 MB" label="Wheel preview actions"
-          onCategory={interactive ? (next) => setChoice({ source: category, category: next, selected: 0 }) : undefined}
-          onSelect={interactive ? (index) => setChoice({ source: category, category: current, selected: index }) : undefined} />
+    <div ref={viewport} className="wl-preview"
+      style={{ "--wl-surface-opacity": opacity, height: frame?.height } as CSSProperties}>
+      {frame && (
+        <div className="wl-preview-frame" style={{ width: frame.width, height: frame.height }}>
+          <WheelFace unit={unit} category={current} items={SAMPLES[current]} tabs={tabs}
+            selected={selected} name="photo.png" sizeText="2.4 MB" label="Wheel preview actions"
+            onCategory={interactive ? (next) => setChoice({ source: category, category: next, selected: 0 }) : undefined}
+            onSelect={interactive ? (index) => setChoice({ source: category, category: current, selected: index }) : undefined} />
+        </div>
       )}
     </div>
   );

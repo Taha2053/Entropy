@@ -127,10 +127,6 @@
   background: var(--seg-badge-bg);
   color: var(--seg-badge-fg);
 }
-/* Tab dividers: only the wheel window's bar shows them (wheel.css). */
-.seg .sep {
-  display: none;
-}
 @media (max-width: 520px) {
   .seg .ic {
     display: none;

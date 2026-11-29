@@ -11,8 +11,8 @@ const METRIC_TOKENS = {
   gap: "--wheel-gap", outerFillet: "--wheel-outer-fillet", innerFillet: "--wheel-inner-fillet",
   pop: "--wheel-pop", contentRadius: "--wheel-content-r", iconY: "--wheel-icon-dy",
   iconSize: "--wheel-icon-size", labelY: "--wheel-label-dy", line: "--wheel-label-line",
-  accentRadius: "--wheel-accent-gradient-radius", hubRingStart: "--wl-hub-ring-start",
-  iconStroke: "--wheel-icon-stroke", wrap: "--wheel-label-wrap", halo: "--wheel-halo-reach",
+  accentRadius: "--wheel-accent-gradient-radius", labelSize: "--wheel-label-size", fontMin: "--wl-font-min",
+  iconStroke: "--wheel-icon-stroke", wrap: "--wheel-label-wrap",
   response: "--wheel-response", previewWidth: "--wl-width", maxSize: "--wl-max-size",
 };
 type Metrics = Record<keyof typeof METRIC_TOKENS, number>;
@@ -36,18 +36,25 @@ function labelLines(label: string, max: number): string[] {
   return [words.slice(0, split).join(" "), words.slice(split).join(" ")];
 }
 
-export function GlassWheel({ items, selected, onSelect, label, animateOpen }: {
+export function GlassWheel({ items, selected, onSelect, label, animateOpen, size }: {
   items: readonly WheelItem[];
   selected: number;
   onSelect?: (index: number) => void;
   label: string;
   animateOpen?: boolean;
+  /** Real CSS px of the square SVG (an even whole number). Design units stay in the viewBox. */
+  size: number;
 }) {
   const id = useId();
   const g = wheelMetrics();
   const outer = g.diameter / 2;
   const span = TAU / Math.max(1, items.length);
-  const haloRadius = outer + g.halo;
+  // Real px per design unit; text and icon geometry is snapped to whole px through it.
+  const s = size / g.diameter;
+  const snap = (value: number) => Math.round(value * s) / s;
+  const iconUnits = Math.round(g.iconSize * s) / s;
+  const labelUnits = Math.max(g.fontMin, Math.round(g.labelSize * s)) / s;
+  const lineUnits = Math.round(g.line * s) / s;
   const svg = useRef<SVGSVGElement>(null);
   const groups = useRef<(SVGGElement | null)[]>([]);
   const controller = useRef<((index: number) => void) | null>(null);
@@ -69,7 +76,8 @@ export function GlassWheel({ items, selected, onSelect, label, animateOpen }: {
     const { k, c } = coeffs(g.response, 1);
     const place = (i: number, position: number) => {
       const { dx, dy } = slices[i];
-      const transform = position === 0 ? "" : `translate(${(dx * position).toFixed(3)}px, ${(dy * position).toFixed(3)}px)`;
+      // Whole-px offsets: nothing rests on a fractional pixel.
+      const transform = position === 0 ? "" : `translate(${snap(dx * position)}px, ${snap(dy * position)}px)`;
       const group = groups.current[i];
       if (group) group.style.transform = transform;
     };
@@ -115,7 +123,7 @@ export function GlassWheel({ items, selected, onSelect, label, animateOpen }: {
       }
     };
     return () => { controller.current = null; stop(); };
-  }, [slices, g, span]);
+  }, [slices, g, span, s]);
   useLayoutEffect(() => {
     if (slices[selected]) controller.current?.(selected);
   }, [selected, slices]);
@@ -124,6 +132,8 @@ export function GlassWheel({ items, selected, onSelect, label, animateOpen }: {
     <svg
       ref={svg}
       className="gwheel"
+      width={size}
+      height={size}
       viewBox={`${-outer} ${-outer} ${g.diameter} ${g.diameter}`}
       role="group"
       aria-label={label}
@@ -151,10 +161,6 @@ export function GlassWheel({ items, selected, onSelect, label, animateOpen }: {
           <stop offset="0" className="gw-wedge-top" />
           <stop offset="1" className="gw-wedge-bottom" />
         </linearGradient>
-        <linearGradient id={`${id}-rim`} x2="0%" y2="100%">
-          <stop offset="0" className="gw-rim-top" />
-          <stop offset="1" className="gw-rim-bottom" />
-        </linearGradient>
         <linearGradient id={`${id}-hub`} x2="0%" y2="100%">
           <stop offset="0" className="gw-hub-top" />
           <stop offset="1" className="gw-hub-bottom" />
@@ -163,38 +169,26 @@ export function GlassWheel({ items, selected, onSelect, label, animateOpen }: {
           <stop offset="0" className="gw-accent-core" />
           <stop offset="1" className="gw-accent-edge" />
         </radialGradient>
-        <radialGradient id={`${id}-hub-ring`}>
-          <stop offset={g.hubRingStart} className="gw-hub-ring-clear" />
-          <stop offset="1" className="gw-hub-ring-shine" />
-        </radialGradient>
-        <radialGradient id={`${id}-shadow`}>
-          <stop offset={outer / haloRadius} className="gw-shadow-edge" />
-          <stop offset="1" className="gw-shadow-clear" />
-        </radialGradient>
       </defs>
       <g className={animateOpen ? "gw-opening" : undefined}>
-        <circle className="gw-surface" cy={g.pop} r={haloRadius} fill={`url(#${id}-shadow)`} pointerEvents="none" aria-hidden="true" />
         {slices.map(({ label, icon: Icon, dx, dy, path, lines }, i) => {
-          const x = dx * g.contentRadius, y = dy * g.contentRadius;
-          const shift = (lines.length - 1) * g.line / 2;
+          const x = snap(dx * g.contentRadius), y = snap(dy * g.contentRadius);
+          const shift = (lines.length - 1) * lineUnits / 2;
           const on = selected === i;
           return (
             <g key={label} ref={(element) => { groups.current[i] = element; }} className={on ? "gw-active" : undefined}>
-              <path className="gw-wedge" d={path} fill={`url(#${id}-${on ? "accent" : "wedge"})`}
-                stroke={`url(#${id}-rim)`} />
+              <path className="gw-wedge" d={path} fill={`url(#${id}-${on ? "accent" : "wedge"})`} />
               <g role="img" aria-label={label} className="gw-content">
-                <Icon x={x - g.iconSize / 2} y={y + g.iconY - shift - g.iconSize / 2}
-                  size={g.iconSize} strokeWidth={g.iconStroke} aria-hidden="true" />
-                <text className="gw-label" x={x} y={y + g.labelY - shift}>
-                  {lines.map((line, k) => <tspan key={k} x={x} dy={k === 0 ? 0 : g.line}>{line}</tspan>)}
+                <Icon x={snap(x - iconUnits / 2)} y={snap(y + g.iconY - shift - iconUnits / 2)}
+                  size={iconUnits} strokeWidth={g.iconStroke} absoluteStrokeWidth aria-hidden="true" />
+                <text className="gw-label" fontSize={labelUnits} x={x} y={snap(y + g.labelY - shift)}>
+                  {lines.map((line, k) => <tspan key={k} x={x} dy={k === 0 ? 0 : lineUnits}>{line}</tspan>)}
                 </text>
               </g>
             </g>
           );
         })}
-        <circle className="gw-surface" r={g.inner} fill={`url(#${id}-shadow)`} pointerEvents="none" aria-hidden="true" />
         <circle className="gw-hub" r={g.hub} fill={`url(#${id}-hub)`} />
-        <circle className="gw-surface" r={g.hub} fill={`url(#${id}-hub-ring)`} pointerEvents="none" />
       </g>
     </svg>
   );
