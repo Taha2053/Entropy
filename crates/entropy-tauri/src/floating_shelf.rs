@@ -482,7 +482,6 @@ fn create_window(app: &AppHandle) -> Result<(), String> {
         .focused(false)
         .focusable(false)
         .build()
-        .inspect(crate::native_window::initialize_material)
         .map_err(error_text)?;
     let pin_available = match native::prepare(app, &window) {
         Ok(available) => available,

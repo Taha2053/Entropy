@@ -1,7 +1,5 @@
-import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useEffect, useLayoutEffect, useState } from "react";
 import { applyAccent } from "@/lib/accent";
-import { isWindows } from "@/lib/platform";
 import type { Settings, ThemeMode } from "@/lib/types";
 import "@/styles/preferences.css";
 
@@ -55,22 +53,4 @@ export function useAppearance(settings: Settings) {
   useLayoutEffect(() => {
     document.documentElement.dataset.motion = settings.animations_enabled ? "full" : "reduced";
   }, [settings.animations_enabled]);
-}
-
-type WindowMaterial = "mica" | "none";
-let materialRequest: Promise<WindowMaterial> | undefined;
-
-export function useWindowMaterial() {
-  useEffect(() => {
-    if (!isWindows() || !isTauri()) return;
-    materialRequest ??= invoke<string>("window_material").then<WindowMaterial, WindowMaterial>(
-      (material) => material === "mica" ? "mica" : "none",
-      () => "none",
-    );
-    let active = true;
-    void materialRequest.then((material) => {
-      if (active) document.documentElement.dataset.material = material;
-    });
-    return () => { active = false; };
-  }, []);
 }

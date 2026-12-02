@@ -25,6 +25,8 @@ mod startup;
 mod state;
 mod trigger;
 mod wheel;
+#[cfg(windows)]
+mod wheel_drop_win32;
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -102,7 +104,6 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             startup::requested_main_section,
-            native_window::window_material,
             native_window::titlebar_maximize_rect,
             wheel::wheel_standalone_input,
             floating_shelf::shelf_state,
@@ -158,12 +159,6 @@ pub fn run() {
             shortcuts::run_local_shortcut,
         ])
         .on_window_event(|window, event| {
-            #[cfg(windows)]
-            if window.label() == "wheel"
-                && let WindowEvent::DragDrop(event) = event
-            {
-                wheel::handle_windows_drop(window, event);
-            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 match window.label() {
                     // The wheel is never destroyed; it is hidden and reused.
@@ -287,7 +282,6 @@ fn show_main(app: &tauri::AppHandle) {
                 .and_then(|config| {
                     tauri::WebviewWindowBuilder::from_config(&handle, config)
                         .and_then(|builder| builder.build())
-                        .inspect(native_window::initialize_material)
                         .map_err(|error| error.to_string())
                 });
             handle

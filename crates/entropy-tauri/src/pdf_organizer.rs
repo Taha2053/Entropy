@@ -1192,7 +1192,6 @@ fn build_window(app: &AppHandle, id: &str) -> Result<(), String> {
         // delivers when Tauri's own file-drop handler is disabled.
         .disable_drag_drop_handler()
         .build()
-        .inspect(crate::native_window::initialize_material)
         .map_err(|error| error.to_string())?;
 
     // Native close, Escape-driven close and destruction all revoke the session;

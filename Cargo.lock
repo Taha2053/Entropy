@@ -1592,7 +1592,6 @@ dependencies = [
  "tempfile",
  "tokio-util",
  "widestring",
- "window-vibrancy",
  "windows",
  "windows-core",
  "windows-version",

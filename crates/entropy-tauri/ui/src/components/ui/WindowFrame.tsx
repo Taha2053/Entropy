@@ -1,12 +1,10 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useWindowMaterial } from "@/hooks/useTheme";
 import { cn } from "@/lib/utils";
 
 export function WindowFrame({ className, children }: { className?: string; children: ReactNode }) {
   const [maximized, setMaximized] = useState(false);
-  useWindowMaterial();
 
   useEffect(() => {
     if (!isTauri()) return;

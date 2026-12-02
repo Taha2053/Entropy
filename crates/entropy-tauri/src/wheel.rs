@@ -618,6 +618,8 @@ fn place_and_show_window(
     let _ = window.set_size(PhysicalSize::new(geometry.2, geometry.3));
     let _ = window.set_position(PhysicalPosition::new(geometry.0, geometry.1));
     let _ = window.show();
+    #[cfg(windows)]
+    crate::wheel_drop_win32::register(window.app_handle(), window);
 }
 
 fn payload_for(state: &WheelState, animate: bool, drag: bool) -> WheelPayload {
@@ -1006,43 +1008,27 @@ pub fn wheel_standalone_input(
     }
 }
 
-#[cfg(any(windows, test))]
-fn client_to_root(
-    origin: tauri::PhysicalPosition<i32>,
-    position: tauri::PhysicalPosition<f64>,
-) -> Option<(i32, i32)> {
-    let x = (f64::from(origin.x) + position.x).round();
-    let y = (f64::from(origin.y) + position.y).round();
-    let bounds = f64::from(i32::MIN)..=f64::from(i32::MAX);
-    if !x.is_finite() || !y.is_finite() || !bounds.contains(&x) || !bounds.contains(&y) {
-        return None;
-    }
-    Some((x as i32, y as i32))
-}
-
-/// WebView2 negotiates Copy only. The native session still validates the payload
-/// and chooses the action at the physical drop point, never from animation state.
+/// The wheel's OLE drop target delivers the drop's screen point and paths. The
+/// native session validates them and chooses the action at the physical drop
+/// point, never from animation state.
 #[cfg(windows)]
-pub fn handle_windows_drop(window: &tauri::Window, event: &tauri::DragDropEvent) {
-    let tauri::DragDropEvent::Drop { paths, position } = event else {
-        // The unchanged native tracker owns hover, category changes and cancellation.
-        return;
-    };
-    let app = window.app_handle();
-    let Ok(origin) = window.inner_position() else {
-        hide(app);
-        return;
-    };
-    let Some((root_x, root_y)) = client_to_root(origin, *position) else {
-        hide(app);
-        return;
-    };
-    app.state::<AppState>()
-        .wheel
-        .lock()
-        .expect("wheel lock")
-        .origin = (origin.x, origin.y);
-    drop_paths(app, root_x, root_y, paths);
+pub fn handle_windows_drop(
+    app: &tauri::AppHandle,
+    root_x: i32,
+    root_y: i32,
+    paths: &[PathBuf],
+) -> bool {
+    if let Some(origin) = app
+        .get_webview_window("wheel")
+        .and_then(|window| window.inner_position().ok())
+    {
+        app.state::<AppState>()
+            .wheel
+            .lock()
+            .expect("wheel lock")
+            .origin = (origin.x, origin.y);
+    }
+    drop_paths(app, root_x, root_y, paths)
 }
 
 /// Execute a native drop only if its validated paths match the armed session.
@@ -1118,31 +1104,6 @@ pub async fn wheel_thumbnail(window: tauri::WebviewWindow) -> Result<tauri::ipc:
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn drop_coordinates_preserve_negative_monitor_origins_and_reject_invalid_points() {
-        assert_eq!(
-            client_to_root(
-                PhysicalPosition::new(-1920, -120),
-                PhysicalPosition::new(640.0, 80.0),
-            ),
-            Some((-1280, -40)),
-        );
-        for position in [
-            PhysicalPosition::new(f64::NAN, 0.0),
-            PhysicalPosition::new(0.0, f64::INFINITY),
-            PhysicalPosition::new(f64::from(i32::MAX) + 1.0, 0.0),
-        ] {
-            assert_eq!(client_to_root(PhysicalPosition::new(0, 0), position), None);
-        }
-        assert_eq!(
-            client_to_root(
-                PhysicalPosition::new(i32::MAX, 0),
-                PhysicalPosition::new(1.0, 0.0),
-            ),
-            None,
-        );
-    }
 
     #[test]
     fn displayed_wedge_centers_match_native_release_indices() {

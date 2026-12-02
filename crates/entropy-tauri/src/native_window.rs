@@ -15,49 +15,6 @@ use tauri::WebviewWindow;
 #[path = "snap_layout.rs"]
 mod snap_layout;
 
-enum Material {
-    #[cfg(windows)]
-    Mica,
-    None,
-}
-
-#[cfg(windows)]
-fn apply_material(window: &WebviewWindow) -> Material {
-    if window_vibrancy::apply_mica(window, None).is_ok() {
-        Material::Mica
-    } else {
-        Material::None
-    }
-}
-
-#[cfg(not(windows))]
-fn apply_material(_window: &WebviewWindow) -> Material {
-    // On Linux, Tao selects the RGBA visual before realization for
-    // transparent windows. WebKit paints the slab; no native effect is needed.
-    Material::None
-}
-
-pub(crate) fn initialize_material(window: &WebviewWindow) {
-    apply_material(window);
-}
-
-#[tauri::command]
-pub(crate) fn window_material(window: WebviewWindow) -> &'static str {
-    let material = match window.label() {
-        "main" | "metadata" | "operation" | "image-editor" | "pdf-organizer" | "shelf" => {
-            // A fast webview can invoke this before its builder's worker
-            // resumes. Reapply to get the actual result in either order.
-            apply_material(&window)
-        }
-        _ => Material::None,
-    };
-    match material {
-        #[cfg(windows)]
-        Material::Mica => "mica",
-        Material::None => "none",
-    }
-}
-
 /// Report the custom maximize button's logical rectangle within its webview.
 #[tauri::command]
 pub(crate) fn titlebar_maximize_rect(

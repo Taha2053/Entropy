@@ -22,8 +22,7 @@ All values live in `crates/entropy-tauri/ui/src/styles/tokens.css`. Components r
 Windows are one rounded slab: sidebar on the left, content on the right, separated by a 1px hairline. The mockups' frosted look is:
 
 - **Linux:** transparent frameless window; the UI draws the slab with 12 px corners and a soft static CSS drop shadow inside a transparent ~14 px margin (margin, radius and shadow drop to 0 when maximized). Fill = static pre-composed gradient plus subtle noise (data-URI SVG `feTurbulence`, opacity ≈ 0.035, painted once). No backdrop blur.
-- **Windows 11:** real Mica through `window-vibrancy`; the CSS base becomes translucent (`html[data-material="mica"]`); native shadow and system rounding, no CSS margin.
-- **Windows 10:** no material; the same static gradient + noise as Linux, native shadow. No Acrylic.
+- **Windows:** no material (no Mica or Acrylic); the same static gradient + noise as Linux, native shadow, system rounding, no CSS margin.
 
 ### Light ("pearl")
 

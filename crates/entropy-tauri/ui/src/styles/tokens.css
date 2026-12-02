@@ -443,13 +443,11 @@
 :root {
   --win-bg: linear-gradient(160deg, #F1F1FC 0%, #E9EAFA 55%, #E4E7FB 100%);
   --sidebar-bg: rgba(226, 228, 250, .72);
-  --material-mica: rgba(233, 234, 250, .54);
   --scroll-thumb: rgba(24, 28, 64, .19);
   --scroll-thumb-hover: rgba(24, 28, 64, .34);
   --scrollbar-size: 8px;
   --window-inset: 14px;
   --window-shadow: 0 4px 12px rgba(24, 28, 64, .22);
-  --sidebar-material: rgba(226, 228, 250, .42);
   --titlebar-bg: transparent;
   --group-bg: rgba(255, 255, 255, .55);
   --group-border: rgba(255, 255, 255, .75);
@@ -655,11 +653,9 @@
 [data-theme="dark"] {
   --win-bg: linear-gradient(160deg, #1E2236 0%, #1B1F31 55%, #1A1D2E 100%);
   --sidebar-bg: rgba(36, 40, 72, .72);
-  --material-mica: rgba(27, 31, 49, .58);
   --scroll-thumb: rgba(255, 255, 255, .22);
   --scroll-thumb-hover: rgba(255, 255, 255, .38);
   --window-shadow: 0 4px 12px rgba(0, 0, 0, .50);
-  --sidebar-material: rgba(36, 40, 72, .44);
   --group-bg: rgba(255, 255, 255, .035);
   --group-border: rgba(255, 255, 255, .08);
   --group-edge: transparent;
@@ -688,12 +684,6 @@
   --sh-btn: 0 1px 1.5px rgba(0, 0, 0, .35), inset 0 .5px 0 rgba(255, 255, 255, .08);
   --sh-pop: 0 16px 40px rgba(0, 0, 0, .45), 0 2px 6px rgba(0, 0, 0, .3);
   --sh-edge: inset 0 1px 0 rgba(255, 255, 255, .06);
-}
-
-html[data-platform="windows"][data-material="mica"] {
-  --win-bg: var(--material-mica);
-  --sidebar-bg: var(--sidebar-material);
-  --noise-texture: none;
 }
 
 /* Aliases for existing entry styles and legacy glass/controls. */

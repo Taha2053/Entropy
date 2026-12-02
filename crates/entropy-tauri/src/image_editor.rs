@@ -334,7 +334,6 @@ fn build_window(app: &AppHandle, id: &str, mode: Mode) -> Result<(), String> {
         .center()
         .visible(false)
         .build()
-        .inspect(crate::native_window::initialize_material)
         .map_err(|error| error.to_string())?;
 
     // Native close, Escape-driven close and destruction all revoke the session.

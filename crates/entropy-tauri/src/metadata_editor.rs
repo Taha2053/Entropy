@@ -332,7 +332,6 @@ fn build_window(app: &AppHandle, id: &str, first: &DetectedFile, many: bool) -> 
         .center()
         .visible(false)
         .build()
-        .inspect(crate::native_window::initialize_material)
         .map_err(|error| error.to_string())?;
 
     let (handle, window_session) = (app.clone(), id.to_owned());
