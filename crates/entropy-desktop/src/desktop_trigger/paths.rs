@@ -465,10 +465,11 @@ mod tests {
         let folder = dir.path().join("folder");
         std::fs::write(&file, b"payload").unwrap();
         std::fs::create_dir(&folder).unwrap();
+        let folder_uri = uri_for(&folder);
+        let folder_path = folder_uri.strip_prefix("file://").unwrap();
         let payload = format!(
-            "# comment\r\n{}\r\n{}\r\n{}\r\n",
+            "# comment\r\n{}\r\nfile://localhost{folder_path}\r\n{}\r\n",
             uri_for(&file),
-            uri_for(&folder),
             uri_for(&file)
         );
         assert_eq!(
@@ -482,11 +483,19 @@ mod tests {
         let dir = tempdir().unwrap();
         let file = dir.path().join("valid.txt");
         std::fs::write(&file, b"valid").unwrap();
-        let payload = format!("{}\r\nhttps://example.test/not-local\r\n", uri_for(&file));
-        assert_eq!(
-            parse_and_validate_uri_list(&payload),
-            Err(UriListError::InvalidUri)
-        );
+        let uri = uri_for(&file);
+        let path = uri.strip_prefix("file://").unwrap();
+        for invalid in [
+            format!("https://example.test{path}"),
+            format!("file://remote{path}"),
+        ] {
+            let payload = format!("{uri}\r\n{invalid}\r\n");
+            assert_eq!(
+                parse_and_validate_uri_list(&payload),
+                Err(UriListError::InvalidUri),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

@@ -142,7 +142,7 @@ pub fn start_trigger_daemon(
     Some((handle, receiver))
 }
 
-fn build_modifier_bindings(settings: &Settings) -> ModifierBindings {
+pub fn build_modifier_bindings(settings: &Settings) -> ModifierBindings {
     let map_mod = |modifier: ModifierKey, category: WheelCategory| match modifier {
         ModifierKey::Shift => Some(category),
         ModifierKey::Control => Some(category),

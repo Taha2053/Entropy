@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/entropy-core",
+    "crates/entropy-input",
     "crates/entropy-engine",
     "crates/entropy-desktop",
     "crates/entropy-app",
@@ -26,6 +27,7 @@ directories = "=5.0.1"
 fast_image_resize = "=6.1.0"
 flate2 = "=1.1.11"
 encoding_rs = "=0.8.35"
+evdev = "0.13"
 goblin = "=0.10.0"
 gtk = { package = "gtk4", version = "=0.11.5", features = ["v4_14"] }
 infer = "=0.22.0"

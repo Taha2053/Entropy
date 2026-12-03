@@ -6,7 +6,7 @@ Entropy uses Rust 2024 with GTK 4.14 and libadwaita 1.5 for Ubuntu 24.04. GTK wi
 
 GTK and libadwaita are normal desktop runtime requirements. Every file-processing engine is private application data and is resolved by absolute path from the installation root. Entropy never searches `PATH` for an engine.
 
-KDE Plasma / X11 supports the signature drag gesture through an active XDND v5 destination, not passive payload observation. XFixes reports `XdndSelection` owner changes; button-1 state and pointer motion establish a drag; an override-redirect `XdndAware` window maps under the cursor before Dolphin resolves its target. The destination accepts only `text/uri-list`, negotiates Copy exclusively, validates every local filesystem object, and unmaps on every terminal state. Shift, Ctrl, and Alt state selects the wheel category without reading key content. Wayland intentionally disables this global trigger because its compositor security model does not expose equivalent positioning or cross-client drag targeting; KIO ServiceMenu and Nautilus actions launch the preselected overlay there.
+KDE Plasma / X11 supports the signature drag gesture through an active XDND v5 destination, not passive payload observation. XFixes reports `XdndSelection` owner changes; button-1 state and pointer motion establish a drag; an override-redirect `XdndAware` window maps under the cursor before Dolphin resolves its target. The destination accepts only `text/uri-list`, negotiates Copy exclusively, validates every local filesystem object, and unmaps on every terminal state. Shift, Ctrl, and Alt state selects the wheel category without reading key content.
 
 On XRes 1.2 servers, the XDND adapter identifies the source's local process and
 ignores drags owned by Entropy before mapping the destination. Internal page
@@ -221,7 +221,18 @@ Core and engine crates accept `Path` values and callbacks; they do not import GT
 
 Linux process-group cancellation is behind an engine adapter; future Windows and macOS adapters implement the same cancellation contract.
 
-Wayland status: global drag and selection-hold triggers are disabled by design. The tray, settings, explicit-path overlay, Dolphin ServiceMenu, and Nautilus action remain available. X11 behavior is covered in isolated Xvfb sessions with a controlled XDND source and real Dolphin; live Plasma verification remains a manual device check.
+X11 behavior is covered in isolated Xvfb sessions with a controlled XDND source and real Dolphin; live Plasma verification remains a manual device check. The retained GTK frontend still uses explicit-path actions on Wayland.
+
+### Experimental Wayland drag-to-wheel
+
+Tauri selects its Wayland path at runtime, leaving X11 unchanged. The separate `entropy-input` process reads evdev under the graphical user's seat ACL and tracks only modifier state and left-button drag gestures. It sends versioned, bounded lines over the owner-only Unix socket at `$XDG_RUNTIME_DIR/entropy/input.sock`. Entropy configures the drag threshold and receives capabilities, modifier states, drag starts and releases. File paths travel through the compositor's drag-and-drop protocol, not the helper.
+
+On drag start, Entropy shows transparent per-monitor GTK 3 drop targets. It uses layer-shell when the compositor supports it and a best-effort, non-focusing fullscreen target on GNOME. GTK negotiates Copy-only `text/uri-list` drops; Rust validates the paths and hit-tests the wheel. The wheel renders on a separate click-through surface. Release, helper disconnect, or a watchdog deadline hides the overlays. The watchdog expires after 5 seconds of inactivity or 15 seconds total.
+
+GTK 3 cannot restrict the actions it advertises on `wl_data_offer`, and GNOME/Mutter lets a held Shift or Alt force Move or Ask, so Entropy runs the job for any drop on a wheel slice but finishes the drop as successful only when the negotiated action is Copy; every other action finishes as failed with no delete, so the source never removes the original.
+
+When modifier events are unavailable, hovering a category tab during an active drag switches to that category after the configured delay. If the compositor or helper cannot provide drag-to-wheel, the tray, settings, Dolphin ServiceMenu and Nautilus actions still work. Modifier-only selection hold is not supported on Wayland. Desktop testing is pending.
+
 ## Critical path
 1. Domain values, detection, capabilities, settings, and organizer model.
 2. X11 file-manager drag destination and modifier-switched radial wheel (Shift = Conversion, Ctrl = Tools, Alt = Actions).

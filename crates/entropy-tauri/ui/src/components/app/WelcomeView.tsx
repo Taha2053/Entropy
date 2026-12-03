@@ -20,6 +20,7 @@ export function WelcomeView({ settings, onStart, error }: {
         </div>)}
       </div>
       <p className="main-hint">When files are selected, hold a modifier to choose a category. Entropy keeps running in the tray when you close this window.</p>
+      <p className="main-hint">On Wayland, a small helper (entropy-input) can see keyboard and mouse input, but only reacts to Shift, Ctrl, Alt and mouse drags. It ignores every other key, records no input and sends nothing off your device.</p>
       <SettingsGroup title="Wheel modifiers">
         {WHEEL_CATEGORIES.map(({ id, label, icon: Icon, enabled, modifier }) => (
           <SettingsRow key={id} label={<span className="main-icon-label"><Icon strokeWidth={1.5} aria-hidden="true" />{label}</span>}

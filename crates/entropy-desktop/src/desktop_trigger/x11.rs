@@ -1235,6 +1235,10 @@ mod tests {
             detect_session_type_from_env(Some("tty"), None, None),
             DesktopSessionType::Unknown
         );
+        assert_eq!(
+            detect_session_type_from_env(Some("tty"), Some("wayland-0"), None),
+            DesktopSessionType::Wayland
+        );
     }
 
     #[test]

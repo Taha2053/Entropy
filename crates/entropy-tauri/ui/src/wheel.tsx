@@ -1,29 +1,18 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { WheelFace, WHEEL_CATEGORIES } from "./components/wheel/WheelPreview";
+import { wheelLayout } from "./components/wheel/layout";
 import { api } from "./lib/api";
 import { MODIFIER_LABEL } from "./lib/format";
 import type { Settings } from "./lib/types";
 import { useAppearance } from "./hooks/useTheme";
 import { sendStandaloneInput, useStandaloneWheel } from "./hooks/useStandaloneWheel";
-import type { WheelCategory } from "./lib/wheelTypes";
+import type { WheelCategory, WheelPayload } from "./lib/wheelTypes";
 import { hubIconFor, iconFor } from "./lib/icons-map";
 
 const EMPTY_ITEMS: readonly { label: string }[] = [];
-type WheelPayload = {
-  category: WheelCategory;
-  items: { label: string }[];
-  selected: number;
-  hub_title: string;
-  hub_sub: string | null;
-  /** Size setting divided by the 300 px design diameter; native layout handles display scaling. */
-  unit: number;
-  opacity: number;
-  animate: boolean;
-  /** Set only for an explicitly launched wheel; echoed on every input. */
-  standalone_token?: string | null;
-};
 
 function WheelAppearance({ settings }: { settings: Settings }) {
   useAppearance(settings);
@@ -83,15 +72,16 @@ export function WheelApp() {
 
   useEffect(() => {
     let mounted = true;
-    const show = listen<WheelPayload>("wheel:show", (event) => {
+    const window = getCurrentWebviewWindow();
+    const show = window.listen<WheelPayload>("wheel:show", (event) => {
       setPayload(event.payload);
       setSelected(event.payload.selected);
       setShowId((id) => id + 1);
     });
-    const hover = listen<number>("wheel:hover", (event) => {
+    const hover = window.listen<number>("wheel:hover", (event) => {
       if (event.payload >= 0) setSelected(event.payload);
     });
-    const hide = listen("wheel:hide", () => setPayload(null));
+    const hide = window.listen("wheel:hide", () => setPayload(null));
     const changed = listen<Settings>("settings:changed", (event) => setSettings(event.payload));
     void Promise.all([show, hover, hide, changed])
       .then(() => api.getSettings())
@@ -120,29 +110,67 @@ export function WheelApp() {
       }))
     : [], [settings]);
 
+  const anchor = payload?.anchor;
+  const unit = payload?.unit;
+  const category = payload?.category;
+  const placement = useMemo<CSSProperties | undefined>(() => {
+    if (!anchor || unit === undefined) return undefined;
+    const { cx, cy } = wheelLayout(unit, tabs.length);
+    return { position: "absolute", top: 0, left: 0, transform: `translate(${anchor.x - cx}px, ${anchor.y - cy}px)` };
+  }, [anchor, unit, tabs.length]);
+
+  useEffect(() => {
+    const container = root.current;
+    if (!placement || !container) return;
+
+    const reportTabs = () => {
+      const rects: { category: WheelCategory; x: number; y: number; width: number; height: number }[] = [];
+      const buttons = container.querySelectorAll<HTMLButtonElement>(".wheel-bar [role=tab]");
+      // WheelFace renders the enabled tabs in the same order as this array.
+      tabs.forEach(({ id }, index) => {
+        const rect = buttons.item(index)?.getBoundingClientRect();
+        if (!rect) return;
+        const x = Math.max(0, rect.left);
+        const y = Math.max(0, rect.top);
+        const width = Math.min(container.clientWidth, rect.right) - x;
+        const height = Math.min(container.clientHeight, rect.bottom) - y;
+        if (width > 0 && height > 0) rects.push({ category: id, x, y, width, height });
+      });
+      void invoke("wheel_report_tabs", { rects }).catch(console.error);
+    };
+
+    reportTabs();
+    window.addEventListener("resize", reportTabs);
+    return () => window.removeEventListener("resize", reportTabs);
+  }, [placement, category, showId, tabs]);
+
+  const wheel = payload && settings && (
+    <WheelFace
+      unit={payload.unit}
+      items={items}
+      tabs={tabs}
+      category={payload.category}
+      selected={selected}
+      name={payload.hub_title}
+      sizeText={payload.hub_sub}
+      hubMedia={<HubThumbnail key={payload.hub_title} name={payload.hub_title} />}
+      label="Entropy actions"
+      version={showId}
+      animateOpen={payload.animate && settings.animations_enabled}
+      onCategory={(category) => {
+        if (token) void sendStandaloneInput(token, { kind: "category", category });
+        else void invoke("change_wheel_category", { category }).catch(console.error);
+      }}
+    />
+  );
+
   return (
     <>
       {settings && <WheelAppearance settings={settings} />}
       {payload && settings && (
         <div ref={root} tabIndex={token ? -1 : undefined} className="wheel-root"
           style={{ "--wl-surface-opacity": payload.opacity } as CSSProperties}>
-          <WheelFace
-            unit={payload.unit}
-            items={items}
-            tabs={tabs}
-            category={payload.category}
-            selected={selected}
-            name={payload.hub_title}
-            sizeText={payload.hub_sub}
-            hubMedia={<HubThumbnail key={payload.hub_title} name={payload.hub_title} />}
-            label="Entropy actions"
-            version={showId}
-            animateOpen={payload.animate && settings.animations_enabled}
-            onCategory={(category) => {
-              if (token) void sendStandaloneInput(token, { kind: "category", category });
-              else void invoke("change_wheel_category", { category }).catch(console.error);
-            }}
-          />
+          {placement ? <div style={placement}>{wheel}</div> : wheel}
         </div>
       )}
     </>

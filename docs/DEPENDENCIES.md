@@ -11,9 +11,10 @@ controls render local bundled assets only. No Electron or bundled Chromium is
 introduced. GTK remains available pending full acceptance.
 
 The separate Ubuntu Tauri package uses the distribution's WebKitGTK 4.1, GTK 3,
-appindicator and XDG portal infrastructure; it does not require the retained
-frontend's GTK4/libadwaita presentation stack. Windows requires a preinstalled
-WebView2 runtime. NSIS uses `webviewInstallMode: skip`, with a pre-install check
+GTK Layer Shell (`libgtk-layer-shell0`), appindicator and XDG portal infrastructure.
+It does not require the retained frontend's GTK4/libadwaita presentation stack.
+Windows requires a preinstalled WebView2 runtime. NSIS uses
+`webviewInstallMode: skip`, with a pre-install check
 that rejects missing/empty runtime versions rather than downloading a bootstrapper.
 Provision the runtime offline before installation. Native Windows installer
 execution and clean-Ubuntu desktop execution remain acceptance work.
@@ -40,6 +41,11 @@ The existing `x11rb` dependency also enables the XRes protocol. Where the X11
 server supports XRes 1.2, XDND checks the selection owner's local process ID
 before mapping its destination, excluding internal application drags without
 reading their payload. This adds no native library or processing engine.
+
+The Ubuntu package ships `entropy-input` as a graphical-session systemd user
+service. A udev rule grants evdev access to the active seat user. Tauri loads
+`libgtk-layer-shell.so.0` at runtime for the experimental Wayland drop targets
+and uses a best-effort fullscreen GTK target when layer-shell is unsupported.
 
 Job-result notifications use `tauri-plugin-notification` 2.8.1 (MIT/Apache-2.0),
 locked with Tauri 2.12.7. Its native desktop backend uses D-Bus on Linux and WinRT
