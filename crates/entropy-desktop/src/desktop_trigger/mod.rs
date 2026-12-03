@@ -31,6 +31,8 @@ pub mod daemon;
 pub mod paths;
 pub mod state_machine;
 pub mod trigger;
+#[cfg(unix)]
+pub mod wayland_input_client;
 #[cfg(windows)]
 pub mod win_explorer;
 #[cfg(unix)]

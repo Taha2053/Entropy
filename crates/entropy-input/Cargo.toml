@@ -1,0 +1,13 @@
+[package]
+name = "entropy-input"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Local input gesture helper for Entropy on Wayland"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+entropy-core = { path = "../entropy-core" }
+evdev.workspace = true
+libc.workspace = true
+nix = { workspace = true, features = ["inotify"] }

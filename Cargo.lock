@@ -1572,6 +1572,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "entropy-input"
+version = "0.2.0"
+dependencies = [
+ "entropy-core",
+ "evdev",
+ "libc",
+ "nix 0.29.0",
+]
+
+[[package]]
 name = "entropy-tauri"
 version = "0.2.0"
 dependencies = [
@@ -1583,6 +1593,7 @@ dependencies = [
  "image",
  "interprocess",
  "libc",
+ "libloading",
  "serde",
  "serde_json",
  "tauri",
@@ -1674,6 +1685,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1a05365e3b1c6d1650318537c7460c6923f1abdd272ad6842baa2b509957a06"
 dependencies = [
  "num-traits",
+]
+
+[[package]]
+name = "evdev"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25b686663ba7f08d92880ff6ba22170f1df4e83629341cba34cf82cd65ebea99"
+dependencies = [
+ "bitvec",
+ "cfg-if",
+ "libc",
+ "nix 0.29.0",
 ]
 
 [[package]]
