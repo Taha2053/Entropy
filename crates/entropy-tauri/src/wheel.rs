@@ -38,6 +38,7 @@ const DESIGN_INNER_RADIUS: f64 = 60.0;
 const DESIGN_HIT_RADIUS: f64 = DESIGN_WHEEL_DIAMETER / 2.0 + 7.0;
 /// Longest decoded edge for the 64-unit hub thumbnail.
 const THUMBNAIL_EDGE: u32 = 256;
+const WAYLAND_WINDOW: &str = "wheel-wayland";
 
 /// Window pixels per design unit for a wheel size setting.
 fn layout_unit(size: u32) -> f64 {
@@ -236,6 +237,11 @@ pub struct WheelState {
     pub shown: bool,
     pub frontend_ready: bool,
     pub kind: SessionKind,
+    wayland_anchor: Option<WheelAnchor>,
+    wayland_extent: (f64, f64),
+    wayland_tabs: Vec<WheelTabRect>,
+    #[cfg(target_os = "linux")]
+    wayland_frontend_ready: bool,
 }
 
 impl Default for WheelState {
@@ -258,11 +264,24 @@ impl Default for WheelState {
             shown: false,
             frontend_ready: false,
             kind: SessionKind::Native,
+            wayland_anchor: None,
+            wayland_extent: (0.0, 0.0),
+            wayland_tabs: Vec::new(),
+            #[cfg(target_os = "linux")]
+            wayland_frontend_ready: false,
         }
     }
 }
 
 impl WheelState {
+    fn window_label(&self) -> &'static str {
+        if self.wayland_anchor.is_some() {
+            WAYLAND_WINDOW
+        } else {
+            "wheel"
+        }
+    }
+
     fn set_entries(&mut self, items: Vec<WheelItem>) {
         let mut entries = items
             .iter()
@@ -311,6 +330,13 @@ impl WheelState {
         self.entries.get(index).and_then(WheelEntry::action)
     }
 
+    fn thumbnail_path(&self, label: &str) -> Option<PathBuf> {
+        if self.window_label() != label {
+            return None;
+        }
+        self.paths.first().cloned()
+    }
+
     /// Wheel-local point for a physical root point.
     fn local(&self, root_x: i32, root_y: i32, scale: f64) -> (f64, f64) {
         root_to_widget_local(
@@ -340,6 +366,13 @@ impl WheelState {
 
     /// Wedge under a physical root point, using the shared polar hit-test.
     fn zone_at(&self, root_x: i32, root_y: i32, scale: f64) -> HitZone {
+        if let Some(anchor) = self.wayland_anchor {
+            let (x, y) = self.logical_local(root_x, root_y);
+            if x < 0.0 || y < 0.0 || x >= self.wayland_extent.0 || y >= self.wayland_extent.1 {
+                return HitZone::Outside;
+            }
+            return zone_from_delta(x - anchor.x, y - anchor.y, self.size, self.entries.len());
+        }
         let (x, y) = self.local(root_x, root_y, scale);
         self.zone_at_local(x, y)
     }
@@ -349,18 +382,19 @@ impl WheelState {
     /// Slice 0 is drawn centred on twelve o'clock; the shared hit-test starts
     /// wedge 0 there, so the point is turned clockwise by half a slice first.
     fn zone_at_local(&self, x: f64, y: f64) -> HitZone {
-        if self.entries.is_empty() {
-            return HitZone::Outside;
-        }
         let unit = layout_unit(self.size);
-        let (dx, dy) = (x - DESIGN_CENTER.0 * unit, y - DESIGN_CENTER.1 * unit);
-        let half = std::f64::consts::PI / self.entries.len() as f64;
-        let (sin, cos) = half.sin_cos();
-        hit_test(
-            (dx * cos - dy * sin, dx * sin + dy * cos),
-            DESIGN_HIT_RADIUS * unit,
-            DESIGN_INNER_RADIUS * unit,
+        zone_from_delta(
+            x - DESIGN_CENTER.0 * unit,
+            y - DESIGN_CENTER.1 * unit,
+            self.size,
             self.entries.len(),
+        )
+    }
+
+    fn logical_local(&self, x: i32, y: i32) -> (f64, f64) {
+        (
+            f64::from(x) - f64::from(self.origin.0),
+            f64::from(y) - f64::from(self.origin.1),
         )
     }
 
@@ -369,6 +403,8 @@ impl WheelState {
         self.drag_active = false;
         self.paths_ready = false;
         self.shown = false;
+        self.wayland_anchor = None;
+        self.wayland_tabs.clear();
         std::mem::take(&mut self.kind).is_standalone()
     }
 
@@ -477,6 +513,37 @@ impl WheelState {
     }
 }
 
+fn zone_from_delta(dx: f64, dy: f64, size: u32, count: usize) -> HitZone {
+    if count == 0 {
+        return HitZone::Outside;
+    }
+    let unit = layout_unit(size);
+    let half = std::f64::consts::PI / count as f64;
+    let (sin, cos) = half.sin_cos();
+    hit_test(
+        (dx * cos - dy * sin, dx * sin + dy * cos),
+        DESIGN_HIT_RADIUS * unit,
+        DESIGN_INNER_RADIUS * unit,
+        count,
+    )
+}
+
+/// CSS-pixel position of the ring center inside a Wayland monitor surface.
+#[derive(Serialize, Clone, Copy, Debug)]
+pub struct WheelAnchor {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Deserialize)]
+pub struct WheelTabRect {
+    category: WheelCategory,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
 /// Payload sent to the wheel webview when it becomes visible.
 #[derive(Debug, Clone, Serialize)]
 pub struct WheelPayload {
@@ -491,14 +558,29 @@ pub struct WheelPayload {
     pub opacity: f64,
     pub animate: bool,
     pub drag: bool,
+    pub anchor: Option<WheelAnchor>,
     /// Present only for a standalone session: the renderer echoes it on input.
     pub standalone_token: Option<String>,
 }
 
-/// Build the single wheel window at startup and keep it hidden.
+/// Pre-create the wheel hidden; Wayland drag uses a separate passive surface
+/// so the normal toplevel can still take focus for explicit launches.
 pub fn create_window(app: &tauri::AppHandle, settings: &Settings) -> tauri::Result<()> {
+    create_wheel_window(app, settings, "wheel")?;
+    #[cfg(target_os = "linux")]
+    if crate::wayland::is_session() {
+        create_wheel_window(app, settings, WAYLAND_WINDOW)?;
+    }
+    Ok(())
+}
+
+fn create_wheel_window(
+    app: &tauri::AppHandle,
+    settings: &Settings,
+    label: &str,
+) -> tauri::Result<()> {
     let (width, height) = window_size(settings.wheel_size);
-    let builder = WebviewWindowBuilder::new(app, "wheel", WebviewUrl::App("wheel.html".into()))
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App("wheel.html".into()))
         .title("Entropy Wheel")
         .inner_size(f64::from(width), f64::from(height))
         .resizable(false)
@@ -513,6 +595,17 @@ pub fn create_window(app: &tauri::AppHandle, settings: &Settings) -> tauri::Resu
         .accept_first_mouse(true)
         .on_page_load(|window, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
+                #[cfg(target_os = "linux")]
+                if window.label() == WAYLAND_WINDOW {
+                    window
+                        .state::<AppState>()
+                        .wheel
+                        .lock()
+                        .expect("wheel lock")
+                        .wayland_frontend_ready = false;
+                    crate::wayland::cancel_active("wheel navigation");
+                    return;
+                }
                 window
                     .state::<AppState>()
                     .wheel
@@ -531,10 +624,13 @@ pub fn create_window(app: &tauri::AppHandle, settings: &Settings) -> tauri::Resu
     let window = builder.build()?;
     #[cfg(target_os = "linux")]
     {
-        use gtk::prelude::WidgetExt as _;
-        // GTK otherwise defers the X11 surface until first show. Realization
-        // allocates native resources without mapping or focusing the wheel.
-        window.gtk_window()?.realize();
+        if label == WAYLAND_WINDOW {
+            crate::wayland::configure_wheel(&window.gtk_window()?);
+        } else {
+            use gtk::prelude::WidgetExt as _;
+            // Allocate the hidden X11 surface once instead of at first show.
+            window.gtk_window()?.realize();
+        }
     }
     // Keep the surface a plain helper: never a taskbar entry, never activated.
     let _ = window.set_focusable(false);
@@ -545,6 +641,16 @@ pub fn create_window(app: &tauri::AppHandle, settings: &Settings) -> tauri::Resu
 /// Acknowledge listener registration before accepting a native wheel session.
 #[tauri::command]
 pub fn wheel_ready(window: tauri::WebviewWindow) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if window.label() == WAYLAND_WINDOW {
+        window
+            .state::<AppState>()
+            .wheel
+            .lock()
+            .expect("wheel lock")
+            .wayland_frontend_ready = true;
+        return Ok(());
+    }
     if window.label() != "wheel" {
         return Err("Only the wheel window can acknowledge readiness".into());
     }
@@ -556,6 +662,68 @@ pub fn wheel_ready(window: tauri::WebviewWindow) -> Result<(), String> {
         .frontend_ready = true;
     crate::startup::wheel_ready(window.app_handle());
     Ok(())
+}
+
+/// The Wayland drop destination uses these renderer-measured CSS-pixel bounds
+/// only for dwell-based category switching, never for action hit-testing.
+#[tauri::command]
+pub fn wheel_report_tabs(
+    window: tauri::WebviewWindow,
+    rects: Vec<WheelTabRect>,
+) -> Result<(), String> {
+    if window.label() != WAYLAND_WINDOW {
+        return Err("Only the Wayland drag wheel can report tab bounds".into());
+    }
+    if rects.len() > 3
+        || rects.iter().enumerate().any(|(index, rect)| {
+            rects[..index]
+                .iter()
+                .any(|previous| previous.category == rect.category)
+        })
+        || rects.iter().any(|rect| {
+            ![rect.x, rect.y, rect.width, rect.height]
+                .into_iter()
+                .all(f64::is_finite)
+                || rect.width <= 0.0
+                || rect.height <= 0.0
+        })
+    {
+        return Err("Invalid wheel tab bounds".into());
+    }
+    let app = window.app_handle();
+    {
+        let app = app.state::<AppState>();
+        let mut state = app.wheel.lock().expect("wheel lock");
+        if state.wayland_anchor.is_none() || !state.shown {
+            return Ok(());
+        }
+        state.wayland_tabs = rects;
+    }
+    #[cfg(target_os = "linux")]
+    crate::wayland::tabs_changed(app);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn wayland_tab_at(app: &tauri::AppHandle, point: (i32, i32)) -> Option<WheelCategory> {
+    let app_state = app.state::<AppState>();
+    let state = app_state.wheel.lock().expect("wheel lock");
+    if state.wayland_anchor.is_none() || !state.shown {
+        return None;
+    }
+    let (x, y) = state.logical_local(point.0, point.1);
+    state.wayland_tabs.iter().find_map(|rect| {
+        (rect.category != state.category
+            && x >= rect.x
+            && x < rect.x + rect.width
+            && y >= rect.y
+            && y < rect.y + rect.height)
+            .then_some(rect.category)
+    })
+}
+
+fn emit_wheel(window: &tauri::WebviewWindow, event: &str, payload: impl Serialize + Clone) {
+    let _ = window.emit_to(window.label(), event, payload);
 }
 
 /// Show the wheel centered on a physical root point.
@@ -605,7 +773,7 @@ pub fn show_at(
     let payload = payload_for(&state, true, false);
     state.shown = true;
     drop(state);
-    let _ = window.emit("wheel:show", payload);
+    emit_wheel(&window, "wheel:show", payload);
 }
 fn place_and_show_window(
     window: &tauri::WebviewWindow,
@@ -614,6 +782,10 @@ fn place_and_show_window(
     root_y: i32,
     scale: f64,
 ) {
+    if state.wayland_anchor.is_some() {
+        let _ = window.show();
+        return;
+    }
     let geometry = state.place_at(root_x, root_y, scale);
     let _ = window.set_size(PhysicalSize::new(geometry.2, geometry.3));
     let _ = window.set_position(PhysicalPosition::new(geometry.0, geometry.1));
@@ -648,6 +820,7 @@ fn payload_for(state: &WheelState, animate: bool, drag: bool) -> WheelPayload {
         opacity: state.opacity,
         animate,
         drag,
+        anchor: state.wayland_anchor,
         standalone_token: state.kind.token().map(str::to_owned),
     }
 }
@@ -675,20 +848,82 @@ pub fn begin_drag_at(app: &tauri::AppHandle, root_x: i32, root_y: i32, category:
     }
 }
 
-/// Populate and reveal the drag wheel once detection succeeds.
-pub fn set_drag_paths(app: &tauri::AppHandle, paths: Vec<PathBuf>, detected: Vec<DetectedFile>) {
-    let Some(window) = app.get_webview_window("wheel") else {
-        return;
+#[cfg(target_os = "linux")]
+pub(crate) fn begin_wayland_drag(
+    app: &tauri::AppHandle,
+    point: (i32, i32),
+    category: WheelCategory,
+    monitor: &crate::wayland::Monitor,
+) -> bool {
+    let Some(window) = app.get_webview_window(WAYLAND_WINDOW) else {
+        return false;
     };
-    let settings = app.state::<AppState>().settings();
-    let scale = window.scale_factor().unwrap_or(1.0).max(1.0);
+    let Ok(gtk_window) = window.gtk_window() else {
+        return false;
+    };
     let app_state = app.state::<AppState>();
     let mut state = app_state.wheel.lock().expect("wheel lock");
-    if !state.frontend_ready
-        || !state.drag_active
-        || detected.is_empty()
-        || detected.len() != paths.len()
-    {
+    if !state.wayland_frontend_ready || state.kind.is_standalone() {
+        return false;
+    }
+    state.reset_session();
+    state.drag_active = true;
+    state.category = category;
+    state.anchor = point;
+    state.pointer = point;
+    state.origin = (monitor.layout.x as i32, monitor.layout.y as i32);
+    state.wayland_extent = (monitor.layout.width, monitor.layout.height);
+    let (x, y) = state.logical_local(point.0, point.1);
+    state.wayland_anchor = Some(WheelAnchor { x, y });
+    state.paths.clear();
+    state.detected.clear();
+    state.set_entries(Vec::new());
+    crate::wayland::position_wheel(&gtk_window, monitor);
+    true
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn wayland_drag_shown(app: &tauri::AppHandle) -> bool {
+    let app_state = app.state::<AppState>();
+    let state = app_state.wheel.lock().expect("wheel lock");
+    state.wayland_anchor.is_some() && state.shown
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn cancel_wayland_drag(app: &tauri::AppHandle) {
+    let app_state = app.state::<AppState>();
+    let mut state = app_state.wheel.lock().expect("wheel lock");
+    if state.wayland_anchor.is_some() {
+        state.reset_session();
+        drop(state);
+        if let Some(window) = app.get_webview_window(WAYLAND_WINDOW) {
+            hide_window(&window, false);
+        }
+    }
+}
+
+/// Populate and reveal the drag wheel once detection succeeds.
+pub fn set_drag_paths(app: &tauri::AppHandle, paths: Vec<PathBuf>, detected: Vec<DetectedFile>) {
+    let app_state = app.state::<AppState>();
+    let settings = app_state.settings();
+    let mut state = app_state.wheel.lock().expect("wheel lock");
+    let Some(window) = app.get_webview_window(state.window_label()) else {
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0).max(1.0);
+    let ready = if state.wayland_anchor.is_some() {
+        #[cfg(target_os = "linux")]
+        {
+            state.wayland_frontend_ready
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    } else {
+        state.frontend_ready
+    };
+    if !ready || !state.drag_active || detected.is_empty() || detected.len() != paths.len() {
         return;
     }
     // A mixed-format payload gets no wheel: never leave a previously
@@ -703,12 +938,18 @@ pub fn set_drag_paths(app: &tauri::AppHandle, paths: Vec<PathBuf>, detected: Vec
     state.paths_ready = true;
     state.size = settings.wheel_size;
     state.opacity = settings.wheel_opacity;
-    let mut items = wheel_items_for_category(
-        state.category,
-        &state.detected,
-        &settings.hidden_wheel_actions,
-    );
-    items.retain(|item| crate::actions::is_available(item.action));
+    let items = if state.wayland_anchor.is_some() {
+        if let Some((category, items)) =
+            resolve_standalone_category(state.category, &state.detected, &settings)
+        {
+            state.category = category;
+            items
+        } else {
+            Vec::new()
+        }
+    } else {
+        available_items(state.category, &state.detected, &settings)
+    };
     state.set_entries(items);
     if state.entries.is_empty() {
         return;
@@ -718,21 +959,21 @@ pub fn set_drag_paths(app: &tauri::AppHandle, paths: Vec<PathBuf>, detected: Vec
     let payload = payload_for(&state, true, true);
     state.shown = true;
     drop(state);
-    let _ = window.emit("wheel:show", payload);
+    emit_wheel(&window, "wheel:show", payload);
 }
 
 /// Stream pointer updates and highlight the wedge under the cursor.
 pub fn update_pointer(app: &tauri::AppHandle, root_x: i32, root_y: i32) {
-    let Some(window) = app.get_webview_window("wheel") else {
-        return;
-    };
-    let scale = window.scale_factor().unwrap_or(1.0).max(1.0);
     let app_state = app.state::<AppState>();
     let mut state = app_state.wheel.lock().expect("wheel lock");
     // A standalone session takes pointer input only from its own renderer.
     if state.kind.is_standalone() {
         return;
     }
+    let Some(window) = app.get_webview_window(state.window_label()) else {
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0).max(1.0);
     state.pointer = (root_x, root_y);
     let index = match state.zone_at(root_x, root_y, scale) {
         HitZone::Wedge(index) => i32::try_from(index).unwrap_or(-1),
@@ -740,7 +981,7 @@ pub fn update_pointer(app: &tauri::AppHandle, root_x: i32, root_y: i32) {
     };
     if index != state.hover {
         state.hover = index;
-        let _ = window.emit("wheel:hover", index);
+        emit_wheel(&window, "wheel:hover", index);
         if index >= 0 && state.shown {
             crate::sound::play_wheel_switch_sound();
         }
@@ -749,11 +990,8 @@ pub fn update_pointer(app: &tauri::AppHandle, root_x: i32, root_y: i32) {
 
 /// Switch the wheel category while it stays on screen.
 pub fn switch_category(app: &tauri::AppHandle, category: WheelCategory) {
-    let Some(window) = app.get_webview_window("wheel") else {
-        return;
-    };
-    let settings = app.state::<AppState>().settings();
     let app_state = app.state::<AppState>();
+    let settings = app_state.settings();
     let mut state = app_state.wheel.lock().expect("wheel lock");
     if state.kind.is_standalone() {
         return;
@@ -761,14 +999,30 @@ pub fn switch_category(app: &tauri::AppHandle, category: WheelCategory) {
     if category == state.category {
         return;
     }
-    state.category = category;
+    let Some(window) = app.get_webview_window(state.window_label()) else {
+        return;
+    };
     let mut items = if state.paths_ready {
         wheel_items_for_category(category, &state.detected, &settings.hidden_wheel_actions)
     } else {
         Vec::new()
     };
     items.retain(|item| crate::actions::is_available(item.action));
+    // Keep a visible Wayland wheel usable for another tab/modifier when the
+    // requested category has no actions for these files.
+    if state.wayland_anchor.is_some() && state.shown && items.is_empty() {
+        return;
+    }
+    state.category = category;
     state.set_entries(items);
+    if state.wayland_anchor.is_some()
+        && state.paths_ready
+        && !state.shown
+        && !state.entries.is_empty()
+    {
+        let _ = window.show();
+        state.shown = true;
+    }
     if state.drag_active && state.entries.is_empty() {
         drop(state);
         hide(app);
@@ -779,7 +1033,7 @@ pub fn switch_category(app: &tauri::AppHandle, category: WheelCategory) {
         return;
     }
     let payload = payload_for(&state, true, state.drag_active);
-    let _ = window.emit("wheel:show", payload);
+    emit_wheel(&window, "wheel:show", payload);
     if state.shown {
         crate::sound::play_wheel_switch_sound();
     }
@@ -787,10 +1041,10 @@ pub fn switch_category(app: &tauri::AppHandle, category: WheelCategory) {
 
 /// Release over a wedge: execute its action. Center or outside cancels.
 pub fn release(app: &tauri::AppHandle, root_x: i32, root_y: i32) -> Option<WheelAction> {
-    let window = app.get_webview_window("wheel")?;
-    let scale = window.scale_factor().unwrap_or(1.0).max(1.0);
     let app_state = app.state::<AppState>();
     let mut state = app_state.wheel.lock().expect("wheel lock");
+    let window = app.get_webview_window(state.window_label())?;
+    let scale = window.scale_factor().unwrap_or(1.0).max(1.0);
     if state.kind.is_standalone() {
         return None;
     }
@@ -810,9 +1064,13 @@ pub fn release(app: &tauri::AppHandle, root_x: i32, root_y: i32) -> Option<Wheel
     };
     let action = state.action_at(index);
     if action == Some(WheelAction::More) {
+        if state.wayland_anchor.is_some() {
+            // A Wayland drop is terminal and cannot continue an overflow page.
+            return None;
+        }
         state.show_overflow_page();
         let payload = payload_for(&state, true, state.drag_active);
-        let _ = window.emit("wheel:show", payload);
+        emit_wheel(&window, "wheel:show", payload);
         crate::sound::play_wheel_switch_sound();
         return Some(WheelAction::More);
     }
@@ -844,22 +1102,21 @@ pub fn dismiss(app: &tauri::AppHandle) {
 }
 
 fn hide_session(app: &tauri::AppHandle, include_standalone: bool) {
-    let Some(window) = app.get_webview_window("wheel") else {
-        return;
-    };
-    let was_standalone = {
+    let (label, was_standalone) = {
         let state = app.state::<AppState>();
         let mut state = state.wheel.lock().expect("wheel lock");
         if !include_standalone && state.kind.is_standalone() {
             return;
         }
-        state.reset_session()
+        (state.window_label(), state.reset_session())
     };
-    hide_window(&window, was_standalone);
+    if let Some(window) = app.get_webview_window(label) {
+        hide_window(&window, was_standalone);
+    }
 }
 
 fn hide_window(window: &tauri::WebviewWindow, was_standalone: bool) {
-    let _ = window.emit("wheel:hide", ());
+    emit_wheel(window, "wheel:hide", ());
     let _ = window.hide();
     if was_standalone {
         // Back to a passive helper: never focusable for hold or drag.
@@ -896,6 +1153,8 @@ pub fn show_standalone_at(
     }
     let (category, items) = resolve_standalone_category(category, &detected, &settings)
         .ok_or("No enabled wheel category has actions for this selection")?;
+    #[cfg(target_os = "linux")]
+    crate::wayland::cancel_active("standalone wheel requested");
     let scale = window.scale_factor().unwrap_or(1.0).max(1.0);
     window.hide().map_err(|error| error.to_string())?;
     let payload = {
@@ -930,7 +1189,7 @@ pub fn show_standalone_at(
         state.shown = false;
         payload_for(&state, true, false)
     };
-    let _ = window.emit("wheel:show", payload);
+    emit_wheel(&window, "wheel:show", payload);
     Ok(())
 }
 
@@ -976,7 +1235,7 @@ pub fn wheel_standalone_input(
         StandaloneEffect::Select(index) => {
             drop(state);
             let index = i32::try_from(index).unwrap_or(-1);
-            let _ = window.emit("wheel:hover", index);
+            emit_wheel(&window, "wheel:hover", index);
             if index >= 0 {
                 crate::sound::play_wheel_switch_sound();
             }
@@ -985,7 +1244,7 @@ pub fn wheel_standalone_input(
         StandaloneEffect::Redraw => {
             let payload = payload_for(&state, true, false);
             drop(state);
-            let _ = window.emit("wheel:show", payload);
+            emit_wheel(&window, "wheel:show", payload);
             crate::sound::play_wheel_switch_sound();
             Ok(())
         }
@@ -1087,7 +1346,7 @@ pub fn configured_size(settings: &Settings) -> (u32, u32) {
 /// the native session, never from the renderer.
 #[tauri::command]
 pub async fn wheel_thumbnail(window: tauri::WebviewWindow) -> Result<tauri::ipc::Response, String> {
-    if window.label() != "wheel" {
+    if window.label() != "wheel" && window.label() != WAYLAND_WINDOW {
         return Err("Only the wheel window can request its preview".into());
     }
     // One decode at a time: a burst of wheel openings never queues large decodes.
@@ -1097,9 +1356,7 @@ pub async fn wheel_thumbnail(window: tauri::WebviewWindow) -> Result<tauri::ipc:
         .wheel
         .lock()
         .expect("wheel lock")
-        .paths
-        .first()
-        .cloned()
+        .thumbnail_path(window.label())
         .ok_or("No file on the wheel")?;
     if DECODING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return Err("A preview is already being decoded".into());
@@ -1164,6 +1421,54 @@ mod tests {
                         anchor.1 + (105.0 * angle.sin()).round() as i32,
                     );
                     assert_eq!(state.zone_at(point.0, point.1, 1.0), HitZone::Wedge(index));
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_drop_uses_logical_points_across_different_monitor_scales() {
+        use entropy_core::wayland_input::{MonitorLayout, surface_to_layout};
+
+        let left = MonitorLayout {
+            x: -1600.0,
+            y: -100.0,
+            width: 1600.0,
+            height: 900.0,
+            scale: 1.0,
+        };
+        let mut right = MonitorLayout {
+            x: 0.0,
+            y: 0.0,
+            width: 1280.0,
+            height: 800.0,
+            scale: 1.25,
+        };
+        for scale in [1.25, 2.0] {
+            right.scale = scale;
+            for (monitor, other, anchor_x, other_x) in
+                [(&left, &right, 1560.0, 20.0), (&right, &left, 40.0, 1580.0)]
+            {
+                let state = WheelState {
+                    entries: vec![WheelEntry::MoreActions; 4],
+                    origin: (monitor.x as i32, monitor.y as i32),
+                    wayland_anchor: Some(WheelAnchor {
+                        x: anchor_x,
+                        y: 400.0,
+                    }),
+                    wayland_extent: (monitor.width, monitor.height),
+                    ..WheelState::default()
+                };
+                let on_other = (other_x, monitor.y + 490.0 - other.y);
+                for (output, point, expected) in [
+                    (monitor, (anchor_x, 280.0), HitZone::Wedge(0)),
+                    (monitor, (anchor_x, 450.0), HitZone::Center),
+                    (monitor, (anchor_x, 620.0), HitZone::Outside),
+                    (other, on_other, HitZone::Outside),
+                ] {
+                    let (x, y) = surface_to_layout(output, point.0, point.1);
+                    assert_eq!(state.zone_at(x as i32, y as i32, output.scale), expected);
                 }
             }
         }

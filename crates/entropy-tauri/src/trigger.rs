@@ -24,6 +24,14 @@ pub fn start(app: &AppHandle) {
     if !settings.select_hold_enabled && !settings.drag_trigger_enabled {
         return;
     }
+    #[cfg(target_os = "linux")]
+    if crate::wayland::is_session() {
+        if settings.drag_trigger_enabled {
+            crate::wayland::start(app);
+        }
+        return;
+    }
+
     let paused: PausedFn = {
         let handle = app.clone();
         Arc::new(move || handle.state::<AppState>().is_paused())
@@ -56,6 +64,10 @@ pub fn start(app: &AppHandle) {
 
 /// Stop the daemon and join its thread.
 pub fn stop(app: &AppHandle) {
+    #[cfg(target_os = "linux")]
+    if crate::wayland::is_session() {
+        crate::wayland::stop(app);
+    }
     let state = app.state::<AppState>();
     let handle = state.trigger.lock().expect("trigger lock").take();
     if let Some(mut handle) = handle {
@@ -151,6 +163,10 @@ pub fn apply_settings(app: &AppHandle, settings: &Settings) {
         if let Some(service) = state.processing.lock().expect("processing lock").as_ref() {
             let _ = service.set_concurrency(settings.concurrency.clamp(1, 64) as usize);
         }
+    }
+    #[cfg(target_os = "linux")]
+    if crate::wayland::is_session() && crate::wayland::apply_settings(app, settings) {
+        return;
     }
     start(app);
 }

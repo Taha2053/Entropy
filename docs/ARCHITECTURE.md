@@ -229,6 +229,8 @@ Tauri selects its Wayland path at runtime, leaving X11 unchanged. The separate `
 
 On drag start, Entropy shows transparent per-monitor GTK 3 drop targets. It uses layer-shell when the compositor supports it and a best-effort, non-focusing fullscreen target on GNOME. GTK negotiates Copy-only `text/uri-list` drops; Rust validates the paths and hit-tests the wheel. The wheel renders on a separate click-through surface. Release, helper disconnect, or a watchdog deadline hides the overlays. The watchdog expires after 5 seconds of inactivity or 15 seconds total.
 
+GTK 3 cannot restrict the actions it advertises on `wl_data_offer`, and GNOME/Mutter lets a held Shift or Alt force Move or Ask, so Entropy runs the job for any drop on a wheel slice but finishes the drop as successful only when the negotiated action is Copy; every other action finishes as failed with no delete, so the source never removes the original.
+
 When modifier events are unavailable, hovering a category tab during an active drag switches to that category after the configured delay. If the compositor or helper cannot provide drag-to-wheel, the tray, settings, Dolphin ServiceMenu and Nautilus actions still work. Modifier-only selection hold is not supported on Wayland. Desktop testing is pending.
 
 ## Critical path

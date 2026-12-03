@@ -24,6 +24,8 @@ mod sound;
 mod startup;
 mod state;
 mod trigger;
+#[cfg(target_os = "linux")]
+mod wayland;
 mod wheel;
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -124,6 +126,7 @@ pub fn run() {
             commands::hide_wheel,
             commands::change_wheel_category,
             wheel::wheel_ready,
+            wheel::wheel_report_tabs,
             wheel::wheel_thumbnail,
             metadata_editor::metadata_payload,
             metadata_editor::metadata_ready,
