@@ -109,7 +109,7 @@ sudo apt install ./entropy-tauri_*_amd64.deb
 entropy-tauri
 ```
 
-The package installs to `/opt/entropy-tauri` with the private engine bundle (about 1.1 GiB) and pulls WebKitGTK 4.1, GTK 3, the tray indicator and `xdg-desktop-portal` from Ubuntu. Turn on **Launch at login** in General to keep Entropy in the tray.
+The package installs to `/opt/entropy-tauri` with the private engine bundle (about 1.1 GiB). Ubuntu provides WebKitGTK 4.1, GTK 3, GTK Layer Shell, the tray indicator and `xdg-desktop-portal`. Turn on **Launch at login** in General to keep Entropy in the tray.
 
 **Windows 10/11 (in development)**
 
@@ -135,7 +135,15 @@ Tap <kbd>Shift</kbd>, <kbd>Ctrl</kbd> or <kbd>Alt</kbd> while dragging to switch
 | Settings | <kbd>Ctrl</kbd> <kbd>,</kbd> |
 | Cancel | <kbd>Esc</kbd> |
 
-**Platform notes.** Global triggers (modifier hold and drag) need X11 and are tested on KDE Plasma. On Wayland, use the right-click menus or the tray. Selection reading needs Dolphin's AT-SPI accessibility, shown under General.
+**X11.** KDE Plasma is the tested desktop for drag and modifier-hold triggers. Selection reading needs Dolphin's AT-SPI accessibility, shown under General.
+
+### Wayland (experimental, not yet tested on a desktop)
+
+In a Wayland session, drag local files a short distance to open the wheel. Tap your configured modifier to switch categories, then drop on a wedge to run it or outside the wheel to cancel. KDE Plasma and wlroots compositors use layer-shell; GNOME uses a best-effort fullscreen overlay. If drag-to-wheel is unavailable, use the file manager's right-click actions or the tray. Opening the wheel by holding a modifier without dragging still requires X11 on Linux.
+
+The Ubuntu package enables an unprivileged `entropy-input` service at the next graphical login. It can read the active seat's keyboard events but reacts only to Shift, Ctrl, Alt and mouse drag gestures. It discards all other keys without storing, logging or forwarding them. Modifier states and drag signals go to Entropy over a private local socket; nothing is sent over the network.
+
+For diagnostics, set `ENTROPY_WAYLAND_DEBUG=1` for Entropy or `ENTROPY_INPUT_DEBUG=1` for the helper. Helper diagnostics show event kinds, not key contents.
 
 <br>
 
@@ -200,7 +208,6 @@ The earlier GTK 4 frontend (`entropy-app`) is still in the workspace. Architectu
 **Planned**
 
 - Desktop-wide shortcuts through the XDG Global Shortcuts portal
-- Wayland overlay for GNOME and KDE Plasma
 - Custom presets and multi-step workflows
 - Optional hardware video encoding (VA-API, NVENC)
 

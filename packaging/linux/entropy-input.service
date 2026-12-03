@@ -1,0 +1,22 @@
+[Unit]
+Description=Entropy Wayland input helper
+PartOf=graphical-session.target
+# Avoid the target's implicit reverse ordering of its WantedBy units.
+DefaultDependencies=no
+After=graphical-session.target
+
+[Service]
+ExecStart=/opt/entropy-tauri/bin/entropy-input
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=32M
+RuntimeDirectory=entropy
+RuntimeDirectoryMode=0700
+
+[Install]
+WantedBy=graphical-session.target

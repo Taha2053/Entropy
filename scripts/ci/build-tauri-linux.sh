@@ -12,9 +12,9 @@
 #      locked Ubuntu .deb is SHA-256 checked, exactly as for the GTK package.
 #   2. frontend: `npm ci --ignore-scripts` + `npm run build` in crates/entropy-tauri/ui
 #      (ENTROPY_SKIP_NPM_CI=1 keeps an existing node_modules). The lockfile pins every package.
-#   3. `cargo build --release --locked -p entropy-tauri --features custom-protocol` into its own
-#      target dir (default <repo>/target/tauri), so the GTK binary of the same name is never
-#      replaced. `custom-protocol` embeds ui/dist; without it the binary would load a dev server.
+#   3. Build the locked release binaries in their own target dir (default <repo>/target/tauri)
+#      without replacing the GTK binary of the same name. `custom-protocol` embeds ui/dist
+#      into entropy-tauri; entropy-input is the separate Wayland helper.
 #   4. scripts/package-tauri-deb.py re-verifies the stage manifest/hashes and assembles the .deb.
 #
 # The host needs: node + npm, rust (rust-version from Cargo.toml), python3, dpkg-deb, readelf and
@@ -22,7 +22,7 @@
 #   sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
 # The package depends on the distribution's WebKitGTK 4.1, GTK 3 and ayatana appindicator (see
 # scripts/package-tauri-deb.py); nothing is downloaded at install or run time. The libc6
-# requirement is the higher of Ubuntu 24.04's (2.39) and what this host's linker bound the binary to.
+# requirement is the higher of Ubuntu 24.04's (2.39) and the two binaries' requirements.
 #
 # Environment: CARGO_TARGET_DIR, ENTROPY_CACHE_DIR / ENTROPY_WORK_DIR (forwarded to the
 # container build), SOURCE_DATE_EPOCH (default: HEAD commit time), ENTROPY_SKIP_NPM_CI.
@@ -76,8 +76,13 @@ export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$repo/target/tauri}
 binary="$CARGO_TARGET_DIR/release/entropy"
 [ -x "$binary" ] || die "cargo did not produce $binary"
 
+step "Building entropy-input (release, locked)"
+(cd "$repo" && cargo build --release --locked -p entropy-input)
+input_helper="$CARGO_TARGET_DIR/release/entropy-input"
+[ -x "$input_helper" ] || die "cargo did not produce $input_helper"
+
 step "Packaging the .deb"
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git -C "$repo" log -1 --format=%ct 2>/dev/null || echo 1700000000)}
-python3 "$repo/scripts/package-tauri-deb.py" --binary "$binary" --staged-engines "$stage" \
-  --version "$debversion" --output-dir "$out"
+python3 "$repo/scripts/package-tauri-deb.py" --binary "$binary" --input-helper "$input_helper" \
+  --staged-engines "$stage" --version "$debversion" --output-dir "$out"
 sha256sum "$deb"

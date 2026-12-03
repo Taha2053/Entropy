@@ -416,6 +416,11 @@ class DebTests(unittest.TestCase):
         if true:
             shutil.copyfile(true, self.binary)
             self.binary.chmod(0o755)
+        false = shutil.which("false")
+        self.input_helper = self.work / "entropy-input"
+        if false:
+            shutil.copyfile(false, self.input_helper)
+            self.input_helper.chmod(0o755)
 
     def test_glibc_requirement_is_the_highest_symbol_version(self) -> None:
         text = "  Name: GLIBC_2.2.5  Flags: none\n  Name: GLIBC_2.41  Flags: none\n  Name: GLIBC_2.34\n  Name: libc.so.6\n"
@@ -427,17 +432,20 @@ class DebTests(unittest.TestCase):
         self.assertTrue(tauri_deb.depends_line((2, 34)).startswith("libc6 (>= 2.39)"))
         self.assertTrue(tauri_deb.depends_line((2, 43)).startswith("libc6 (>= 2.43)"))
 
-    @unittest.skipUnless(sys.platform == "linux" and shutil.which("true") and shutil.which("readelf"), "needs Linux ELF binaries and readelf")
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("true") and shutil.which("false") and shutil.which("readelf"), "needs Linux ELF binaries and readelf")
     def test_package_tree_is_separate_from_the_gtk_package(self) -> None:
-        root = tauri_deb.assemble(self.binary, self.stage, "0.2.0", self.work / "scratch")
+        root = tauri_deb.assemble(self.binary, self.input_helper, self.stage, "0.2.0", self.work / "scratch")
         files = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file() or p.is_symlink()}
         for expected in (
             "opt/entropy-tauri/bin/entropy",
+            "opt/entropy-tauri/bin/entropy-input",
             "opt/entropy-tauri/share/entropy/engine-manifest.json",
             "opt/entropy-tauri/engines/ffmpeg",
             "opt/entropy-tauri/lib/engine-libraries/libfake.so.1",
             "opt/entropy-tauri/share/ghostscript/Resource/Init/gs_init.ps",
             "usr/bin/entropy-tauri",
+            "usr/lib/systemd/user/entropy-input.service",
+            "usr/lib/udev/rules.d/70-entropy-input.rules",
             "usr/share/applications/entropy-tauri.desktop",
             "usr/share/icons/hicolor/128x128/apps/entropy-tauri.png",
             "usr/share/doc/entropy-tauri/LICENSE",
@@ -454,27 +462,30 @@ class DebTests(unittest.TestCase):
         self.assertEqual((root / "opt/entropy-tauri/engines/ffmpeg").stat().st_mode & 0o777, 0o755)
         self.assertEqual((root / "opt/entropy-tauri/lib/engine-libraries/libfake.so.1").stat().st_mode & 0o777, 0o644)
         self.assertEqual((root / "opt/entropy-tauri/bin/entropy").stat().st_mode & 0o777, 0o755)
+        packaged_helper = root / "opt/entropy-tauri/bin/entropy-input"
+        self.assertEqual(packaged_helper.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(packaged_helper.read_bytes(), self.input_helper.read_bytes())
         copyright_text = (root / "usr/share/doc/entropy-tauri/copyright").read_bytes()
         for name in tauri_stage.LICENSE_FILES:
             self.assertIn((ROOT / name).read_bytes(), copyright_text)
         self.assertIn("Version: 0.2.0\n", (root / "DEBIAN/control").read_text())
 
-    @unittest.skipUnless(sys.platform == "linux" and shutil.which("true") and shutil.which("readelf") and shutil.which("dpkg-deb"), "needs Linux ELF binaries, readelf and dpkg-deb")
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("true") and shutil.which("false") and shutil.which("readelf") and shutil.which("dpkg-deb"), "needs Linux ELF binaries, readelf and dpkg-deb")
     def test_built_deb_lists_the_expected_paths_and_refuses_overwrite(self) -> None:
         out = self.work / "out"
-        deb = tauri_deb.build(self.binary, self.stage, "0.2.0~ci.1", out)
+        deb = tauri_deb.build(self.binary, self.input_helper, self.stage, "0.2.0~ci.1", out)
         self.assertEqual(deb.name, "entropy-tauri_0.2.0~ci.1_amd64.deb")
         listing = subprocess.run(["dpkg-deb", "-c", str(deb)], check=True, capture_output=True, text=True).stdout
         self.assertIn("./opt/entropy-tauri/share/entropy/engine-manifest.json", listing)
         self.assertIn("./usr/bin/entropy-tauri -> ../../opt/entropy-tauri/bin/entropy", listing)
         self.assertNotIn(" ./opt/entropy/", listing)
         with self.assertRaisesRegex(tauri_deb.PackagingError, "already exists"):
-            tauri_deb.build(self.binary, self.stage, "0.2.0~ci.1", out)
+            tauri_deb.build(self.binary, self.input_helper, self.stage, "0.2.0~ci.1", out)
 
     def test_invalid_stage_stops_before_packaging(self) -> None:
         (self.stage / "engines/ffmpeg").write_bytes(b"tampered")
         with self.assertRaises(tauri_stage.StageError):
-            tauri_deb.assemble(self.binary, self.stage, "0.2.0", self.work / "scratch")
+            tauri_deb.assemble(self.binary, self.input_helper, self.stage, "0.2.0", self.work / "scratch")
 
 
 class WindowsTests(unittest.TestCase):

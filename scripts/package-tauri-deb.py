@@ -1,26 +1,28 @@
 #!/usr/bin/env python3
-"""Build the experimental Tauri-frontend Entropy .deb from a release binary and an engine stage.
+"""Build the experimental Tauri-frontend Entropy .deb from release binaries and an engine stage.
 
 This package never touches the retained GTK package (`entropy`, built by package-deb.py). It
 owns distinct names everywhere:
 
 - package           entropy-tauri_<version>_amd64.deb
-- install root      /opt/entropy-tauri      (bin/entropy plus engines/, lib/ and share/ verbatim
-                                             from the stage; the runtime finds share/entropy/
-                                             engine-manifest.json beside the executable's
-                                             directory, so no launcher script is needed)
+- install root      /opt/entropy-tauri      (bin/entropy, bin/entropy-input and the stage's
+                                             engines/, lib/ and share/; the runtime finds
+                                             share/entropy/engine-manifest.json relative to
+                                             the executable, so no launcher script is needed)
 - command           /usr/bin/entropy-tauri  -> /opt/entropy-tauri/bin/entropy
 - desktop entry     /usr/share/applications/entropy-tauri.desktop
 - icons             /usr/share/icons/hicolor/<size>/apps/entropy-tauri.png
 - licenses          /usr/share/doc/entropy-tauri/
+- input helper      /usr/lib/systemd/user/entropy-input.service and its udev access rule
 
 No /etc/xdg/autostart file is installed (the GTK package owns that path); Settings -> autostart
 writes the per-user entry. The frontend is embedded in the binary (cargo `custom-protocol`
-feature) and WebKitGTK, GTK 3 and the tray library come from the distribution via Depends.
+feature) and the desktop libraries come from the distribution via Depends.
 Nothing is downloaded at install or run time.
 
 Usage:
-    scripts/package-tauri-deb.py --binary target/tauri/release/entropy \
+    scripts/package-tauri-deb.py --binary target/tauri/release/entropy \\
+        --input-helper target/tauri/release/entropy-input \\
         --staged-engines /abs/engine-stage --version 0.2.0 -o dist-tauri/
 """
 
@@ -52,6 +54,7 @@ DEPENDS = (
     "libjavascriptcoregtk-4.1-0",
     "libsoup-3.0-0",
     "libgtk-3-0t64 | libgtk-3-0",
+    "libgtk-layer-shell0",
     "libdbus-1-3",
     "libayatana-appindicator3-1",
     "xdg-desktop-portal",
@@ -60,6 +63,9 @@ DEPENDS = (
 )
 ICON_SIZES = (("32x32", "32x32.png"), ("128x128", "128x128.png"), ("256x256", "256x256.png"), ("512x512", "512x512.png"))
 ICON_SOURCE = ROOT / "crates" / "entropy-tauri" / "icons"
+LINUX_PACKAGING = ROOT / "packaging" / "linux"
+INPUT_RULE = Path("usr/lib/udev/rules.d/70-entropy-input.rules")
+INPUT_UNIT = Path("usr/lib/systemd/user/entropy-input.service")
 
 CONTROL = """Package: {package}
 Version: {version}
@@ -92,18 +98,43 @@ Keywords=file;converter;organizer;wheel;radial;local;offline;
 StartupNotify=true
 """
 
-POSTINST = """#!/bin/sh
+SCRIPT_HEADER = """#!/bin/sh
 set -e
+"""
+
+REFRESH_DESKTOP_CACHES = """
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database -q /usr/share/applications || true
 fi
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
 fi
+"""
+
+POSTINST = SCRIPT_HEADER + REFRESH_DESKTOP_CACHES + """
+if [ "$1" = configure ]; then
+    udevadm control --reload-rules && udevadm trigger --subsystem-match=input --action=change || true
+    systemctl --global enable entropy-input.service || true
+fi
 exit 0
 """
 
-POSTRM = POSTINST
+PRERM = SCRIPT_HEADER + """
+case "$1" in
+    remove|purge)
+        systemctl --global disable entropy-input.service || true
+        if [ -d /run/systemd/system ] && command -v deb-systemd-invoke >/dev/null 2>&1; then
+            deb-systemd-invoke --user stop entropy-input.service || true
+        fi
+        ;;
+esac
+exit 0
+"""
+
+POSTRM = SCRIPT_HEADER + REFRESH_DESKTOP_CACHES + """
+udevadm control --reload-rules || true
+exit 0
+"""
 
 
 class PackagingError(Exception):
@@ -163,11 +194,14 @@ def normalize_modes(root: Path) -> None:
     load_gtk_packager().normalize_modes(root)
 
 
-def assemble(binary: Path, stage: Path, version: str, scratch: Path, source_icons: Path = ICON_SOURCE) -> Path:
+def assemble(binary: Path, input_helper: Path, stage: Path, version: str, scratch: Path,
+             source_icons: Path = ICON_SOURCE) -> Path:
     """Lay out the package root under scratch/root and return it (DEBIAN/ included)."""
     verified = tauri_stage.verify_stage(stage)
-    if binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK) or not is_elf(binary):
-        raise PackagingError(f"{binary} is not a regular executable ELF release binary")
+    binaries = ((binary, "entropy"), (input_helper, "entropy-input"))
+    for source, name in binaries:
+        if source.is_symlink() or not source.is_file() or not os.access(source, os.X_OK) or not is_elf(source):
+            raise PackagingError(f"{source} is not a regular executable ELF release binary for {name}")
     for name in tauri_stage.LICENSE_FILES:
         if not (ROOT / name).is_file():
             raise PackagingError(f"license file missing from the repository: {name}")
@@ -178,9 +212,16 @@ def assemble(binary: Path, stage: Path, version: str, scratch: Path, source_icon
     root = scratch / "root"
     install = root / INSTALL_ROOT
     (install / "bin").mkdir(parents=True)
-    shutil.copyfile(binary, install / "bin" / "entropy")
-    (install / "bin" / "entropy").chmod(0o755)
+    for source, name in binaries:
+        destination = install / "bin" / name
+        shutil.copyfile(source, destination)
+        destination.chmod(0o755)
     copy_stage(stage, install, tauri_stage.executable_paths(verified["manifest"]))
+
+    for relative in (INPUT_RULE, INPUT_UNIT):
+        destination = root / relative
+        destination.parent.mkdir(parents=True)
+        shutil.copyfile(LINUX_PACKAGING / relative.name, destination)
 
     (root / "usr/bin").mkdir(parents=True)
     os.symlink(f"../../{INSTALL_ROOT.as_posix()}/bin/entropy", root / "usr/bin" / PACKAGE)
@@ -209,19 +250,19 @@ def assemble(binary: Path, stage: Path, version: str, scratch: Path, source_icon
         CONTROL.format(
             package=PACKAGE,
             version=version,
-            depends=depends_line(binary_glibc(binary)),
+            depends=depends_line(max(binary_glibc(source) for source, _ in binaries)),
             installed_kib=load_gtk_packager().tree_size_kib(root),
         ),
         encoding="utf-8",
     )
-    for name, body in (("postinst", POSTINST), ("postrm", POSTRM)):
+    for name, body in (("postinst", POSTINST), ("prerm", PRERM), ("postrm", POSTRM)):
         script = debian / name
         script.write_text(body, encoding="utf-8")
         script.chmod(0o755)
     return root
 
 
-def build(binary: Path, stage: Path, version: str, output_dir: Path) -> Path:
+def build(binary: Path, input_helper: Path, stage: Path, version: str, output_dir: Path) -> Path:
     if not re.fullmatch(r"[0-9][0-9A-Za-z.+~]*", version):
         raise PackagingError(f"'{version}' is not a valid Debian package version (use ~ instead of -)")
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -230,7 +271,7 @@ def build(binary: Path, stage: Path, version: str, output_dir: Path) -> Path:
         raise PackagingError(f"{target} already exists; refusing to overwrite")
     with tempfile.TemporaryDirectory(prefix="entropy-tauri-deb-") as directory:
         scratch = Path(directory)
-        root = assemble(binary, stage, version, scratch)
+        root = assemble(binary, input_helper, stage, version, scratch)
         staged = scratch / target.name
         subprocess.run(
             ["dpkg-deb", "--root-owner-group", "-Zxz", "-z6", "--build", str(root), str(staged)],
@@ -245,12 +286,16 @@ def build(binary: Path, stage: Path, version: str, output_dir: Path) -> Path:
 def main(argv: List[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", type=Path, required=True, help="release entropy-tauri binary built with --features custom-protocol")
+    parser.add_argument("--input-helper", type=Path, required=True, help="release entropy-input binary")
     parser.add_argument("--staged-engines", type=Path, required=True, help="engine stage root (engines/, lib/, share/)")
     parser.add_argument("--version", required=True, help="Debian version; use ~ for prereleases (0.2.0~ci.5)")
     parser.add_argument("-o", "--output-dir", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
-        path = build(args.binary.resolve(), args.staged_engines.resolve(), args.version, args.output_dir.resolve())
+        path = build(
+            args.binary.resolve(), args.input_helper.absolute(), args.staged_engines.resolve(),
+            args.version, args.output_dir.resolve(),
+        )
     except (PackagingError, tauri_stage.StageError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
