@@ -57,6 +57,8 @@ struct Offer {
     drag: u64,
     point: Option<(i32, i32)>,
     request: Request,
+    /// The next motion is the enter event; its coordinates are not trusted.
+    entering: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -137,24 +139,36 @@ impl Overlay {
                     super::cancel_drag(drag, "unsupported drag offer");
                     return true;
                 }
-                let point = monitor.point(x, y);
-                super::motion(&app, drag, point);
                 context.drag_status(gdk::DragAction::COPY, time);
+                let point = monitor.point(x, y);
                 {
                     let mut offer = offer.borrow_mut();
-                    if let Some(offer) = offer.as_mut().filter(|offer| offer.context == *context) {
-                        offer.point = Some(point);
-                        if !matches!(offer.request, Request::Idle) {
+                    // The motion GTK reports for wl_data_device.enter carries the enter
+                    // coordinates, which Hyprland sets to the surface centre rather than the
+                    // pointer. Anchor and hit-test only from real motion events.
+                    match offer.as_mut().filter(|offer| offer.context == *context) {
+                        Some(offer) if offer.entering => {
+                            offer.entering = false;
                             return true;
                         }
-                        offer.request = Request::Preview;
-                    } else {
-                        *offer = Some(Offer {
-                            context: context.clone(),
-                            drag,
-                            point: Some(point),
-                            request: Request::Preview,
-                        });
+                        Some(offer) => {
+                            offer.point = Some(point);
+                            super::motion(&app, drag, point);
+                            if !matches!(offer.request, Request::Idle) {
+                                return true;
+                            }
+                            offer.request = Request::Preview;
+                        }
+                        None => {
+                            *offer = Some(Offer {
+                                context: context.clone(),
+                                drag,
+                                point: None,
+                                request: Request::Idle,
+                                entering: false,
+                            });
+                            return true;
+                        }
                     }
                 }
                 super::debug(format_args!("drag-enter"));
@@ -169,6 +183,7 @@ impl Overlay {
                 let mut offer = offer.borrow_mut();
                 if let Some(offer) = offer.as_mut().filter(|offer| offer.context == *context) {
                     offer.point = None;
+                    offer.entering = true;
                     super::leave(&app, offer.drag);
                 }
             }
