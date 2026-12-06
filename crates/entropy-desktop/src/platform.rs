@@ -221,7 +221,7 @@ pub fn generate_nautilus_script_content(
 }
 
 #[cfg(unix)]
-fn publish_executable_file(path: &Path, content: &str, mode: u32) -> Result<(), String> {
+pub(crate) fn publish_executable_file(path: &Path, content: &str, mode: u32) -> Result<(), String> {
     let directory = path
         .parent()
         .ok_or_else(|| "missing parent directory".to_string())?;
@@ -412,7 +412,32 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
         Path::new(SYSTEM_AUTOSTART),
         &executable,
         enabled,
-    )
+    )?;
+    // Hyprland ignores XDG autostart; its config carries the launch instead.
+    crate::hyprland::sync(enabled).map(|_| ())
+}
+
+/// Ask the user's systemd manager to start the packaged Wayland input helper.
+/// Compositors started without a session manager never reach
+/// `graphical-session.target`, which is what normally starts it.
+#[cfg(target_os = "linux")]
+pub fn start_input_helper_service() -> Result<(), String> {
+    zbus::block_on(async {
+        let connection = zbus::Connection::session()
+            .await
+            .map_err(|error| format!("session bus: {error}"))?;
+        connection
+            .call_method(
+                Some("org.freedesktop.systemd1"),
+                "/org/freedesktop/systemd1",
+                Some("org.freedesktop.systemd1.Manager"),
+                "StartUnit",
+                &("entropy-input.service", "replace"),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("start entropy-input.service: {error}"))
+    })
 }
 
 #[cfg(unix)]

@@ -9,6 +9,8 @@
 pub mod desktop_trigger;
 pub mod engine;
 pub mod file_ops;
+#[cfg(unix)]
+pub mod hyprland;
 pub mod launch;
 pub mod notification;
 pub mod obex;

@@ -148,6 +148,15 @@ pub(crate) fn start(app: &AppHandle) {
     });
 
     debug(format_args!("waiting for input helper"));
+    // Without a session manager (plain Hyprland, sway, ...) graphical-session.target
+    // never starts the helper. StartUnit is a no-op when it already runs.
+    let _ = std::thread::Builder::new()
+        .name("entropy-input-start".into())
+        .spawn(|| {
+            if let Err(error) = entropy_desktop::platform::start_input_helper_service() {
+                eprintln!("[entropy-wayland] {error}");
+            }
+        });
     glib::timeout_add_local_once(Duration::from_secs(2), move || {
         if current(id, |state| !state.connected) == Some(true) {
             eprintln!("[entropy-wayland] input helper unavailable; waiting for its socket");

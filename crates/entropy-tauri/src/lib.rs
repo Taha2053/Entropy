@@ -37,6 +37,13 @@ use tauri::{Emitter, Manager, WindowEvent};
 use state::AppState;
 
 pub fn run() {
+    // Entropy draws its own UI; a user GTK theme (GTK_THEME) only reaches the
+    // transparent GTK windows hosting it and can paint their backgrounds.
+    #[cfg(target_os = "linux")]
+    // SAFETY: first statement of the process's Rust code, before any thread exists.
+    unsafe {
+        std::env::remove_var("GTK_THEME");
+    }
     let args: Vec<_> = std::env::args_os().collect();
     if args.len() == 2 && args[1] == "--version" {
         println!("entropy {}", env!("CARGO_PKG_VERSION"));
@@ -96,7 +103,24 @@ pub fn run() {
         .setup(move |app| {
             #[cfg(feature = "frame-diagnostics")]
             frame_diagnostics::install(app.handle())?;
-            let settings = app.state::<AppState>().settings();
+            let handle = app.handle().clone();
+            let app_state = handle.state::<AppState>();
+            let mut settings = app_state.settings();
+            if app_state.first_run {
+                if let Err(error) = entropy_desktop::platform::set_autostart_enabled(true) {
+                    eprintln!("entropy: launch at login: {error}");
+                    settings.autostart_enabled = false;
+                    *app_state.settings.lock().expect("settings lock") = settings.clone();
+                }
+                if let Err(error) = app_state.config.save(&settings) {
+                    eprintln!("entropy: save first-run settings: {error}");
+                }
+            }
+            // Keep the managed Hyprland block current (new installs, moved launcher).
+            #[cfg(target_os = "linux")]
+            if let Err(error) = entropy_desktop::hyprland::sync(settings.autostart_enabled) {
+                eprintln!("entropy: Hyprland integration: {error}");
+            }
             wheel::create_window(app.handle(), &settings)?;
             install_tray(app)?;
             state::start_processing(app.handle().clone());

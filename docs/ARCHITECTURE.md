@@ -233,6 +233,8 @@ GTK 3 cannot restrict the actions it advertises on `wl_data_offer`, and GNOME/Mu
 
 When modifier events are unavailable, hovering a category tab during an active drag switches to that category after the configured delay. If the compositor or helper cannot provide drag-to-wheel, the tray, settings, Dolphin ServiceMenu and Nautilus actions still work. Modifier-only selection hold is not supported on Wayland. Desktop testing is pending.
 
+Compositors started without a session manager never reach `graphical-session.target`, so on Wayland the daemon asks the user's systemd manager to start `entropy-input.service` itself. Hyprland also ignores XDG autostart and, during a layer surface's open animation, reports drag coordinates relative to the moving surface; the first drag motion it reports on entering a surface carries the surface centre. Entropy therefore anchors the wheel only from real motion events and keeps one marked block in an existing Hyprland config: in a Lua config it disables animations for `entropy-*` layer surfaces, and in either config syntax it starts the daemon while Launch at login is on. Entropy never creates a Hyprland config and leaves everything outside its block unchanged.
+
 ## Critical path
 1. Domain values, detection, capabilities, settings, and organizer model.
 2. X11 file-manager drag destination and modifier-switched radial wheel (Shift = Conversion, Ctrl = Tools, Alt = Actions).

@@ -28,13 +28,18 @@ pub struct AppState {
     pub trigger: Mutex<Option<entropy_desktop::desktop_trigger::daemon::TriggerDaemonHandle>>,
     /// Nonblocking single-flight guard for deferred main WebView creation.
     pub main_opening: AtomicBool,
+    /// No settings file existed at launch: this is the first run for this user.
+    pub first_run: bool,
 }
 
 impl AppState {
     pub fn new() -> Self {
         let config = ConfigStore::default_location();
+        let first_run = !config.path().exists();
         let mut settings = config.load().unwrap_or_default();
-        settings.autostart_enabled = entropy_desktop::platform::autostart_is_enabled();
+        // A fresh install launches at login, so the tray and wheel work with
+        // no setup; later runs mirror the OS entry the user may have changed.
+        settings.autostart_enabled = first_run || entropy_desktop::platform::autostart_is_enabled();
         let paused = settings.triggers_paused;
         Self {
             config,
@@ -45,6 +50,7 @@ impl AppState {
             triggers_paused: AtomicBool::new(paused),
             trigger: Mutex::new(None),
             main_opening: AtomicBool::new(false),
+            first_run,
         }
     }
 
