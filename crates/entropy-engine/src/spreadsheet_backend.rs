@@ -1339,7 +1339,13 @@ fn zip_file(
     name: &str,
     contents: &str,
 ) -> Result<(), JobError> {
-    zip.start_file(name, SimpleFileOptions::default())
+    // ODF requires the leading `mimetype` entry stored so readers can sniff the type.
+    let options = if name == "mimetype" {
+        SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)
+    } else {
+        SimpleFileOptions::default()
+    };
+    zip.start_file(name, options)
         .map_err(|e| failed(e.to_string()))?;
     zip.write_all(contents.as_bytes())
         .map_err(|e| failed(e.to_string()))
@@ -2244,6 +2250,15 @@ mod tests {
             CellValue::Date("2024-02-29".into())
         );
         assert_eq!(parse_ods(&export_to_ods(&data).unwrap()).unwrap(), data);
+    }
+    #[test]
+    fn ods_mimetype_is_first_and_stored() {
+        let data = parse_csv(b"a,1\r\n").unwrap();
+        let bytes = export_to_ods(&data).unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let first = archive.by_index(0).unwrap();
+        assert_eq!(first.name().unwrap(), "mimetype");
+        assert_eq!(first.compression(), zip::CompressionMethod::Stored);
     }
     #[test]
     fn quotas_fail_without_clamping_or_dense_allocation() {
