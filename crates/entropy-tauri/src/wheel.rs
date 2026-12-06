@@ -705,6 +705,36 @@ pub fn wheel_report_tabs(
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn wayland_pointer_outside(app: &tauri::AppHandle, point: (i32, i32)) -> bool {
+    let app_state = app.state::<AppState>();
+    let state = app_state.wheel.lock().expect("wheel lock");
+    wayland_motion_cancels(&state, point)
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_motion_cancels(state: &WheelState, point: (i32, i32)) -> bool {
+    let Some(anchor) = state.wayland_anchor.filter(|_| state.shown) else {
+        return false;
+    };
+    if state.zone_at(point.0, point.1, 1.0) != HitZone::Outside {
+        return false;
+    }
+    // Keep the category bar reachable across the gap above the wheel.
+    let (x, y) = state.logical_local(point.0, point.1);
+    let (left, top, right) = state.wayland_tabs.iter().fold(
+        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY),
+        |(left, top, right), rect| {
+            (
+                left.min(rect.x),
+                top.min(rect.y),
+                right.max(rect.x + rect.width),
+            )
+        },
+    );
+    !(x >= left && x < right && y >= top && y <= anchor.y)
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn wayland_tab_at(app: &tauri::AppHandle, point: (i32, i32)) -> Option<WheelCategory> {
     let app_state = app.state::<AppState>();
     let state = app_state.wheel.lock().expect("wheel lock");
@@ -1413,12 +1443,20 @@ mod tests {
             {
                 let state = WheelState {
                     entries: vec![WheelEntry::MoreActions; 4],
+                    shown: true,
                     origin: (monitor.x as i32, monitor.y as i32),
                     wayland_anchor: Some(WheelAnchor {
                         x: anchor_x,
                         y: 400.0,
                     }),
                     wayland_extent: (monitor.width, monitor.height),
+                    wayland_tabs: vec![WheelTabRect {
+                        category: WheelCategory::ProcessingTools,
+                        x: anchor_x - 10.0,
+                        y: 180.0,
+                        width: 20.0,
+                        height: 30.0,
+                    }],
                     ..WheelState::default()
                 };
                 let on_other = (other_x, monitor.y + 490.0 - other.y);
@@ -1430,6 +1468,14 @@ mod tests {
                 ] {
                     let (x, y) = surface_to_layout(output, point.0, point.1);
                     assert_eq!(state.zone_at(x as i32, y as i32, output.scale), expected);
+                    assert_eq!(
+                        wayland_motion_cancels(&state, (x as i32, y as i32)),
+                        expected == HitZone::Outside
+                    );
+                }
+                for y in [195.0, 225.0] {
+                    let (x, y) = surface_to_layout(monitor, anchor_x, y);
+                    assert!(!wayland_motion_cancels(&state, (x as i32, y as i32)));
                 }
             }
         }

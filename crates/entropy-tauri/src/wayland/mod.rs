@@ -470,6 +470,10 @@ fn motion(app: &AppHandle, id: u64, point: (i32, i32)) {
         drag.has_files
     });
     if has_files == Some(true) {
+        if wheel::wayland_pointer_outside(app, point) {
+            cancel_drag(id, "pointer left wheel");
+            return;
+        }
         wheel::update_pointer(app, point.0, point.1);
         tabs_changed(app);
     }

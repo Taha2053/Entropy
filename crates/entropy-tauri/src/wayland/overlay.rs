@@ -141,7 +141,7 @@ impl Overlay {
                 }
                 context.drag_status(gdk::DragAction::COPY, time);
                 let point = monitor.point(x, y);
-                {
+                let preview = {
                     let mut offer = offer.borrow_mut();
                     // The motion GTK reports for wl_data_device.enter carries the enter
                     // coordinates, which Hyprland sets to the surface centre rather than the
@@ -153,11 +153,11 @@ impl Overlay {
                         }
                         Some(offer) => {
                             offer.point = Some(point);
-                            super::motion(&app, drag, point);
-                            if !matches!(offer.request, Request::Idle) {
-                                return true;
+                            let preview = matches!(offer.request, Request::Idle);
+                            if preview {
+                                offer.request = Request::Preview;
                             }
-                            offer.request = Request::Preview;
+                            preview
                         }
                         None => {
                             *offer = Some(Offer {
@@ -170,9 +170,12 @@ impl Overlay {
                             return true;
                         }
                     }
+                };
+                super::motion(&app, drag, point);
+                if preview {
+                    super::debug(format_args!("drag-enter"));
+                    window.drag_get_data(context, &target, time);
                 }
-                super::debug(format_args!("drag-enter"));
-                window.drag_get_data(context, &target, time);
                 true
             }
         });
