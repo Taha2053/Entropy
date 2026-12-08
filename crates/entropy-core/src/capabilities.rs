@@ -598,6 +598,9 @@ pub fn capabilities_for_file(file: &DetectedFile) -> Vec<Capability> {
             )
         });
     }
+    if file.kind == FileKind::Image && canonical_mime(&file.mime) == "image/bmp" {
+        capabilities.retain(|cap| cap.operation != OperationId::Compress);
+    }
     if file.kind == FileKind::Image
         && file.mime == "image/jpeg"
         && let Some(rotate) = capabilities
@@ -1505,6 +1508,13 @@ pub(crate) fn processing_tools_wheel_items(files: &[DetectedFile]) -> Vec<WheelI
         );
     }
     let capabilities = capabilities_for_file(&files[0]);
+    if files[0].kind == FileKind::Image
+        && !capabilities
+            .iter()
+            .any(|cap| cap.operation == OperationId::Compress)
+    {
+        items.retain(|item| item.action != WheelAction::Tool(OperationId::Compress));
+    }
     for item in &mut items {
         if let WheelAction::Tool(operation) = item.action
             && let Some(capability) = capabilities.iter().find(|cap| cap.operation == operation)
@@ -1707,6 +1717,35 @@ mod tests {
         // Video-only ops must not appear.
         assert!(!ops.contains(&OperationId::Trim));
         assert!(!ops.contains(&OperationId::ExtractAudio));
+    }
+
+    #[test]
+    fn bmp_omits_compress_but_keeps_image_tools() {
+        let mut file = make_file(FileKind::Image);
+        file.path.set_extension("bmp");
+        for mime in ["image/bmp", "image/x-ms-bmp", "image/x-bmp"] {
+            file.mime = mime.to_owned();
+            let items = wheel_items_for_category(
+                WheelCategory::ProcessingTools,
+                std::slice::from_ref(&file),
+                &[],
+            );
+            assert!(
+                !items
+                    .iter()
+                    .any(|item| item.action == WheelAction::Tool(OperationId::Compress))
+            );
+            assert!(
+                items
+                    .iter()
+                    .any(|item| item.action == WheelAction::Tool(OperationId::Resize))
+            );
+            assert!(
+                !capabilities_for_file(&file)
+                    .iter()
+                    .any(|cap| cap.operation == OperationId::Compress)
+            );
+        }
     }
 
     #[test]

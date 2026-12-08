@@ -34,6 +34,7 @@ pub trait Backend: Send + Sync {
 pub struct JobContext {
     pub cancellation: CancellationToken,
     pub progress: tokio::sync::mpsc::Sender<JobProgress>,
+    batch_limit: usize,
 }
 
 impl JobContext {
@@ -45,6 +46,7 @@ impl JobContext {
         Self {
             cancellation,
             progress,
+            batch_limit: usize::MAX,
         }
     }
 
@@ -56,6 +58,83 @@ impl JobContext {
     /// Emit progress for this job.
     pub fn send_progress(&self, progress: JobProgress) {
         let _ = self.progress.try_send(progress);
+    }
+
+    /// Run bounded blocking work, report completions as they arrive, then
+    /// return results in input order. Drain in-flight work on cancellation or
+    /// when a completion callback asks us to stop taking new inputs.
+    pub(crate) async fn run_batch<T, F>(
+        &self,
+        inputs: &[std::path::PathBuf],
+        process: F,
+        mut completed: impl FnMut(usize, usize, &Result<T, JobError>) -> bool,
+    ) -> Vec<Result<T, JobError>>
+    where
+        T: Send + 'static,
+        F: Fn(&std::path::Path, &CancellationToken) -> Result<T, JobError> + Send + Sync + 'static,
+    {
+        let limit = self
+            .batch_limit
+            .min(std::thread::available_parallelism().map_or(1, usize::from))
+            .min(4);
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut active = HashMap::with_capacity(limit);
+        let process = Arc::new(process);
+        let mut results = Vec::new();
+        let mut next = 0;
+        let mut keep_scheduling = true;
+        loop {
+            while next < inputs.len()
+                && tasks.len() < limit
+                && keep_scheduling
+                && !self.is_cancelled()
+            {
+                let input = inputs[next].clone();
+                let process = Arc::clone(&process);
+                let token = self.cancellation.clone();
+                let task = tasks.spawn_blocking(move || {
+                    if token.is_cancelled() {
+                        return Err(JobError::Cancelled);
+                    }
+                    process(&input, &token)
+                });
+                active.insert(task.id(), next);
+                next += 1;
+            }
+            let Some(joined) = tasks.join_next_with_id().await else {
+                break;
+            };
+            let (id, result) = match joined {
+                Ok(pair) => pair,
+                Err(error) => (
+                    error.id(),
+                    Err(JobError::EngineFailed {
+                        message: format!("blocking task failed: {error}"),
+                    }),
+                ),
+            };
+            let index = active.remove(&id).expect("every spawned task is tracked");
+            keep_scheduling &= completed(index, results.len() + 1, &result);
+            results.push((index, result));
+        }
+        results.sort_unstable_by_key(|(index, _)| *index);
+        results.into_iter().map(|(_, result)| result).collect()
+    }
+
+    pub(crate) fn report_batch_progress(
+        &self,
+        inputs: &[std::path::PathBuf],
+        index: usize,
+        completed: usize,
+    ) {
+        self.send_progress(JobProgress {
+            completed_items: completed as u64,
+            total_items: inputs.len() as u64,
+            fraction: completed as f64 / inputs.len() as f64,
+            current_item: inputs[index]
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+        });
     }
 }
 
@@ -341,7 +420,7 @@ impl BoundedScheduler {
                 duration_ms: 0,
                 size_delta: None,
             };
-            let _permit = tokio::select! {
+            let permit = tokio::select! {
                 biased;
                 _ = token.cancelled() => {
                     let result = cancelled_result();
@@ -367,7 +446,8 @@ impl BoundedScheduler {
             }
 
             let input_paths = request.inputs.clone();
-            let context = JobContext::new(token.clone(), internal_progress_tx);
+            let mut context = JobContext::new(token.clone(), internal_progress_tx);
+            context.batch_limit = permit.0.state.lock().unwrap().limit;
 
             // Progress forwarding lives in this worker, not an untracked task.
             // Do not drop execution on cancellation: blocking work and process
@@ -515,6 +595,30 @@ impl BoundedScheduler {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn batch_cancellation_stops_scheduling_and_keeps_finished_items() {
+        use std::path::{Path, PathBuf};
+        let (progress, _rx) = tokio::sync::mpsc::channel(4);
+        let mut context =
+            super::JobContext::new(tokio_util::sync::CancellationToken::new(), progress);
+        context.batch_limit = 1;
+        let inputs = ["first", "must-not-start"].map(PathBuf::from);
+        let results = context
+            .run_batch(
+                &inputs,
+                |input, _| {
+                    assert_eq!(input, Path::new("first"));
+                    Ok(input.to_path_buf())
+                },
+                |_, _, _| {
+                    context.cancellation.cancel();
+                    true
+                },
+            )
+            .await;
+        assert_eq!(results, vec![Ok(inputs[0].clone())]);
+    }
+
     use super::*;
     use entropy_core::capabilities::OperationId;
     use entropy_core::jobs::{

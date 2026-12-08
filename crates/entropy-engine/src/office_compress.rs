@@ -16,8 +16,8 @@ use std::time::Instant;
 
 use entropy_core::capabilities::OperationId;
 use entropy_core::jobs::{
-    CollisionPolicy, CompressionMode, JobError, JobProgress, JobRequest, JobResult, JobStatus,
-    OperationOptions, OutputLocation,
+    CollisionPolicy, CompressionMode, JobError, JobRequest, JobResult, JobStatus, OperationOptions,
+    OutputLocation, OutputSpec,
 };
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -68,40 +68,31 @@ impl Backend for OfficeCompressBackend {
             },
             _ => None,
         };
-        let total = request.inputs.len() as u64;
+        let output = request.output;
         let mut outputs = Vec::new();
         let mut errors = Vec::new();
-        for (index, input) in request.inputs.iter().enumerate() {
-            if context.is_cancelled() {
-                errors.push(JobError::Cancelled);
-                break;
-            }
-            let input = input.clone();
-            let job = request.clone();
-            let cancellation = context.cancellation.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                compress_one(&input, &job, quality, &cancellation)
-            })
-            .await
-            .unwrap_or_else(|e| {
-                Err(JobError::EngineFailed {
-                    message: format!("office compression task failed: {e}"),
-                })
-            });
+        let results = context
+            .run_batch(
+                &request.inputs,
+                move |input, cancellation| compress_one(input, &output, quality, cancellation),
+                |index, completed, _| {
+                    context.report_batch_progress(&request.inputs, index, completed);
+                    true
+                },
+            )
+            .await;
+        let skipped = results.len() < request.inputs.len();
+        for result in results {
             match result {
                 Ok(path) => outputs.push(path),
                 Err(error) => errors.push(error),
             }
-            context.send_progress(JobProgress {
-                completed_items: index as u64 + 1,
-                total_items: total,
-                fraction: (index as f64 + 1.0) / total as f64,
-                current_item: request.inputs[index]
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned()),
-            });
         }
-        let status = if errors.contains(&JobError::Cancelled) {
+        let status = if (skipped && context.is_cancelled()) || errors.contains(&JobError::Cancelled)
+        {
+            if !errors.contains(&JobError::Cancelled) {
+                errors.push(JobError::Cancelled);
+            }
             JobStatus::Cancelled
         } else if outputs.is_empty() {
             JobStatus::Failed
@@ -119,8 +110,8 @@ impl Backend for OfficeCompressBackend {
     }
 }
 
-fn destination(input: &Path, request: &JobRequest) -> Result<PathBuf, JobError> {
-    let parent = match &request.output.location {
+fn destination(input: &Path, output: &OutputSpec) -> Result<PathBuf, JobError> {
+    let parent = match &output.location {
         OutputLocation::SameDirectory => input
             .parent()
             .ok_or_else(|| JobError::InvalidRequest {
@@ -136,7 +127,7 @@ fn destination(input: &Path, request: &JobRequest) -> Result<PathBuf, JobError> 
     let ext = input.extension().and_then(|s| s.to_str()).unwrap_or("zip");
     Ok(parent.join(format!(
         "{}{}{}.{}",
-        request.output.naming.prefix, stem, request.output.naming.suffix, ext
+        output.naming.prefix, stem, output.naming.suffix, ext
     )))
 }
 
@@ -151,7 +142,7 @@ fn invalid(input: &Path, why: impl std::fmt::Display) -> JobError {
 
 fn compress_one(
     input: &Path,
-    request: &JobRequest,
+    output: &OutputSpec,
     quality: Option<u8>,
     cancellation: &tokio_util::sync::CancellationToken,
 ) -> Result<PathBuf, JobError> {
@@ -161,11 +152,11 @@ fn compress_one(
         return Err(invalid(input, "too many entries"));
     }
 
-    let dest = destination(input, request)?;
-    let mut tx = if dest == input && request.output.collision == CollisionPolicy::AutoRename {
+    let dest = destination(input, output)?;
+    let mut tx = if dest == input && output.collision == CollisionPolicy::AutoRename {
         OutputTransaction::new(&dest, CollisionPolicy::AutoRename)
     } else {
-        OutputTransaction::new_with_source(&dest, input, request.output.collision)
+        OutputTransaction::new_with_source(&dest, input, output.collision)
     }
     .map_err(JobError::from)?;
 
@@ -242,10 +233,13 @@ fn compress_one(
         }
         Ok(())
     };
-    tx.commit(&ShrinkValidator {
-        inner: &validator,
-        source: input,
-    })
+    tx.commit_cancellable(
+        &ShrinkValidator {
+            inner: &validator,
+            source: input,
+        },
+        cancellation,
+    )
     .map_err(JobError::from)
 }
 
@@ -272,19 +266,17 @@ fn shrink_part(name: &str, data: Vec<u8>, quality: Option<u8>) -> Vec<u8> {
 }
 
 fn reencode_jpeg(data: &[u8], quality: u8) -> Option<Vec<u8>> {
-    let mut reader = image::ImageReader::with_format(Cursor::new(data), image::ImageFormat::Jpeg);
-    reader.limits(crate::image_backend::image_limits());
-    let img = reader.decode().ok()?;
+    let (img, metadata) =
+        crate::image_backend::decode_jpeg_with_metadata(Cursor::new(data)).ok()?;
     let mut out = Vec::new();
-    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
-    img.to_rgb8().write_with_encoder(encoder).ok()?;
+    crate::image_backend::encode_jpeg(&mut out, &img, quality, metadata).ok()?;
     Some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use entropy_core::jobs::{CompressOptions, JobId, OutputNaming, OutputSpec};
+    use entropy_core::jobs::{CompressOptions, JobId, OutputNaming};
     use tokio_util::sync::CancellationToken;
 
     fn docx_with(parts: &[(&str, Vec<u8>, CompressionMethod)]) -> Vec<u8> {
@@ -342,7 +334,7 @@ mod tests {
         let before = fs::read(&input).unwrap();
         let out = compress_one(
             &input,
-            &request(&input, dir.path()),
+            &request(&input, dir.path()).output,
             Some(80),
             &CancellationToken::new(),
         )
@@ -359,6 +351,72 @@ mod tests {
         assert_eq!(body, xml, "document content is byte-identical");
         assert!(reopened.by_name("[Content_Types].xml").is_ok());
         assert_eq!(fs::read(&input).unwrap(), before, "source untouched");
+    }
+
+    #[tokio::test]
+    async fn office_batch_preserves_order_and_jpeg_color_and_orientation() {
+        use image::{ImageDecoder, ImageEncoder};
+        use little_exif::{exif_tag::ExifTag, metadata::Metadata};
+        let dir = tempfile::tempdir().unwrap();
+        let mut photo = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut photo, 98);
+        let icc = b"test office ICC profile".to_vec();
+        encoder.set_icc_profile(icc.clone()).unwrap();
+        let mut exif = Metadata::new();
+        exif.set_tag(ExifTag::Orientation(vec![6]));
+        encoder.set_exif_metadata(exif.encode().unwrap()).unwrap();
+        let pixels = image::RgbImage::from_fn(256, 128, |x, y| {
+            let n = (x + 256 * y).wrapping_mul(0x9e3779b9);
+            image::Rgb([(n >> 9) as u8, (n >> 17) as u8, (n >> 24) as u8])
+        });
+        pixels.write_with_encoder(encoder).unwrap();
+        assert!(photo.len() > MIN_IMAGE_BYTES);
+        let inputs = ["b.docx", "a.docx"].map(|name| dir.path().join(name));
+        let bytes = docx_with(&[("word/media/photo.jpg", photo, CompressionMethod::Stored)]);
+        for input in &inputs {
+            fs::write(input, &bytes).unwrap();
+        }
+        let mut request = request(&inputs[0], dir.path());
+        request.inputs = inputs.to_vec();
+        let (progress, _rx) = tokio::sync::mpsc::channel(8);
+        let result = OfficeCompressBackend::new()
+            .execute(
+                request.clone(),
+                JobContext::new(CancellationToken::new(), progress),
+            )
+            .await;
+        assert_eq!(result.status, JobStatus::Completed, "{:?}", result.errors);
+        assert_eq!(
+            result.outputs,
+            ["b_compressed.docx", "a_compressed.docx"].map(|name| dir.path().join(name))
+        );
+        for (input, output) in inputs.iter().zip(&result.outputs) {
+            let mut archive = ZipArchive::new(fs::File::open(output).unwrap()).unwrap();
+            let mut embedded = Vec::new();
+            archive
+                .by_name("word/media/photo.jpg")
+                .unwrap()
+                .read_to_end(&mut embedded)
+                .unwrap();
+            let mut decoder = image::codecs::jpeg::JpegDecoder::new(Cursor::new(embedded)).unwrap();
+            assert_eq!(decoder.dimensions(), (128, 256));
+            assert_eq!(decoder.icc_profile().unwrap(), Some(icc.clone()));
+            assert_eq!(
+                decoder.orientation().unwrap(),
+                image::metadata::Orientation::NoTransforms
+            );
+            assert!(fs::metadata(output).unwrap().len() < bytes.len() as u64);
+            assert_eq!(fs::read(input).unwrap(), bytes);
+        }
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let (progress, _rx) = tokio::sync::mpsc::channel(8);
+        let cancelled = OfficeCompressBackend::new()
+            .execute(request, JobContext::new(cancellation, progress))
+            .await;
+        assert_eq!(cancelled.status, JobStatus::Cancelled);
+        assert_eq!(cancelled.errors, [JobError::Cancelled]);
+        assert!(cancelled.outputs.is_empty());
     }
 
     #[test]
@@ -379,7 +437,7 @@ mod tests {
         .unwrap();
         let err = compress_one(
             &input,
-            &request(&input, dir.path()),
+            &request(&input, dir.path()).output,
             Some(80),
             &CancellationToken::new(),
         )

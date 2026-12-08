@@ -20,7 +20,7 @@
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufWriter, Cursor, Read, Write};
+use std::io::{BufReader, BufWriter, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -39,8 +39,8 @@ use entropy_core::jobs::{
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{PixelType, Resizer};
 use image::{
-    DynamicImage, GrayAlphaImage, GrayImage, ImageDecoder, ImageFormat, ImageReader, Limits,
-    RgbImage, RgbaImage,
+    DynamicImage, GrayAlphaImage, GrayImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader,
+    Limits, RgbImage, RgbaImage,
 };
 use oxipng::{Options as OxipngOptions, StripChunks as OxipngStripChunks};
 
@@ -141,69 +141,42 @@ impl ImageBackend {
         context: JobContext,
         started_at: Instant,
     ) -> JobResult {
-        let total_items = request.inputs.len() as u64;
-        let mut errors = Vec::new();
-
-        for (idx, input_path) in request.inputs.iter().enumerate() {
-            if context.is_cancelled() {
-                return JobResult {
-                    id: request.id,
-                    status: JobStatus::Cancelled,
-                    outputs: Vec::new(),
-                    errors: if errors.is_empty() {
-                        vec![JobError::Cancelled]
-                    } else {
-                        errors
-                    },
-                    duration_ms: started_at.elapsed().as_millis() as u64,
-                    size_delta: None,
-                };
-            }
-
-            let input_clone = input_path.clone();
-            let runner = self.runner.clone();
-            let cancellation = context.cancellation.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                inspect_single_image(&input_clone, runner.as_deref(), &cancellation)
-            })
-            .await;
-
-            let file_name = input_path
-                .file_name()
-                .map(|f| f.to_string_lossy().to_string())
-                .unwrap_or_else(|| input_path.display().to_string());
-
-            let completed_items = (idx + 1) as u64;
-            let fraction = (completed_items as f64 / total_items as f64).clamp(0.0, 1.0);
-
-            match res {
-                Ok(Ok((w, h, fmt))) => {
+        let runner = self.runner.clone();
+        let mut errors: Vec<_> = context
+            .run_batch(
+                &request.inputs,
+                move |input, cancellation| {
+                    inspect_single_image(input, runner.as_deref(), cancellation)
+                },
+                |index, completed, result| {
+                    let input = &request.inputs[index];
+                    let name = input
+                        .file_name()
+                        .unwrap_or(input.as_os_str())
+                        .to_string_lossy();
+                    let description = match result {
+                        Ok((w, h, fmt)) => format!("{name}: {w}x{h} {fmt:?}"),
+                        Err(_) => format!("{name}: inspection failed"),
+                    };
                     context.send_progress(JobProgress {
-                        completed_items,
-                        total_items,
-                        fraction,
-                        current_item: Some(format!("{file_name}: {w}x{h} {fmt:?}")),
+                        completed_items: completed as u64,
+                        total_items: request.inputs.len() as u64,
+                        fraction: completed as f64 / request.inputs.len() as f64,
+                        current_item: Some(description),
                     });
-                }
-                Ok(Err(err)) => {
-                    errors.push(err);
-                    context.send_progress(JobProgress {
-                        completed_items,
-                        total_items,
-                        fraction,
-                        current_item: Some(format!("{file_name}: inspection failed")),
-                    });
-                }
-                Err(join_err) => {
-                    errors.push(JobError::EngineFailed {
-                        message: format!("inspect task panicked: {join_err}"),
-                    });
-                }
-            }
-        }
+                    true
+                },
+            )
+            .await
+            .into_iter()
+            .filter_map(Result::err)
+            .collect();
 
         let duration_ms = started_at.elapsed().as_millis() as u64;
         let status = if context.is_cancelled() {
+            if errors.is_empty() {
+                errors.push(JobError::Cancelled);
+            }
             JobStatus::Cancelled
         } else if errors.len() == request.inputs.len() && !request.inputs.is_empty() {
             JobStatus::Failed
@@ -307,77 +280,43 @@ impl Backend for ImageBackend {
         let mut outputs = Vec::new();
         let mut errors = Vec::new();
 
-        for (idx, input_path) in request.inputs.iter().enumerate() {
-            if context.is_cancelled() {
-                return JobResult {
-                    id: request.id,
-                    status: JobStatus::Cancelled,
-                    outputs,
-                    errors: if errors.is_empty() {
-                        vec![JobError::Cancelled]
-                    } else {
-                        errors
-                    },
-                    duration_ms: started_at.elapsed().as_millis() as u64,
-                    size_delta: None,
-                };
-            }
-
-            let input_clone = input_path.clone();
-            let output_spec_clone = request.output.clone();
-            let options_clone = request.options.clone();
-            let operation = request.operation;
-            let runner_clone = self.runner.clone();
-            let cancellation = context.cancellation.clone();
-
-            // Run blocking CPU image operations safely on the threadpool
-            let res = tokio::task::spawn_blocking(move || {
-                process_single_image(
-                    &input_clone,
-                    operation,
-                    &options_clone,
-                    &output_spec_clone,
-                    runner_clone.as_deref(),
-                    &cancellation,
-                )
-            })
+        let runner = self.runner.clone();
+        let output = request.output.clone();
+        let options = request.options;
+        let operation = request.operation;
+        let results = context
+            .run_batch(
+                &request.inputs,
+                move |input, cancellation| {
+                    process_single_image(
+                        input,
+                        operation,
+                        &options,
+                        &output,
+                        runner.as_deref(),
+                        cancellation,
+                    )
+                },
+                |index, completed, result| {
+                    context.report_batch_progress(&request.inputs, index, completed);
+                    !(matches!(result, Err(JobError::OutputCollision { .. }))
+                        && request.output.collision == CollisionPolicy::Fail)
+                },
+            )
             .await;
-
-            match res {
-                Ok(Ok(published_path)) => {
-                    outputs.push(published_path);
-                }
-                Ok(Err(job_err)) => {
-                    let should_abort = matches!(&job_err, JobError::OutputCollision { .. })
-                        && request.output.collision == CollisionPolicy::Fail;
-                    errors.push(job_err);
-                    if should_abort {
-                        break;
-                    }
-                }
-                Err(join_err) => {
-                    errors.push(JobError::EngineFailed {
-                        message: format!("blocking task panicked: {join_err}"),
-                    });
-                }
+        for result in results {
+            match result {
+                Ok(path) => outputs.push(path),
+                Err(error) => errors.push(error),
             }
-
-            let completed_items = (idx + 1) as u64;
-            let fraction = (completed_items as f64 / total_items as f64).clamp(0.0, 1.0);
-            let item_name = input_path
-                .file_name()
-                .map(|f| f.to_string_lossy().to_string());
-            context.send_progress(JobProgress {
-                completed_items,
-                total_items,
-                fraction,
-                current_item: item_name,
-            });
         }
 
         let duration_ms = started_at.elapsed().as_millis() as u64;
 
         let status = if context.is_cancelled() {
+            if errors.is_empty() {
+                errors.push(JobError::Cancelled);
+            }
             JobStatus::Cancelled
         } else if request.output.collision == CollisionPolicy::Skip {
             let has_hard_errors = errors
@@ -393,16 +332,17 @@ impl Backend for ImageBackend {
         } else {
             JobStatus::Completed
         };
-        let in_bytes: u64 = request
-            .inputs
-            .iter()
-            .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
-            .sum();
-        let out_bytes: u64 = outputs
-            .iter()
-            .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
-            .sum();
-        let size_delta = Some(out_bytes as i64 - in_bytes as i64);
+        let size_delta = if status == JobStatus::Cancelled {
+            None
+        } else {
+            let sum_bytes = |paths: &[PathBuf]| {
+                paths
+                    .iter()
+                    .filter_map(|path| fs::metadata(path).ok().map(|info| info.len()))
+                    .sum::<u64>() as i64
+            };
+            Some(sum_bytes(&outputs) - sum_bytes(&request.inputs))
+        };
 
         JobResult {
             id: request.id,
@@ -550,7 +490,14 @@ fn edit_image_metadata(
         runner,
         cancellation,
     };
-    tx.commit(&validator).map_err(JobError::from)
+    tx.commit_cancellable(&validator, cancellation)
+        .map_err(JobError::from)
+}
+
+fn heif_recompression_quality(quality: u8) -> u8 {
+    // HEVC/AV1 camera images already use efficient quantization. On libheif's
+    // scale Light/Balanced/Strong use 60/53/43 instead of JPEG's 90/80/65.
+    (u16::from(quality) * 2 / 3).max(1) as u8
 }
 
 fn process_single_image(
@@ -602,12 +549,8 @@ fn process_single_image(
             let input_fmt = detect_input_target(input)?;
             let ext = image_target_extension(input_fmt);
             let q = match opts.mode {
-                // HEIC/AVIF are already efficient: a lossless re-encode stores
-                // the photo's artifacts losslessly (measured 9x larger), and
-                // re-encoding at moderate quality still came out larger than
-                // camera originals. Only strong lossy settings can shrink them;
-                // skip before spending seconds on a doomed HEVC/AV1 encode.
-                CompressionMode::Lossless | CompressionMode::Lossy { quality: 70.. }
+                // Losslessly storing an already lossy HEIF image won't shrink it.
+                CompressionMode::Lossless
                     if matches!(
                         input_fmt,
                         ImageTarget::Heic | ImageTarget::Raster(ImageFormat::Avif)
@@ -624,18 +567,12 @@ fn process_single_image(
                             message: format!("quality must be 1-100, got {quality}"),
                         });
                     }
-                    // PNG, BMP and TIFF have no quality dial; they are
-                    // optimized losslessly so pixels never change.
-                    if matches!(
-                        input_fmt,
-                        ImageTarget::Heic
-                            | ImageTarget::Raster(
-                                ImageFormat::Jpeg | ImageFormat::Avif | ImageFormat::WebP
-                            )
-                    ) {
-                        Some(quality)
-                    } else {
-                        None
+                    match input_fmt {
+                        ImageTarget::Heic | ImageTarget::Raster(ImageFormat::Avif) => {
+                            Some(heif_recompression_quality(quality))
+                        }
+                        ImageTarget::Raster(ImageFormat::Jpeg | ImageFormat::WebP) => Some(quality),
+                        _ => None,
                     }
                 }
             };
@@ -729,9 +666,20 @@ fn process_single_image(
         fs::write(tx.staging_path(), optimized).map_err(|e| JobError::EngineFailed {
             message: format!("failed to write staged file: {e}"),
         })?;
+    } else if target_format == ImageTarget::Raster(ImageFormat::Tiff)
+        && operation == OperationId::Compress
+    {
+        recompress_tiff(input, tx.staging_path(), cancellation)?;
     } else {
-        // Load image under decoded-pixel defense
-        let img = load_image_with_limits(input, runner, cancellation)?;
+        let (img, jpeg_metadata) = if target_format == ImageTarget::Raster(ImageFormat::Jpeg)
+            && operation == OperationId::Compress
+        {
+            let source = BufReader::new(fs::File::open(input).map_err(EngineError::Io)?);
+            let (img, metadata) = decode_jpeg_with_metadata(source)?;
+            (img, Some(metadata))
+        } else {
+            (load_image_with_limits(input, runner, cancellation)?, None)
+        };
         check_cancelled(cancellation)?;
 
         // Execute operation transform
@@ -780,6 +728,7 @@ fn process_single_image(
                         fmt,
                         quality,
                         strip_metadata,
+                        jpeg_metadata,
                         tx.staging_path(),
                     )?;
                 }
@@ -816,12 +765,15 @@ fn process_single_image(
     };
     check_cancelled(cancellation)?;
     let published_path = if operation == OperationId::Compress {
-        tx.commit(&crate::output::ShrinkValidator {
-            inner: &validator,
-            source: input,
-        })
+        tx.commit_cancellable(
+            &crate::output::ShrinkValidator {
+                inner: &validator,
+                source: input,
+            },
+            cancellation,
+        )
     } else {
-        tx.commit(&validator)
+        tx.commit_cancellable(&validator, cancellation)
     }
     .map_err(JobError::from)?;
     Ok(published_path)
@@ -1469,21 +1421,10 @@ pub(crate) fn image_limits() -> Limits {
     limits
 }
 
-fn decode_oriented<R: std::io::BufRead + std::io::Seek>(
-    mut reader: ImageReader<R>,
+fn decode_oriented<R: std::io::BufRead + Seek + 'static>(
+    reader: ImageReader<R>,
 ) -> Result<DynamicImage, JobError> {
-    reader.limits(image_limits());
-    let mut decoder = reader
-        .into_decoder()
-        .map_err(|error| JobError::EngineFailed {
-            message: format!("image decoder: {error}"),
-        })?;
-    let (width, height) = decoder.dimensions();
-    checked_image_bytes(
-        width,
-        height,
-        u64::from(decoder.color_type().bytes_per_pixel()).max(4),
-    )?;
+    let mut decoder = checked_decoder(reader)?;
     let orientation = decoder
         .orientation()
         .map_err(|error| JobError::EngineFailed {
@@ -1494,6 +1435,29 @@ fn decode_oriented<R: std::io::BufRead + std::io::Seek>(
     })?;
     img.apply_orientation(orientation);
     Ok(img)
+}
+
+fn checked_decoder<R: std::io::BufRead + Seek + 'static>(
+    mut reader: ImageReader<R>,
+) -> Result<impl ImageDecoder + use<R>, JobError> {
+    reader.limits(image_limits());
+    let decoder = reader
+        .into_decoder()
+        .map_err(|error| JobError::EngineFailed {
+            message: format!("image decoder: {error}"),
+        })?;
+    check_decoder_dimensions(&decoder)?;
+    Ok(decoder)
+}
+
+fn check_decoder_dimensions(decoder: &impl ImageDecoder) -> Result<(), JobError> {
+    let (width, height) = decoder.dimensions();
+    checked_image_bytes(
+        width,
+        height,
+        u64::from(decoder.color_type().bytes_per_pixel()).max(4),
+    )?;
+    Ok(())
 }
 
 fn load_svg_image(path: &Path) -> Result<DynamicImage, JobError> {
@@ -1533,7 +1497,7 @@ fn load_svg_image(path: &Path) -> Result<DynamicImage, JobError> {
         &mut pixmap.as_mut(),
     );
     // tiny-skia stores premultiplied RGBA; image-rs expects straight alpha.
-    for pixel in pixmap.data_mut().chunks_exact_mut(4) {
+    for pixel in pixmap.data_mut().as_chunks_mut::<4>().0 {
         let alpha = u32::from(pixel[3]);
         for channel in &mut pixel[..3] {
             *channel = (u32::from(*channel) * 255 + alpha / 2)
@@ -1738,11 +1702,252 @@ fn apply_rotate(img: &DynamicImage, opts: &RotateOptions) -> DynamicImage {
 // Image Encoding & Staging Output
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+pub(crate) struct JpegMetadata {
+    icc: Option<Vec<u8>>,
+    exif: Option<Vec<u8>>,
+}
+
+pub(crate) fn decode_jpeg_with_metadata<R: std::io::BufRead + Seek>(
+    source: R,
+) -> Result<(DynamicImage, JpegMetadata), JobError> {
+    use image::metadata::Orientation;
+
+    let mut decoder = image::codecs::jpeg::JpegDecoder::new(source).map_err(jpeg_error)?;
+    decoder.set_limits(image_limits()).map_err(jpeg_error)?;
+    check_decoder_dimensions(&decoder)?;
+    let icc = decoder.icc_profile().map_err(jpeg_error)?;
+    let mut exif = decoder.exif_metadata().map_err(jpeg_error)?;
+    let mut orientation = Orientation::NoTransforms;
+    if let Some(exif) = &mut exif {
+        orientation = Orientation::remove_from_exif_chunk(exif).unwrap_or(orientation);
+        drop_exif_thumbnail(exif);
+    }
+    let mut img = DynamicImage::from_decoder(decoder).map_err(jpeg_error)?;
+    img.apply_orientation(orientation);
+    Ok((img, JpegMetadata { icc, exif }))
+}
+
+fn drop_exif_thumbnail(exif: &mut Vec<u8>) {
+    // IFD0's next-IFD link points to the thumbnail. Edit the bounded APP1
+    // payload in place: reserializing EXIF can invalidate opaque MakerNotes,
+    // and little_exif allocates against untrusted length fields when decoding.
+    fn detach(exif: &mut Vec<u8>) -> Option<()> {
+        let little_endian = match exif.get(..4)? {
+            b"II\x2a\x00" => true,
+            b"MM\x00\x2a" => false,
+            _ => return None,
+        };
+        let short = |bytes: &[u8]| {
+            let array = [bytes[0], bytes[1]];
+            if little_endian {
+                u16::from_le_bytes(array)
+            } else {
+                u16::from_be_bytes(array)
+            }
+        };
+        let long = |bytes: &[u8]| {
+            let array = [bytes[0], bytes[1], bytes[2], bytes[3]];
+            if little_endian {
+                u32::from_le_bytes(array)
+            } else {
+                u32::from_be_bytes(array)
+            }
+        };
+        let entries = |data: &[u8], offset: usize| {
+            let count = short(data.get(offset..)?.get(..2)?) as usize;
+            let start = offset + 2;
+            data.get(start..start + 12 * count)?;
+            Some(start..start + 12 * count)
+        };
+        let next = entries(exif, long(exif.get(4..8)?) as usize)?.end;
+        let link = exif.get_mut(next..)?.get_mut(..4)?;
+        let thumbnail = long(link) as usize;
+        link.fill(0);
+        if thumbnail < next + 4 {
+            return None;
+        }
+        let ifd = entries(exif, thumbnail)?;
+        let (mut offset, mut length) = (None, None);
+        for tag in exif[ifd.clone()].as_chunks::<12>().0 {
+            if short(&tag[2..4]) == 4 && long(&tag[4..8]) == 1 {
+                match short(tag) {
+                    0x0201 => offset = Some(long(&tag[8..12]) as usize),
+                    0x0202 => length = Some(long(&tag[8..12]) as usize),
+                    _ => {}
+                }
+            }
+        }
+        // Remove the JPEG thumbnail bytes too, not just their reference.
+        let start = offset?;
+        let len = length?;
+        if start >= ifd.end + 4 && exif.get(start..)?.get(..len)?.starts_with(b"\xff\xd8") {
+            if start + len == exif.len() {
+                exif.truncate(start);
+            } else {
+                exif[start..start + len].fill(0);
+            }
+        }
+        Some(())
+    }
+    detach(exif);
+}
+
+fn jpeg_error(error: impl std::fmt::Display) -> JobError {
+    JobError::EngineFailed {
+        message: format!("JPEG processing failed: {error}"),
+    }
+}
+
+pub(crate) fn encode_jpeg(
+    writer: impl Write,
+    img: &DynamicImage,
+    quality: u8,
+    metadata: JpegMetadata,
+) -> Result<(), JobError> {
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(writer, quality);
+    if let Some(icc) = metadata.icc {
+        encoder.set_icc_profile(icc).map_err(jpeg_error)?;
+    }
+    if let Some(exif) = metadata.exif {
+        encoder.set_exif_metadata(exif).map_err(jpeg_error)?;
+    }
+    match img.color() {
+        image::ColorType::L8 | image::ColorType::Rgb8 => encoder
+            .encode(
+                img.as_bytes(),
+                img.width(),
+                img.height(),
+                img.color().into(),
+            )
+            .map_err(jpeg_error),
+        _ => img.write_with_encoder(encoder).map_err(jpeg_error),
+    }
+}
+
+fn recompress_tiff(
+    input: &Path,
+    staging: &Path,
+    cancellation: &CancellationToken,
+) -> Result<(), JobError> {
+    use tiff::encoder::{Compression, DeflateLevel, Predictor, TiffEncoder, colortype::*};
+    use tiff::tags::{ExtraSamples, Tag};
+
+    let tiff_error = |error: tiff::TiffError| JobError::EngineFailed {
+        message: format!("TIFF recompression: {error}"),
+    };
+    let mut reader = BufReader::new(fs::File::open(input).map_err(EngineError::Io)?);
+    let (orientation, icc, alpha) = {
+        let mut decoder = tiff::decoder::Decoder::new(&mut reader).map_err(tiff_error)?;
+        let extra = decoder
+            .find_tag_unsigned_vec::<u16>(Tag::ExtraSamples)
+            .map_err(tiff_error)?
+            .unwrap_or_default();
+        let alpha = match extra.as_slice() {
+            [sample] => ExtraSamples::from_u16(*sample)
+                .filter(|sample| *sample != ExtraSamples::Unspecified),
+            _ => None,
+        };
+        if decoder.more_images()
+            || matches!(
+                decoder.colortype().map_err(tiff_error)?,
+                tiff::ColorType::CMYK(_) | tiff::ColorType::CMYKA(_)
+            )
+            || (!extra.is_empty() && alpha.is_none())
+        {
+            return Err(JobError::UnsupportedOperation {
+                operation: OperationId::Compress,
+                path: input.to_path_buf(),
+            });
+        }
+        (
+            decoder
+                .find_tag_unsigned::<u16>(Tag::Orientation)
+                .map_err(tiff_error)?,
+            decoder.get_tag_u8_vec(Tag::IccProfile).ok(),
+            alpha,
+        )
+    };
+    reader.rewind().map_err(EngineError::Io)?;
+    let decoder = checked_decoder(ImageReader::with_format(reader, ImageFormat::Tiff))?;
+    let img = DynamicImage::from_decoder(decoder).map_err(|error| JobError::EngineFailed {
+        message: format!("TIFF decode: {error}"),
+    })?;
+    check_cancelled(cancellation)?;
+
+    let mut writer = BufWriter::new(fs::File::create(staging).map_err(EngineError::Io)?);
+    let predictor = if matches!(
+        img,
+        DynamicImage::ImageRgb32F(_)
+            | DynamicImage::ImageRgba32F(_)
+            | DynamicImage::ImageLumaA8(_)
+            | DynamicImage::ImageLumaA16(_)
+    ) {
+        Predictor::None
+    } else {
+        Predictor::Horizontal
+    };
+    let mut encoder = TiffEncoder::new(&mut writer)
+        .map_err(tiff_error)?
+        .with_compression(Compression::Deflate(DeflateLevel::Balanced))
+        .with_predictor(predictor);
+    macro_rules! encode {
+        ($color:ty, $pixels:expr, $gray_alpha:expr) => {{
+            let mut image = encoder
+                .new_image::<$color>($pixels.width(), $pixels.height())
+                .map_err(tiff_error)?;
+            if $gray_alpha {
+                image
+                    .extra_samples(&[alpha.unwrap_or(ExtraSamples::UnassociatedAlpha)])
+                    .map_err(tiff_error)?;
+            }
+            let directory = image.encoder();
+            if let Some(orientation) = orientation {
+                directory
+                    .write_tag(Tag::Orientation, orientation)
+                    .map_err(tiff_error)?;
+            }
+            if let Some(profile) = &icc {
+                directory
+                    .write_tag(Tag::IccProfile, profile.as_slice())
+                    .map_err(tiff_error)?;
+            }
+            if !$gray_alpha && let Some(alpha) = alpha {
+                directory
+                    .write_tag(Tag::ExtraSamples, std::slice::from_ref(&alpha.to_u16()))
+                    .map_err(tiff_error)?;
+            }
+            image.write_data($pixels.as_raw()).map_err(tiff_error)?;
+        }};
+    }
+    match img {
+        DynamicImage::ImageLuma8(pixels) => encode!(Gray8, pixels, false),
+        DynamicImage::ImageLuma16(pixels) => encode!(Gray16, pixels, false),
+        DynamicImage::ImageLumaA8(pixels) => encode!(Gray8, pixels, true),
+        DynamicImage::ImageLumaA16(pixels) => encode!(Gray16, pixels, true),
+        DynamicImage::ImageRgb8(pixels) => encode!(RGB8, pixels, false),
+        DynamicImage::ImageRgb16(pixels) => encode!(RGB16, pixels, false),
+        DynamicImage::ImageRgb32F(pixels) => encode!(RGB32Float, pixels, false),
+        DynamicImage::ImageRgba8(pixels) => encode!(RGBA8, pixels, false),
+        DynamicImage::ImageRgba16(pixels) => encode!(RGBA16, pixels, false),
+        DynamicImage::ImageRgba32F(pixels) => encode!(RGBA32Float, pixels, false),
+        _ => {
+            return Err(JobError::UnsupportedOperation {
+                operation: OperationId::Compress,
+                path: input.to_path_buf(),
+            });
+        }
+    }
+    writer.flush().map_err(EngineError::Io)?;
+    Ok(())
+}
+
 fn write_image_to_staging(
     img: &DynamicImage,
     target_format: ImageFormat,
     quality: Option<u8>,
     strip_metadata: bool,
+    jpeg_metadata: Option<JpegMetadata>,
     staging_path: &Path,
 ) -> Result<(), JobError> {
     match target_format {
@@ -1759,21 +1964,27 @@ fn write_image_to_staging(
             })?;
         }
         ImageFormat::Jpeg => {
-            let q = quality.unwrap_or(80).clamp(1, 100);
-            let file = fs::File::create(staging_path).map_err(|e| JobError::EngineFailed {
-                message: format!("failed to create staging file: {e}"),
-            })?;
+            let file = fs::File::create(staging_path).map_err(EngineError::Io)?;
             let mut writer = BufWriter::new(file);
-            let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, q);
-            let rgb_img = DynamicImage::ImageRgb8(img.to_rgb8());
-            rgb_img
-                .write_with_encoder(encoder)
-                .map_err(|e| JobError::EngineFailed {
-                    message: format!("JPEG encoding failed: {e}"),
-                })?;
-            writer.flush().map_err(|e| JobError::EngineFailed {
-                message: format!("failed to flush JPEG staging file: {e}"),
-            })?;
+            if let Some(metadata) = jpeg_metadata {
+                encode_jpeg(&mut writer, img, quality.unwrap_or(80), metadata)?;
+            } else if img.as_rgb8().is_some() {
+                encode_jpeg(
+                    &mut writer,
+                    img,
+                    quality.unwrap_or(80),
+                    JpegMetadata::default(),
+                )?;
+            } else {
+                // Non-compression operations have historically encoded RGB JPEGs.
+                encode_jpeg(
+                    &mut writer,
+                    &img.to_rgb8().into(),
+                    quality.unwrap_or(80),
+                    JpegMetadata::default(),
+                )?;
+            }
+            writer.flush().map_err(EngineError::Io)?;
         }
         ImageFormat::WebP => {
             let rgba = img.to_rgba8();
@@ -2070,8 +2281,11 @@ impl OutputValidator for ImageValidator<'_> {
             )?;
             check_cancelled(self.cancellation)
         };
-        validate().map_err(|error| EngineError::ValidationFailed {
-            message: format!("{error:?}"),
+        validate().map_err(|error| match error {
+            JobError::Cancelled => EngineError::ProcessCancelled,
+            error => EngineError::ValidationFailed {
+                message: format!("{error:?}"),
+            },
         })
     }
 }
@@ -2113,6 +2327,47 @@ mod tests {
         dyn_img.write_to(&mut writer, format).unwrap();
         writer.flush().unwrap();
         path
+    }
+
+    fn create_metadata_jpeg(path: &Path) -> (Vec<u8>, Vec<u8>) {
+        use little_exif::{exif_tag::ExifTag, ifd::ExifTagGroup, metadata::Metadata};
+        let image = RgbImage::from_fn(192, 128, |x, y| {
+            let seed = (x + 192 * y).wrapping_mul(0x9e3779b9);
+            image::Rgb([(seed >> 9) as u8, (seed >> 17) as u8, (seed >> 24) as u8])
+        });
+        let mut thumbnail = Vec::new();
+        encode_jpeg(
+            &mut thumbnail,
+            &RgbImage::from_pixel(8, 8, image::Rgb([180, 99, 23])).into(),
+            85,
+            JpegMetadata::default(),
+        )
+        .unwrap();
+        let mut metadata = Metadata::new();
+        metadata.set_tag(ExifTag::Make("Test Camera".to_owned()));
+        metadata.set_tag(ExifTag::DateTimeOriginal("2025:02:03 04:05:06".to_owned()));
+        metadata.set_tag(ExifTag::Orientation(vec![6]));
+        metadata.set_tag(ExifTag::GPSLatitudeRef("N".to_owned()));
+        let ifd = metadata.get_ifd_mut(ExifTagGroup::GENERIC, 1);
+        ifd.set_tag(ExifTag::ThumbnailLength(vec![thumbnail.len() as u32]));
+        ifd.set_tag(ExifTag::ThumbnailOffset(Vec::new(), thumbnail.clone()));
+        let exif = metadata.encode().unwrap();
+        assert!(
+            exif.windows(thumbnail.len())
+                .any(|bytes| bytes == thumbnail)
+        );
+        let icc = b"test RGB ICC profile payload".to_vec();
+        encode_jpeg(
+            fs::File::create(path).unwrap(),
+            &image.into(),
+            98,
+            JpegMetadata {
+                icc: Some(icc.clone()),
+                exif: Some(exif),
+            },
+        )
+        .unwrap();
+        (icc, thumbnail)
     }
 
     #[tokio::test]
@@ -2499,8 +2754,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_compress_lossy_jpeg() {
+        use little_exif::{exif_tag::ExifTag, metadata::Metadata};
         let temp = tempdir().unwrap();
-        let input = create_test_image(temp.path(), "compress.jpg", ImageFormat::Jpeg, 16, 16);
+        let input = temp.path().join("compress.jpg");
+        let (icc, thumbnail) = create_metadata_jpeg(&input);
+        let original = fs::read(&input).unwrap();
+        let source_hash = blake3::hash(&original);
         let out_dir = temp.path().join("out_compress_jpg");
         fs::create_dir_all(&out_dir).unwrap();
 
@@ -2522,9 +2781,106 @@ mod tests {
         let (ctx, _rx) = make_test_context();
         let result = backend.execute(req, ctx).await;
 
-        assert_eq!(result.status, JobStatus::Completed);
+        assert_eq!(result.status, JobStatus::Completed, "{:?}", result.errors);
         let out_file = &result.outputs[0];
-        assert!(out_file.exists());
+        assert!(fs::metadata(out_file).unwrap().len() < original.len() as u64);
+        let mut decoder = ImageReader::open(out_file).unwrap().into_decoder().unwrap();
+        assert_eq!(decoder.dimensions(), (128, 192));
+        assert_eq!(decoder.icc_profile().unwrap(), Some(icc));
+        let exif = decoder.exif_metadata().unwrap().unwrap();
+        assert!(
+            !exif
+                .windows(thumbnail.len())
+                .any(|bytes| bytes == thumbnail)
+        );
+        let metadata =
+            Metadata::new_from_vec(&exif, little_exif::filetype::FileExtension::TIFF).unwrap();
+        for tag in [
+            ExifTag::Orientation(vec![1]),
+            ExifTag::DateTimeOriginal("2025:02:03 04:05:06".to_owned()),
+            ExifTag::Make("Test Camera".to_owned()),
+            ExifTag::GPSLatitudeRef("N".to_owned()),
+        ] {
+            assert_eq!(metadata.get_tag(&tag).next(), Some(&tag));
+        }
+        assert_eq!(metadata.get_max_generic_ifd_number(), 0);
+        assert_eq!(blake3::hash(&fs::read(input).unwrap()), source_hash);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ENTROPY_IMAGE_TEST_BUNDLE pointing to a verified bundle with jpegtran"]
+    async fn test_remove_metadata_jpeg_strips_exif_and_icc() {
+        let root = std::env::var_os("ENTROPY_IMAGE_TEST_BUNDLE").unwrap();
+        let bundle = EngineBundle::from_install_root(root).unwrap();
+        let backend = ImageBackend::with_bundle(Arc::new(bundle));
+        let temp = tempdir().unwrap();
+        let input = temp.path().join("original.jpg");
+        create_metadata_jpeg(&input);
+        let source_hash = blake3::hash(&fs::read(&input).unwrap());
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::RemoveMetadata,
+            inputs: vec![input.clone()],
+            output: OutputSpec {
+                location: OutputLocation::SameDirectory,
+                collision: CollisionPolicy::Fail,
+                naming: OutputNaming {
+                    suffix: "_stripped".into(),
+                    ..OutputNaming::default()
+                },
+            },
+            options: OperationOptions::RemoveMetadata,
+        };
+        let result = backend.execute(req, make_test_context().0).await;
+        assert_eq!(result.status, JobStatus::Completed, "{:?}", result.errors);
+        let mut decoder = ImageReader::open(&result.outputs[0])
+            .unwrap()
+            .into_decoder()
+            .unwrap();
+        assert_eq!(decoder.dimensions(), (128, 192));
+        assert!(decoder.exif_metadata().unwrap().is_none());
+        assert!(decoder.icc_profile().unwrap().is_none());
+        assert_eq!(blake3::hash(&fs::read(input).unwrap()), source_hash);
+    }
+
+    #[test]
+    fn test_compress_tiff_preserves_16_bit_pixels_and_source() {
+        let temp = tempdir().unwrap();
+        let input = temp.path().join("large.tiff");
+        let pixels: image::ImageBuffer<image::Luma<u16>, Vec<u16>> =
+            image::ImageBuffer::from_fn(192, 128, |x, y| image::Luma([(100 * x + 7 * y) as u16]));
+        pixels.save(&input).unwrap();
+        let source = fs::read(&input).unwrap();
+        let output = process_single_image(
+            &input,
+            OperationId::Compress,
+            &OperationOptions::Compress(CompressOptions {
+                mode: CompressionMode::Lossless,
+            }),
+            &OutputSpec {
+                location: OutputLocation::SameDirectory,
+                collision: CollisionPolicy::Fail,
+                naming: OutputNaming {
+                    suffix: "_compressed".into(),
+                    ..OutputNaming::default()
+                },
+            },
+            None,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert!(fs::metadata(&output).unwrap().len() < source.len() as u64);
+        assert_eq!(image::open(output).unwrap().into_luma16(), pixels);
+        assert_eq!(
+            blake3::hash(&fs::read(input).unwrap()),
+            blake3::hash(&source)
+        );
+    }
+
+    #[test]
+    fn test_heif_compression_presets_use_codec_quality_scale() {
+        assert_eq!([90, 80, 65].map(heif_recompression_quality), [60, 53, 43]);
+        assert_eq!(heif_recompression_quality(1), 1);
     }
 
     #[tokio::test]
@@ -2732,6 +3088,46 @@ mod tests {
         assert_eq!(result.errors.len(), 1);
         assert!(matches!(result.errors[0], JobError::OutputCollision { .. }));
         assert_eq!(fs::read(&existing).unwrap(), b"pre-existing content");
+    }
+
+    #[tokio::test]
+    async fn test_batch_reports_outputs_in_input_order_and_monotonic_progress() {
+        let temp = tempdir().unwrap();
+        let out_dir = temp.path().join("out");
+        fs::create_dir(&out_dir).unwrap();
+        let inputs = vec![
+            create_test_image(temp.path(), "z.png", ImageFormat::Png, 512, 512),
+            create_test_image(temp.path(), "a.png", ImageFormat::Png, 12, 12),
+            create_test_image(temp.path(), "m.png", ImageFormat::Png, 32, 24),
+        ];
+        let req = JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Convert,
+            inputs,
+            output: OutputSpec {
+                location: OutputLocation::Directory(out_dir.clone()),
+                collision: CollisionPolicy::Fail,
+                naming: OutputNaming {
+                    use_new_extension: true,
+                    ..OutputNaming::default()
+                },
+            },
+            options: OperationOptions::Convert(ConvertOptions {
+                format: ConvertFormat::Jpeg,
+                quality: None,
+            }),
+        };
+        let (ctx, mut progress) = make_test_context();
+        let result = ImageBackend::new().execute(req, ctx).await;
+        assert_eq!(result.status, JobStatus::Completed, "{:?}", result.errors);
+        assert_eq!(
+            result.outputs,
+            ["z.jpg", "a.jpg", "m.jpg"].map(|name| out_dir.join(name))
+        );
+        let counts = std::iter::from_fn(|| progress.try_recv().ok())
+            .map(|update| update.completed_items)
+            .collect::<Vec<_>>();
+        assert_eq!(counts, [0, 1, 2, 3]);
     }
 
     #[tokio::test]
