@@ -10,7 +10,7 @@
 //!   - Inspect (extracting page counts, dimensions, encryption status, and metadata)
 //! - Lossless and lossy compression:
 //!   - Lossless compression via bundled `qpdf` through `ProcessRunner` (with `lopdf` fallback)
-//!   - Lossy compression via bundled `Ghostscript` through `ProcessRunner`
+//!   - Lossy compression via the isolated image optimizer or bundled Ghostscript
 //! - Conversion:
 //!   - Images to PDF (pure Rust via `image` and `lopdf` XObjects)
 //!   - PDF to images (PDF render via bundled `Ghostscript` through `ProcessRunner`)
@@ -47,6 +47,7 @@ use entropy_core::jobs::{
 use crate::EngineError;
 use crate::bundle::EngineKind;
 use crate::output::{OutputTransaction, OutputValidator};
+use crate::pdf_compress::{self, LossyRoute, Structure};
 use crate::process::{ProcessRunner, ProcessSpec};
 use crate::scheduler::{Backend, JobContext};
 
@@ -319,7 +320,11 @@ fn format_to_extension(fmt: ConvertFormat) -> &'static str {
 /// Fails with `JobError::EngineFailed` indicating password required for encrypted inputs,
 /// or `JobError::InvalidRequest` for malformed/corrupted PDFs.
 pub fn parse_pdf_bounded(path: &Path, password: Option<&str>) -> Result<Document, JobError> {
-    open_pdf_isolated(path, password).map_err(|error| match error {
+    open_pdf_isolated(path, password).map_err(|error| pdf_open_job_error(path, error))
+}
+
+fn pdf_open_job_error(path: &Path, error: PdfOpenError) -> JobError {
+    match error {
         PdfOpenError::PasswordRequired => JobError::EngineFailed {
             message: format!("password required: encrypted document: {}", path.display()),
         },
@@ -330,7 +335,7 @@ pub fn parse_pdf_bounded(path: &Path, password: Option<&str>) -> Result<Document
             ),
         },
         PdfOpenError::Failed(error) => error,
-    })
+    }
 }
 
 /// Typed outcome of opening a PDF through the isolated parser worker.
@@ -347,6 +352,73 @@ pub(crate) enum PdfOpenError {
 /// Worker exit codes. Anything else non-zero is a generic failure.
 const PDF_WORKER_EXIT_PASSWORD_REQUIRED: i32 = 2;
 const PDF_WORKER_EXIT_INCORRECT_PASSWORD: i32 = 3;
+const PDF_WORKER_EXIT_SIGNED: i32 = 4;
+
+enum PdfWorkerAction {
+    Normalize,
+    CompressionProbe { lossy: bool },
+    Preserve(u8),
+    VerifyPreserved(blake3::Hash),
+}
+
+impl PdfWorkerAction {
+    fn configure(self, cmd: &mut std::process::Command) {
+        match self {
+            Self::Normalize => {}
+            Self::CompressionProbe { lossy } => {
+                cmd.env(
+                    "ENTROPY_PDF_COMPRESSION_PROBE",
+                    if lossy { "lossy" } else { "lossless" },
+                );
+            }
+            Self::Preserve(quality) => {
+                cmd.env("ENTROPY_PDF_COMPRESSION_QUALITY", quality.to_string());
+            }
+            Self::VerifyPreserved(expected) => {
+                cmd.env("ENTROPY_PDF_EXPECTED_STRUCTURE", expected.to_hex().as_str());
+            }
+        }
+    }
+}
+
+struct CompressionProbe {
+    pages: usize,
+    structure: Option<blake3::Hash>,
+}
+
+fn compression_probe(
+    path: &Path,
+    lossy: bool,
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> Result<CompressionProbe, JobError> {
+    let temp = tempfile::tempdir().map_err(|error| JobError::EngineFailed {
+        message: format!("failed to create PDF preflight directory: {error}"),
+    })?;
+    let report = temp.path().join("compression-probe");
+    invoke_pdf_worker(
+        path,
+        None,
+        Some(&report),
+        PdfWorkerAction::CompressionProbe { lossy },
+        Some(cancellation),
+    )
+    .map_err(|error| pdf_open_job_error(path, error))?;
+    let read = || -> Option<CompressionProbe> {
+        let mut text = String::new();
+        File::open(&report)
+            .ok()?
+            .take(100)
+            .read_to_string(&mut text)
+            .ok()?;
+        let mut fields = text.split_whitespace();
+        let pages = fields.next()?.parse().ok()?;
+        let structure = fields.next().map(blake3::Hash::from_hex).transpose().ok()?;
+        Some(CompressionProbe { pages, structure })
+    };
+    read().ok_or_else(|| JobError::EngineFailed {
+        message: "failed to read PDF compression preflight result".into(),
+    })
+}
 
 /// Parse a PDF in the resource-limited worker subprocess and reopen its
 /// normalized output, classifying password outcomes by worker exit code.
@@ -354,6 +426,37 @@ pub(crate) fn open_pdf_isolated(
     path: &Path,
     password: Option<&str>,
 ) -> Result<Document, PdfOpenError> {
+    let temp_dir = tempfile::TempDir::new().map_err(|e| {
+        PdfOpenError::Failed(JobError::EngineFailed {
+            message: format!("failed to create temp dir for PDF worker: {e}"),
+        })
+    })?;
+    let output_path = temp_dir.path().join("normalized.pdf");
+    invoke_pdf_worker(
+        path,
+        password,
+        Some(&output_path),
+        PdfWorkerAction::Normalize,
+        None,
+    )?;
+    let doc = Document::load(&output_path).map_err(|e| {
+        PdfOpenError::Failed(JobError::InvalidRequest {
+            message: format!("failed to load normalized PDF {}: {e}", path.display()),
+        })
+    })?;
+    if doc.is_encrypted() {
+        return Err(PdfOpenError::PasswordRequired);
+    }
+    Ok(doc)
+}
+
+fn invoke_pdf_worker(
+    path: &Path,
+    password: Option<&str>,
+    output_path: Option<&Path>,
+    action: PdfWorkerAction,
+    cancellation: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<(), PdfOpenError> {
     let fail = PdfOpenError::Failed;
     if password.is_some_and(|password| password.len() > 1024) {
         return Err(fail(JobError::InvalidRequest {
@@ -381,13 +484,10 @@ pub(crate) fn open_pdf_isolated(
         }));
     }
 
-    let temp_dir = tempfile::TempDir::new().map_err(|e| {
-        fail(JobError::EngineFailed {
-            message: format!("failed to create temp dir for PDF worker: {e}"),
-        })
-    })?;
-    let output_path = temp_dir.path().join("normalized.pdf");
-
+    let cancelled = || cancellation.is_some_and(|token| token.is_cancelled());
+    if cancelled() {
+        return Err(fail(JobError::Cancelled));
+    }
     let exe = std::env::current_exe().map_err(|e| {
         fail(JobError::EngineFailed {
             message: format!("failed to get current executable for PDF worker: {e}"),
@@ -406,7 +506,10 @@ pub(crate) fn open_pdf_isolated(
     cmd.env_clear();
     cmd.env("ENTROPY_PDF_WORKER", "1");
     cmd.env("ENTROPY_PDF_INPUT", path);
-    cmd.env("ENTROPY_PDF_OUTPUT", &output_path);
+    if let Some(output_path) = output_path {
+        cmd.env("ENTROPY_PDF_OUTPUT", output_path);
+    }
+    action.configure(&mut cmd);
     cmd.env("LC_ALL", "C.UTF-8");
     cmd.env("LANG", "C.UTF-8");
     cmd.env("RAYON_NUM_THREADS", "1");
@@ -446,6 +549,9 @@ pub(crate) fn open_pdf_isolated(
             if let Some(status) = child.try_wait()? {
                 return Ok(status);
             }
+            if cancelled() {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
             if Instant::now() >= deadline {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
@@ -461,6 +567,9 @@ pub(crate) fn open_pdf_isolated(
     let _ = child.kill();
     let _ = child.wait();
     let stderr = stderr_reader.join().unwrap_or_default();
+    if cancelled() {
+        return Err(fail(JobError::Cancelled));
+    }
     let status = result.map_err(|error| {
         fail(JobError::EngineFailed {
             message: format!("isolated PDF parser failed: {error}"),
@@ -472,6 +581,7 @@ pub(crate) fn open_pdf_isolated(
             Some(PDF_WORKER_EXIT_INCORRECT_PASSWORD) => {
                 return Err(PdfOpenError::IncorrectPassword);
             }
+            Some(PDF_WORKER_EXIT_SIGNED) => return Err(fail(JobError::SignedPdf)),
             _ => {}
         }
         let stderr = String::from_utf8_lossy(&stderr);
@@ -483,19 +593,7 @@ pub(crate) fn open_pdf_isolated(
         }));
     }
 
-    let doc = Document::load(&output_path).map_err(|e| {
-        fail(JobError::InvalidRequest {
-            message: format!("failed to load normalized PDF {}: {e}", path.display()),
-        })
-    })?;
-
-    // The worker always writes a decrypted copy; a still-encrypted result
-    // means it could not be decrypted with the available credentials.
-    if doc.is_encrypted() {
-        return Err(PdfOpenError::PasswordRequired);
-    }
-
-    Ok(doc)
+    Ok(())
 }
 
 fn validate_and_load_pdf(path: &Path) -> Result<Document, JobError> {
@@ -1949,15 +2047,16 @@ impl PdfBackend {
                 current_item: input.file_name().map(|s| s.to_string_lossy().into_owned()),
             });
 
-            let doc = match validate_and_load_pdf(input) {
+            let lossy = matches!(options.mode, CompressionMode::Lossy { .. });
+            let probe = match compression_probe(input, lossy, &context.cancellation) {
                 Ok(doc) => doc,
                 Err(e) => {
                     errors.push(e);
                     continue;
                 }
             };
-            let expected_pages = doc.get_pages().len();
-            if matches!(options.mode, CompressionMode::Lossy { .. }) {
+            let expected_pages = probe.pages;
+            if lossy && probe.structure.is_none() {
                 let has_gs = self
                     .runner
                     .as_ref()
@@ -2028,7 +2127,13 @@ impl PdfBackend {
                         }
                     } else {
                         // Lopdf stream compression fallback
-                        let mut compressed_doc = doc.clone();
+                        let mut compressed_doc = match validate_and_load_pdf(input) {
+                            Ok(doc) => doc,
+                            Err(error) => {
+                                errors.push(error);
+                                continue;
+                            }
+                        };
                         compressed_doc.compress();
                         if let Err(e) = compressed_doc.save(tx.staging_path()) {
                             errors.push(JobError::EngineFailed {
@@ -2045,6 +2150,43 @@ impl PdfBackend {
                     }) {
                         Ok(published) => outputs.push(published),
                         Err(e) => errors.push(e.into()),
+                    }
+                }
+                CompressionMode::Lossy { quality } if probe.structure.is_some() => {
+                    let expected = probe.structure.unwrap();
+                    if let Err(error) = invoke_pdf_worker(
+                        input,
+                        None,
+                        Some(tx.staging_path()),
+                        PdfWorkerAction::Preserve(quality),
+                        Some(&context.cancellation),
+                    ) {
+                        errors.push(pdf_open_job_error(input, error));
+                        continue;
+                    }
+                    let validator = |path: &Path| {
+                        invoke_pdf_worker(
+                            path,
+                            None,
+                            None,
+                            PdfWorkerAction::VerifyPreserved(expected),
+                            Some(&context.cancellation),
+                        )
+                        .map_err(|error| {
+                            match pdf_open_job_error(path, error) {
+                                JobError::Cancelled => EngineError::ProcessCancelled,
+                                error => EngineError::ValidationFailed {
+                                    message: error.to_string(),
+                                },
+                            }
+                        })
+                    };
+                    match tx.commit(&crate::output::ShrinkValidator {
+                        inner: &validator,
+                        source: input,
+                    }) {
+                        Ok(published) => outputs.push(published),
+                        Err(error) => errors.push(error.into()),
                     }
                 }
                 CompressionMode::Lossy { quality } => {
@@ -2657,11 +2799,16 @@ fn export_pdf_text_table(pages: &[String], format: ConvertFormat) -> Result<Vec<
 pub fn run_pdf_worker_from_env() -> Option<i32> {
     let _worker_mode = std::env::var_os("ENTROPY_PDF_WORKER")?;
     let input_path = std::env::var_os("ENTROPY_PDF_INPUT")?;
-    let output_path = std::env::var_os("ENTROPY_PDF_OUTPUT")?;
+    let output_path = std::env::var_os("ENTROPY_PDF_OUTPUT");
 
     let result = (|| -> Result<i32, Box<dyn std::error::Error>> {
         let path = std::path::Path::new(&input_path);
-        let out = std::path::Path::new(&output_path);
+        let out = || {
+            output_path
+                .as_deref()
+                .map(Path::new)
+                .ok_or("missing PDF worker output path")
+        };
 
         if !path.exists() {
             return Err("input not found".into());
@@ -2686,7 +2833,12 @@ pub fn run_pdf_worker_from_env() -> Option<i32> {
             Some(password_buf)
         };
 
-        let mut doc = Document::load(path)?;
+        let expected = std::env::var("ENTROPY_PDF_EXPECTED_STRUCTURE").ok();
+        let load_options = lopdf::LoadOptions {
+            strict: expected.is_some(),
+            ..Default::default()
+        };
+        let mut doc = Document::load_with_options(path, load_options)?;
         if doc.is_encrypted() {
             let Some(pw) = &password else {
                 return Ok(PDF_WORKER_EXIT_PASSWORD_REQUIRED);
@@ -2711,6 +2863,59 @@ pub fn run_pdf_worker_from_env() -> Option<i32> {
             return Err("exceeded object count budget (decompression bomb protection)".into());
         }
 
+        if let Some(expected) = expected {
+            if Structure::read(&doc)?.fingerprint() != blake3::Hash::from_hex(&expected)? {
+                return Err(
+                    "compressed PDF changed pages, tags, form values, language, or outlines".into(),
+                );
+            }
+            return Ok(0);
+        }
+
+        if let Ok(mode) = std::env::var("ENTROPY_PDF_COMPRESSION_PROBE") {
+            let preserve = if mode == "lossy" {
+                match pdf_compress::lossy_route(&doc)? {
+                    LossyRoute::Signed => return Ok(PDF_WORKER_EXIT_SIGNED),
+                    LossyRoute::Preserve => true,
+                    LossyRoute::Ghostscript => false,
+                }
+            } else {
+                if pdf_compress::is_signed(&doc)? {
+                    return Ok(PDF_WORKER_EXIT_SIGNED);
+                }
+                false
+            };
+            let fingerprint = if preserve {
+                Some(Structure::read(&doc)?.fingerprint())
+            } else {
+                None
+            };
+            let mut report = File::create(out()?)?;
+            writeln!(report, "{}", doc.page_iter().count())?;
+            if let Some(fingerprint) = fingerprint {
+                writeln!(report, "{fingerprint}")?;
+            }
+            return Ok(0);
+        }
+
+        if let Ok(quality) = std::env::var("ENTROPY_PDF_COMPRESSION_QUALITY") {
+            // A separate preflight runs before staging; check again before
+            // rewriting in case the file changed between worker invocations.
+            if pdf_compress::is_signed(&doc)? {
+                return Ok(PDF_WORKER_EXIT_SIGNED);
+            }
+            pdf_compress::recompress(&mut doc, quality.parse()?);
+            // The modern writer packs dictionaries into compressed object
+            // streams. Keep existing stream dictionaries/encodings intact.
+            doc.objects.retain(|_, object| {
+                !matches!(object.type_name(), Ok(b"XRef" | b"ObjStm" | b"Linearized"))
+            });
+            let mut file = std::io::BufWriter::new(File::create(out()?)?);
+            doc.save_modern(&mut file)?;
+            file.flush()?;
+            return Ok(0);
+        }
+
         // lopdf has already expanded object streams. Do not serialize their
         // original compressed copies into the file reopened by the parent.
         doc.objects.retain(|_, object| {
@@ -2730,7 +2935,7 @@ pub fn run_pdf_worker_from_env() -> Option<i32> {
                     return Err("individual encoded stream exceeds 64 MiB limit".into());
                 }
                 if stream.dict.has(b"Filter") {
-                    match stream.decompressed_content() {
+                    match stream.decompressed_content_with_limit(256 * 1024 * 1024) {
                         Ok(decoded) => {
                             if decoded.len() > 256 * 1024 * 1024 {
                                 return Err("decompressed stream exceeds 256 MiB limit".into());
@@ -2767,7 +2972,7 @@ pub fn run_pdf_worker_from_env() -> Option<i32> {
             }
         }
 
-        let mut out_file = File::create(out)?;
+        let mut out_file = File::create(out()?)?;
         doc.save_to(&mut out_file)?;
         Ok(0)
     })();
@@ -3404,6 +3609,228 @@ mod tests {
             .with_pages(1)
             .validate(&res.outputs[0])
             .unwrap();
+    }
+
+    fn compression_request(input: &Path, output: &Path, mode: CompressionMode) -> JobRequest {
+        JobRequest {
+            id: JobId::new(),
+            operation: OperationId::Compress,
+            inputs: vec![input.to_path_buf()],
+            output: make_output_spec(output, CollisionPolicy::Fail),
+            options: OperationOptions::Compress(entropy_core::jobs::CompressOptions { mode }),
+        }
+    }
+
+    #[tokio::test]
+    async fn pdf_compression_refuses_nested_signed_fields_in_both_modes() {
+        let temp = tempdir().unwrap();
+        let input = temp.path().join("signed.pdf");
+        let mut doc = Document::load_mem(&create_test_pdf(&["Original"])).unwrap();
+        let signature = doc.add_object(dictionary! {
+            "Type" => "Sig",
+            "ByteRange" => vec![0.into(), 40.into(), 60.into(), 10.into()],
+            "Contents" => Object::string_literal("test signature"),
+        });
+        let signed = doc.add_object(dictionary! {
+            "T" => Object::string_literal("Child"), "V" => signature,
+        });
+        let field = doc.add_object(dictionary! {
+            "FT" => "Sig", "T" => Object::string_literal("Signatures"),
+            "Kids" => vec![Object::Reference(signed)],
+        });
+        doc.get_dictionary_mut(signed).unwrap().set("Parent", field);
+        doc.catalog_mut().unwrap().set(
+            "AcroForm",
+            dictionary! { "Fields" => vec![Object::Reference(field)] },
+        );
+        doc.save(&input).unwrap();
+        let original = blake3::hash(&fs::read(&input).unwrap());
+        for mode in [
+            CompressionMode::Lossless,
+            CompressionMode::Lossy { quality: 70 },
+        ] {
+            let (ctx, _rx) = make_context();
+            let request = compression_request(&input, temp.path(), mode);
+            let outcome = PdfBackend::without_runner().execute(request, ctx).await;
+            assert_eq!(outcome.status, JobStatus::Failed);
+            assert_eq!(outcome.errors, [JobError::SignedPdf]);
+            assert!(outcome.outputs.is_empty());
+            assert_eq!(fs::read_dir(temp.path().join("out")).unwrap().count(), 0);
+            assert_eq!(blake3::hash(&fs::read(&input).unwrap()), original);
+        }
+    }
+
+    #[test]
+    fn plain_pdf_routes_to_ghostscript() {
+        let doc = Document::load_mem(&create_test_pdf(&["Plain"])).unwrap();
+        assert_eq!(
+            pdf_compress::lossy_route(&doc).unwrap(),
+            LossyRoute::Ghostscript
+        );
+    }
+
+    #[tokio::test]
+    async fn lossy_pdf_preserves_tags_forms_and_outline_and_downsamples_nested_images() {
+        let temp = tempdir().unwrap();
+        let input = temp.path().join("tagged.pdf");
+        let mut doc = Document::load_mem(&create_test_pdf(&["Tagged"])).unwrap();
+        let mut seed = 123u32;
+        let mut deflate = ZlibEncoder::new(Vec::new(), Compression::fast());
+        let mut pixels = vec![0; 900 * 600 * 3];
+        for byte in &mut pixels {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *byte = seed as u8;
+        }
+        deflate.write_all(&pixels).unwrap();
+        let mut alpha = Stream::new(
+            dictionary! {
+                "Subtype" => "Image", "Width" => 900, "Height" => 600,
+                "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8,
+            },
+            pixels.into_iter().step_by(3).collect(),
+        );
+        alpha.compress().unwrap();
+        let mask = doc.add_object(alpha);
+        let raster = doc.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Image", "Width" => 900, "Height" => 600,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+                "Filter" => "FlateDecode", "SMask" => mask,
+            },
+            deflate.finish().unwrap(),
+        ));
+        let image_form = doc.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Form", "Resources" => dictionary! { "XObject" => dictionary! { "Photo" => raster } },
+                "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()],
+                "Matrix" => vec![2.into(), 0.into(), 0.into(), 2.into(), 0.into(), 0.into()],
+            },
+            b"/Photo Do\n".to_vec(),
+        ));
+        let content = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"q 72 0 0 48 0 0 cm /F Do Q\n".to_vec(),
+        ));
+        let page_id = doc.page_iter().next().unwrap();
+        let page = doc.get_dictionary_mut(page_id).unwrap();
+        page.set(
+            "Resources",
+            dictionary! { "XObject" => dictionary! { "F" => image_form } },
+        );
+        page.set("Contents", content);
+        let appearance_bytes = b"0 0 72 20 re S\n";
+        let appearance = doc.add_object(Stream::new(
+            dictionary! { "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 72.into(), 20.into()] },
+            appearance_bytes.to_vec(),
+        ));
+        let widget = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Widget", "P" => page_id,
+            "Rect" => vec![0.into(), 0.into(), 72.into(), 20.into()],
+            "AP" => dictionary! { "N" => appearance },
+        });
+        let value = doc.add_object(Object::string_literal("filled value"));
+        let field = doc.add_object(dictionary! {
+            "FT" => "Tx", "T" => Object::string_literal("Name"), "V" => value,
+            "Kids" => vec![Object::Reference(widget)],
+        });
+        doc.get_dictionary_mut(widget).unwrap().set("Parent", field);
+        doc.get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Annots", vec![Object::Reference(widget)]);
+        let unsigned = doc.add_object(dictionary! { "FT" => "Sig", "T" => Object::string_literal("Unsigned"), "V" => Object::Null });
+        let tags = doc.add_object(dictionary! { "Type" => "StructTreeRoot" });
+        let outline = doc.add_object(dictionary! { "Type" => "Outlines", "Count" => 0 });
+        let catalog = doc.catalog_mut().unwrap();
+        catalog.set("StructTreeRoot", tags);
+        catalog.set("MarkInfo", dictionary! { "Marked" => true });
+        catalog.set("Lang", Object::string_literal("en-US"));
+        catalog.set("Outlines", outline);
+        catalog.set(
+            "AcroForm",
+            dictionary! { "Fields" => vec![Object::Reference(field), Object::Reference(unsigned)] },
+        );
+        doc.save(&input).unwrap();
+        let original = fs::read(&input).unwrap();
+        let mut previous_size = original.len() as u64;
+        for (quality, expected_width) in [(90, 600), (80, 300), (70, 200)] {
+            let dir = temp.path().join(quality.to_string());
+            let (ctx, _rx) = make_context();
+            let request = compression_request(&input, &dir, CompressionMode::Lossy { quality });
+            let outcome = PdfBackend::without_runner().execute(request, ctx).await;
+            assert_eq!(outcome.status, JobStatus::Completed, "{:?}", outcome.errors);
+            let path = &outcome.outputs[0];
+            let size = fs::metadata(path).unwrap().len();
+            assert!(size < previous_size);
+            previous_size = size;
+            let result = Document::load(path).unwrap();
+            assert_eq!(result.page_iter().count(), 1);
+            for key in [
+                b"StructTreeRoot".as_slice(),
+                b"MarkInfo",
+                b"Lang",
+                b"Outlines",
+                b"AcroForm",
+            ] {
+                assert_eq!(
+                    result.catalog().unwrap().get(key).unwrap(),
+                    doc.catalog().unwrap().get(key).unwrap()
+                );
+            }
+            assert_eq!(
+                result.get_object(value).unwrap().as_str().unwrap(),
+                b"filled value"
+            );
+            assert_eq!(
+                result
+                    .get_object(appearance)
+                    .unwrap()
+                    .as_stream()
+                    .unwrap()
+                    .content,
+                appearance_bytes
+            );
+            let image = result.get_object(raster).unwrap().as_stream().unwrap();
+            assert_eq!(
+                image.dict.get(b"Width").unwrap().as_i64().unwrap(),
+                expected_width
+            );
+            assert_eq!(
+                image.dict.get(b"SMask").unwrap().as_reference().unwrap(),
+                mask
+            );
+            let mask = result.get_object(mask).unwrap().as_stream().unwrap();
+            assert_eq!(
+                mask.dict.get(b"Width").unwrap().as_i64().unwrap(),
+                expected_width
+            );
+            assert_eq!(
+                mask.dict.get(b"Height").unwrap(),
+                image.dict.get(b"Height").unwrap()
+            );
+            assert_eq!(mask.filters().unwrap(), [b"FlateDecode".as_slice()]);
+        }
+        assert_eq!(fs::read(&input).unwrap(), original);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ENTROPY_PDF_TEST_INPUT and ENTROPY_PDF_TEST_BUNDLE"]
+    async fn preserving_pdf_compression_with_private_bundle() {
+        let input = PathBuf::from(std::env::var_os("ENTROPY_PDF_TEST_INPUT").unwrap());
+        let root = std::env::var_os("ENTROPY_PDF_TEST_BUNDLE").unwrap();
+        let bundle = Arc::new(crate::EngineBundle::from_install_root(root).unwrap());
+        bundle.path(EngineKind::Ghostscript).unwrap();
+        bundle.path(EngineKind::Qpdf).unwrap();
+        let backend = PdfBackend::new(Arc::new(ProcessRunner::new(bundle)));
+        for quality in [90, 80, 70] {
+            let (ctx, _rx) = make_context();
+            let dir = input.parent().unwrap().join(quality.to_string());
+            let request = compression_request(&input, &dir, CompressionMode::Lossy { quality });
+            let outcome = backend.execute(request, ctx).await;
+            assert_eq!(outcome.status, JobStatus::Completed, "{:?}", outcome.errors);
+            eprintln!("{quality}: {}", outcome.outputs[0].display());
+        }
     }
 
     #[tokio::test]

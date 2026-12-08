@@ -26,6 +26,7 @@ pub mod office;
 pub mod office_compress;
 pub mod output;
 pub mod pdf;
+mod pdf_compress;
 pub mod pdf_organizer;
 pub mod process;
 pub mod registry;

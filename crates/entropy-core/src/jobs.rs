@@ -735,6 +735,11 @@ pub enum JobError {
     #[error("{} is already well compressed", path.display())]
     AlreadyCompact { path: PathBuf },
 
+    #[error(
+        "This PDF is digitally signed; compressing it would invalidate the signature. The original was left unchanged."
+    )]
+    SignedPdf,
+
     /// Archive links omitted without following them or creating them on disk.
     #[error("{count} {} skipped", if *count == 1 { "link" } else { "links" })]
     ArchiveLinksSkipped { count: u64 },

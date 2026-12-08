@@ -20,7 +20,10 @@ pub fn notification_for_result(result: &JobResult) -> Option<NotificationMessage
                 outputs => format!("{} validated outputs are ready", outputs.len()),
             };
             for notice in &result.errors {
-                if let JobError::ArchiveLinksSkipped { .. } = notice {
+                if matches!(
+                    notice,
+                    JobError::ArchiveLinksSkipped { .. } | JobError::SignedPdf
+                ) {
                     write!(body, ". {notice}").expect("writing to String cannot fail");
                 }
             }
@@ -96,6 +99,22 @@ mod tests {
             .unwrap();
             assert_eq!(message.title, "Entropy finished processing");
             assert_eq!(message.body, format!("Output ready: output.zip. {notice}"));
+        }
+    }
+
+    #[test]
+    fn signed_pdf_refusals_are_explained_even_for_mixed_results() {
+        for (status, outputs) in [
+            (JobStatus::Failed, vec![]),
+            (
+                JobStatus::Completed,
+                vec![PathBuf::from("other_compressed.pdf")],
+            ),
+        ] {
+            let message =
+                notification_for_result(&result(status, outputs, vec![JobError::SignedPdf]))
+                    .unwrap();
+            assert!(message.body.contains("This PDF is digitally signed; compressing it would invalidate the signature. The original was left unchanged."));
         }
     }
 }
