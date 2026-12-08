@@ -502,9 +502,15 @@ impl<R: Read> TarGate<R> {
         let recognized = header.as_ustar().is_some() || header.as_gnu().is_some();
         let extension = recognized
             && (kind.is_gnu_longname() || kind.is_gnu_longlink() || kind.is_pax_local_extensions());
-        if !extension && !kind.is_file() && !kind.is_contiguous() && !kind.is_dir() {
+        if !extension
+            && !kind.is_file()
+            && !kind.is_contiguous()
+            && !kind.is_dir()
+            && !kind.is_symlink()
+            && !kind.is_hard_link()
+        {
             return Err(invalid(
-                "TAR link, sparse, global PAX or special entry prohibited",
+                "TAR sparse, global PAX or special entry prohibited",
             ));
         }
         self.headers = self.headers.saturating_add(1);

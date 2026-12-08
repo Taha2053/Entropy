@@ -2,6 +2,7 @@
 //! Frontend-independent wording of job-result notifications.
 
 use entropy_core::jobs::{JobError, JobResult, JobStatus};
+use std::fmt::Write as _;
 
 /// A notification ready to be handed to a native delivery backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,13 +14,18 @@ pub struct NotificationMessage {
 /// Wording for a finished job. `None` for jobs that are still pending or running.
 pub fn notification_for_result(result: &JobResult) -> Option<NotificationMessage> {
     let (title, body) = match result.status {
-        JobStatus::Completed => (
-            "Entropy finished processing",
-            match result.outputs.as_slice() {
+        JobStatus::Completed => {
+            let mut body = match result.outputs.as_slice() {
                 [path] => format!("Output ready: {}", path.display()),
                 outputs => format!("{} validated outputs are ready", outputs.len()),
-            },
-        ),
+            };
+            for notice in &result.errors {
+                if let JobError::ArchiveLinksSkipped { .. } = notice {
+                    write!(body, ". {notice}").expect("writing to String cannot fail");
+                }
+            }
+            ("Entropy finished processing", body)
+        }
         JobStatus::Failed
             if !result.errors.is_empty()
                 && result
@@ -77,5 +83,19 @@ mod tests {
             notification_for_result(&result(JobStatus::Pending, vec![], vec![])),
             None
         );
+    }
+
+    #[test]
+    fn completed_archive_notifications_report_skipped_links() {
+        for (count, notice) in [(1, "1 link skipped"), (3, "3 links skipped")] {
+            let message = notification_for_result(&result(
+                JobStatus::Completed,
+                vec![PathBuf::from("output.zip")],
+                vec![JobError::ArchiveLinksSkipped { count }],
+            ))
+            .unwrap();
+            assert_eq!(message.title, "Entropy finished processing");
+            assert_eq!(message.body, format!("Output ready: output.zip. {notice}"));
+        }
     }
 }

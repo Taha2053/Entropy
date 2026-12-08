@@ -734,6 +734,10 @@ pub enum JobError {
     /// written and the original is already the best version.
     #[error("{} is already well compressed", path.display())]
     AlreadyCompact { path: PathBuf },
+
+    /// Archive links omitted without following them or creating them on disk.
+    #[error("{count} {} skipped", if *count == 1 { "link" } else { "links" })]
+    ArchiveLinksSkipped { count: u64 },
 }
 
 /// Full outcome of a completed (or failed) job.
@@ -743,7 +747,7 @@ pub struct JobResult {
     pub status: JobStatus,
     /// Output file paths produced, if successful.
     pub outputs: Vec<PathBuf>,
-    /// Per-file errors, if any.
+    /// Per-file errors or non-fatal notices, if any. `status` determines the outcome.
     pub errors: Vec<JobError>,
     /// Total wall-clock duration in milliseconds.
     pub duration_ms: u64,

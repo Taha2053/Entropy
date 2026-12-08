@@ -6,7 +6,7 @@
 //!   - Rejection of Windows drive prefixes (`C:`), path separators (`\`), and reserved device names
 //!   - Rejection of NUL bytes (`\0`) in paths
 //!   - Rejection of special device nodes (character/block devices, FIFOs)
-//!   - Rejection of hardlinks and all symlinks
+//!   - Omission of archive links without following or creating them
 //!   - Rejection of duplicate archive entries and path collisions
 //!   - Verification against parent symlink traversal on the destination filesystem
 //!   - Rejection of silent overwriting of existing files
@@ -500,6 +500,12 @@ pub struct ArchiveBackend {
     runner: Option<Arc<crate::ProcessRunner>>,
 }
 
+struct ArchiveOutcome {
+    outputs: Vec<PathBuf>,
+    size_delta: i64,
+    links_skipped: u64,
+}
+
 impl Default for ArchiveBackend {
     fn default() -> Self {
         Self::new()
@@ -547,6 +553,7 @@ impl ArchiveBackend {
         cancellation: Option<&CancellationToken>,
     ) -> Result<ArchiveInspection, ArchiveError> {
         self.process_archive(path, None, cancellation)
+            .map(|(inspection, _)| inspection)
     }
 
     /// Snapshot once, audit the complete namespace and payloads, then extract.
@@ -556,7 +563,7 @@ impl ArchiveBackend {
         path: &Path,
         destination: Option<&Path>,
         token: Option<&CancellationToken>,
-    ) -> Result<ArchiveInspection, ArchiveError> {
+    ) -> Result<(ArchiveInspection, u64), ArchiveError> {
         cancelled(token)?;
         let mut source = open_source(&archive_io::canonical_parent(path)?)?;
         let before = source.metadata()?;
@@ -685,19 +692,22 @@ impl ArchiveBackend {
                 )?;
                 set_safe_permissions(&root.join(&safe), 0o644)?;
             }
-            return Ok(ArchiveInspection {
-                format: ArchiveInspectionFormat::Gzip,
-                entry_count: 1,
-                total_uncompressed_bytes: decoded_bytes,
-                total_compressed_bytes,
-                entries: vec![ArchiveEntryInfo {
-                    name: safe.to_string_lossy().into_owned(),
-                    uncompressed_size: decoded_bytes,
-                    compressed_size: Some(total_compressed_bytes),
-                    is_dir: false,
-                    mode: None,
-                }],
-            });
+            return Ok((
+                ArchiveInspection {
+                    format: ArchiveInspectionFormat::Gzip,
+                    entry_count: 1,
+                    total_uncompressed_bytes: decoded_bytes,
+                    total_compressed_bytes,
+                    entries: vec![ArchiveEntryInfo {
+                        name: safe.to_string_lossy().into_owned(),
+                        uncompressed_size: decoded_bytes,
+                        compressed_size: Some(total_compressed_bytes),
+                        is_dir: false,
+                        mode: None,
+                    }],
+                },
+                0,
+            ));
         }
         self.process_tar(
             snapshot.path(),
@@ -715,17 +725,19 @@ impl ArchiveBackend {
         token: Option<&CancellationToken>,
         compressed: u64,
         format: ArchiveInspectionFormat,
-    ) -> Result<ArchiveInspection, ArchiveError> {
+    ) -> Result<(ArchiveInspection, u64), ArchiveError> {
         let compressed_container = matches!(
             format,
             ArchiveInspectionFormat::TarGz | ArchiveInspectionFormat::Rar
         );
         let mut entries = Vec::new();
         let mut total = 0u64;
+        let mut links_skipped = 0;
         let passes = if destination.is_some() { 2 } else { 1 };
         for pass in 0..passes {
             let mut namespace = Namespace::default();
             let mut pass_total = 0u64;
+            let mut link_bytes = 0;
             let gate = TarGate::new(
                 BufReader::new(File::open(path)?),
                 self.limits,
@@ -741,11 +753,20 @@ impl ArchiveBackend {
                 let raw = entry_path
                     .to_str()
                     .ok_or_else(|| ArchiveError::Security("TAR path is not UTF-8".into()))?;
-                let directory = entry.header().entry_type().is_dir();
+                let kind = entry.header().entry_type();
+                let directory = kind.is_dir();
+                let link = kind.is_symlink() || kind.is_hard_link();
                 let safe = namespace.insert(raw, directory, &self.limits)?;
-                let mode = entry.header().mode()?;
+                if link && destination.is_none() {
+                    return Err(if kind.is_symlink() {
+                        ArchiveError::SymlinkProhibited(safe)
+                    } else {
+                        ArchiveError::HardlinkProhibited(safe)
+                    });
+                }
+                let mode = if link { 0 } else { entry.header().mode()? };
                 let expected = entry.size(); // Includes PAX's effective size override.
-                let mut output = if pass == 1 && !directory {
+                let mut output = if pass == 1 && !directory && !link {
                     let root = destination.expect("second pass has destination");
                     Some(create_extracted_file(root, Path::new(&safe))?)
                 } else {
@@ -778,6 +799,14 @@ impl ArchiveBackend {
                 if bytes != expected {
                     return Err(ArchiveError::Validation("truncated TAR entry".into()));
                 }
+                if link {
+                    // The link's name and body still consume namespace and byte budgets.
+                    link_bytes += bytes;
+                    if pass == 0 {
+                        links_skipped += 1;
+                    }
+                    continue;
+                }
                 if pass == 0 {
                     entries.push(ArchiveEntryInfo {
                         name: safe.to_string_lossy().into_owned(),
@@ -804,16 +833,19 @@ impl ArchiveBackend {
             while gate.read(&mut discard)? != 0 {
                 cancelled(token)?;
             }
-            total = pass_total;
+            total = pass_total - link_bytes;
         }
         cancelled(token)?;
-        Ok(ArchiveInspection {
-            format,
-            entry_count: entries.len() as u64,
-            total_uncompressed_bytes: total,
-            total_compressed_bytes: compressed,
-            entries,
-        })
+        Ok((
+            ArchiveInspection {
+                format,
+                entry_count: entries.len() as u64,
+                total_uncompressed_bytes: total,
+                total_compressed_bytes: compressed,
+                entries,
+            },
+            links_skipped,
+        ))
     }
 
     fn process_zip(
@@ -822,7 +854,7 @@ impl ArchiveBackend {
         destination: Option<&Path>,
         token: Option<&CancellationToken>,
         compressed: u64,
-    ) -> Result<ArchiveInspection, ArchiveError> {
+    ) -> Result<(ArchiveInspection, u64), ArchiveError> {
         preflight_zip(file, &self.limits, token)?;
         let mut archive = ZipArchive::new(BufReader::new(file))?;
         if archive.has_duplicate_names() {
@@ -830,25 +862,31 @@ impl ArchiveBackend {
         }
         let mut entries = Vec::new();
         let mut total = 0;
+        let mut links_skipped = 0;
         for pass in 0..if destination.is_some() { 2 } else { 1 } {
             let mut namespace = Namespace::default();
             let mut pass_total = 0;
+            let mut link_bytes = 0;
             for index in 0..archive.len() {
                 cancelled(token)?;
                 let mut entry = archive.by_index(index)?;
                 let directory = entry.is_dir();
-                let safe = namespace.insert(&entry.name()?, directory, &self.limits)?;
                 let mode = entry
                     .unix_mode()
                     .unwrap_or(if directory { 0o40755 } else { 0o100644 });
                 let kind = mode & 0o170000;
-                if kind != 0 && kind != if directory { 0o040000 } else { 0o100000 } {
-                    return Err(ArchiveError::Security(
-                        "ZIP link or special entry prohibited".into(),
-                    ));
+                let link = kind == 0o120000;
+                let directory = directory && !link;
+                let safe = namespace.insert(&entry.name()?, directory, &self.limits)?;
+                if link {
+                    if destination.is_none() {
+                        return Err(ArchiveError::SymlinkProhibited(safe));
+                    }
+                } else if kind != 0 && kind != if directory { 0o040000 } else { 0o100000 } {
+                    return Err(ArchiveError::SpecialDeviceProhibited(safe));
                 }
                 let packed = entry.compressed_size();
-                let mut output = if pass == 1 && !directory {
+                let mut output = if pass == 1 && !directory && !link {
                     let root = destination.expect("second pass has destination");
                     Some(create_extracted_file(root, Path::new(&safe))?)
                 } else {
@@ -882,6 +920,14 @@ impl ArchiveBackend {
                     return Err(ArchiveError::Validation("ZIP entry size mismatch".into()));
                 }
                 enforce_inspection_limits(&self.limits, 0, bytes, pass_total, compressed, true)?;
+                if link {
+                    // ZIP stores the link target as payload; validate CRC and quotas without using it.
+                    link_bytes += bytes;
+                    if pass == 0 {
+                        links_skipped += 1;
+                    }
+                    continue;
+                }
                 if pass == 0 {
                     entries.push(ArchiveEntryInfo {
                         name: safe.to_string_lossy().into_owned(),
@@ -901,15 +947,18 @@ impl ArchiveBackend {
                     )?;
                 }
             }
-            total = pass_total;
+            total = pass_total - link_bytes;
         }
-        Ok(ArchiveInspection {
-            format: ArchiveInspectionFormat::Zip,
-            entry_count: entries.len() as u64,
-            total_uncompressed_bytes: total,
-            total_compressed_bytes: compressed,
-            entries,
-        })
+        Ok((
+            ArchiveInspection {
+                format: ArchiveInspectionFormat::Zip,
+                entry_count: entries.len() as u64,
+                total_uncompressed_bytes: total,
+                total_compressed_bytes: compressed,
+                entries,
+            },
+            links_skipped,
+        ))
     }
 
     /// Internal synchronous executor running inside Tokio's blocking threadpool.
@@ -917,7 +966,7 @@ impl ArchiveBackend {
         &self,
         request: JobRequest,
         context: &JobContext,
-    ) -> Result<(Vec<PathBuf>, Option<i64>), ArchiveError> {
+    ) -> Result<ArchiveOutcome, ArchiveError> {
         match request.operation {
             OperationId::CreateArchive => self.execute_create(&request, context),
             OperationId::ExtractArchive => self.execute_extract(&request, context),
@@ -934,7 +983,7 @@ impl ArchiveBackend {
         &self,
         req: &JobRequest,
         context: &JobContext,
-    ) -> Result<(Vec<PathBuf>, Option<i64>), ArchiveError> {
+    ) -> Result<ArchiveOutcome, ArchiveError> {
         let options = match &req.options {
             OperationOptions::CreateArchive(opt) => opt,
             _ => {
@@ -968,6 +1017,7 @@ impl ArchiveBackend {
         let mut namespace = Namespace::default();
         let mut total_input_bytes = 0u64;
         let mut visited = 0u64;
+        let mut links_skipped = 0;
         for selected in &req.inputs {
             cancelled(Some(&context.cancellation))?;
             let meta = fs::symlink_metadata(selected)?;
@@ -991,7 +1041,8 @@ impl ArchiveBackend {
                 }
                 let entry = entry.map_err(|error| ArchiveError::Io(error.into()))?;
                 if entry.file_type().is_symlink() {
-                    return Err(ArchiveError::SymlinkProhibited(entry.path().to_path_buf()));
+                    links_skipped += 1;
+                    continue;
                 }
                 let canon = fs::canonicalize(entry.path())?;
                 if abs_dest_canon.as_ref() == Some(&canon) || staging_canon.as_ref() == Some(&canon)
@@ -1056,9 +1107,11 @@ impl ArchiveBackend {
         let published_path = tx.commit_cancellable(&validator, &context.cancellation)?;
 
         let output_size = fs::metadata(&published_path)?.len();
-        let size_delta = Some(output_size as i64 - total_input_bytes as i64);
-
-        Ok((vec![published_path], size_delta))
+        Ok(ArchiveOutcome {
+            outputs: vec![published_path],
+            size_delta: output_size as i64 - total_input_bytes as i64,
+            links_skipped,
+        })
     }
 
     fn write_archive_items(
@@ -1215,7 +1268,7 @@ impl ArchiveBackend {
         &self,
         req: &JobRequest,
         context: &JobContext,
-    ) -> Result<(Vec<PathBuf>, Option<i64>), ArchiveError> {
+    ) -> Result<ArchiveOutcome, ArchiveError> {
         let options = match &req.options {
             OperationOptions::ExtractArchive(opt) => opt,
             _ => {
@@ -1232,7 +1285,6 @@ impl ArchiveBackend {
         }
 
         let input_path = &req.inputs[0];
-        let input_size = fs::metadata(input_path)?.len();
 
         let dest_dir = if options.destination.is_absolute() {
             options.destination.clone()
@@ -1249,15 +1301,19 @@ impl ArchiveBackend {
             .tempdir_in(parent)?;
         let staging_path = staging_dir.path().to_path_buf();
 
-        let inspection =
+        let (inspection, links_skipped) =
             self.process_archive(input_path, Some(&staging_path), Some(&context.cancellation))?;
         cancelled(Some(&context.cancellation))?;
         // TempDir is created 0700; publish a conventional, owner-writable tree root.
         set_safe_permissions(&staging_path, 0o755)?;
         publish_directory(&staging_path, &dest_dir)?;
         // The old staging name no longer exists; TempDir cleanup is harmless.
-        let size_delta = Some(inspection.total_uncompressed_bytes as i64 - input_size as i64);
-        Ok((vec![dest_dir], size_delta))
+        Ok(ArchiveOutcome {
+            outputs: vec![dest_dir],
+            size_delta: inspection.total_uncompressed_bytes as i64
+                - inspection.total_compressed_bytes as i64,
+            links_skipped,
+        })
     }
 
     /// Handles `Convert` operation for archives (ZIP, TAR, GZIP, and RAR inputs).
@@ -1265,7 +1321,7 @@ impl ArchiveBackend {
         &self,
         req: &JobRequest,
         context: &JobContext,
-    ) -> Result<(Vec<PathBuf>, Option<i64>), ArchiveError> {
+    ) -> Result<ArchiveOutcome, ArchiveError> {
         let options = match &req.options {
             OperationOptions::Convert(opt) => opt,
             _ => {
@@ -1300,9 +1356,10 @@ impl ArchiveBackend {
 
         let mut published_outputs = Vec::new();
         let mut total_size_delta = 0i64;
+        let mut links_skipped = 0u64;
 
         for input in &req.inputs {
-            let result = (|| -> Result<(PathBuf, i64), ArchiveError> {
+            let result = (|| -> Result<(PathBuf, i64, u64), ArchiveError> {
                 let input_size = fs::metadata(input)?.len();
 
                 let abs_dest = resolve_archive_convert_destination(input, &req.output, target_ext)?;
@@ -1331,7 +1388,7 @@ impl ArchiveBackend {
                         },
                     ),
                 };
-                self.execute_extract(&extract_req, context)?;
+                let extracted = self.execute_extract(&extract_req, context)?;
 
                 let mut items = Vec::new();
                 for entry in WalkDir::new(&extracted_dir).follow_links(false) {
@@ -1371,10 +1428,11 @@ impl ArchiveBackend {
                     format: target_format,
                 };
                 let published_path = tx.commit_cancellable(&validator, &context.cancellation)?;
-                Ok((published_path, input_size as i64))
+                Ok((published_path, input_size as i64, extracted.links_skipped))
             })();
             match result {
-                Ok((path, input_size)) => {
+                Ok((path, input_size, skipped)) => {
+                    links_skipped = links_skipped.saturating_add(skipped);
                     published_outputs.push(path);
                     let output = published_outputs.last().expect("just published");
                     match fs::metadata(output) {
@@ -1396,7 +1454,11 @@ impl ArchiveBackend {
             }
         }
 
-        Ok((published_outputs, Some(total_size_delta)))
+        Ok(ArchiveOutcome {
+            outputs: published_outputs,
+            size_delta: total_size_delta,
+            links_skipped,
+        })
     }
 
     /// Convert the job's private, already-verified source snapshot exactly once.
@@ -1441,7 +1503,7 @@ impl ArchiveBackend {
         &self,
         req: &JobRequest,
         context: &JobContext,
-    ) -> Result<(Vec<PathBuf>, Option<i64>), ArchiveError> {
+    ) -> Result<ArchiveOutcome, ArchiveError> {
         #[derive(Serialize)]
         struct InspectionRecord<'a> {
             input: &'a Path,
@@ -1479,7 +1541,11 @@ impl ArchiveBackend {
         let destination = directory.join(format!("entropy-inspect-{}.json", req.id));
         let mut transaction = OutputTransaction::new(destination, req.output.collision)?;
         let report = transaction.commit_json_report(&records, &context.cancellation)?;
-        Ok((vec![report], Some(0)))
+        Ok(ArchiveOutcome {
+            outputs: vec![report],
+            size_delta: 0,
+            links_skipped: 0,
+        })
     }
 }
 
@@ -1547,13 +1613,19 @@ impl Backend for ArchiveBackend {
                 duration_ms,
                 size_delta: None,
             },
-            Ok(Ok((outputs, size_delta))) => JobResult {
+            Ok(Ok(outcome)) => JobResult {
                 id: job_id,
                 status: JobStatus::Completed,
-                outputs,
-                errors: Vec::new(),
+                outputs: outcome.outputs,
+                errors: if outcome.links_skipped == 0 {
+                    Vec::new()
+                } else {
+                    vec![JobError::ArchiveLinksSkipped {
+                        count: outcome.links_skipped,
+                    }]
+                },
                 duration_ms,
-                size_delta,
+                size_delta: Some(outcome.size_delta),
             },
             Ok(Err(ArchiveError::Cancelled)) => JobResult {
                 id: job_id,
@@ -2028,7 +2100,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_reject_fixture_symlink_tar() {
+    async fn test_skip_fixture_symlink_tar() {
         let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
         let fixture = fixtures_dir.join("symlink.tar");
 
@@ -2054,8 +2126,9 @@ mod tests {
         };
 
         let res = backend.execute(req, ctx).await;
-        assert_eq!(res.status, JobStatus::Failed);
-        assert!(!dest.exists() || fs::read_dir(&dest).unwrap().next().is_none());
+        assert_eq!(res.status, JobStatus::Completed);
+        assert_eq!(res.errors, vec![JobError::ArchiveLinksSkipped { count: 2 }]);
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
     }
 
     #[tokio::test]
@@ -2310,55 +2383,54 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn test_create_archive_rejects_nested_symlinks_without_following() {
+    async fn test_create_archive_skips_nested_symlinks_without_following() {
         let temp = tempdir().unwrap();
         let src_dir = temp.path().join("src_symlink");
-        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir(&src_dir).unwrap();
         fs::write(src_dir.join("regular.txt"), b"Regular content").unwrap();
 
         let outside_file = temp.path().join("secret.txt");
         fs::write(&outside_file, b"CONFIDENTIAL").unwrap();
-
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&outside_file, src_dir.join("symlink_to_secret.txt"))
-                .unwrap();
-        }
+        let link = src_dir.join("symlink_to_secret.txt");
+        std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+        let directory_link = src_dir.join("symlink_to_parent");
+        std::os::unix::fs::symlink(temp.path(), &directory_link).unwrap();
 
         let out_dir = temp.path().join("out");
-        fs::create_dir_all(&out_dir).unwrap();
-
         let backend = ArchiveBackend::new();
-        let (ctx, _) = test_context();
+        for format in [ArchiveFormat::Zip, ArchiveFormat::TarGz] {
+            let (ctx, _) = test_context();
+            let req = JobRequest {
+                id: JobId::new(),
+                operation: OperationId::CreateArchive,
+                inputs: vec![src_dir.clone()],
+                output: sample_spec(&out_dir),
+                options: OperationOptions::CreateArchive(CreateArchiveOptions {
+                    format,
+                    compression_level: Some(6),
+                }),
+            };
 
-        let req = JobRequest {
-            id: JobId::new(),
-            operation: OperationId::CreateArchive,
-            inputs: vec![src_dir.clone()],
-            output: sample_spec(&out_dir),
-            options: OperationOptions::CreateArchive(CreateArchiveOptions {
-                format: ArchiveFormat::Zip,
-                compression_level: Some(6),
-            }),
-        };
-
-        let res = backend.execute(req, ctx).await;
-        assert_eq!(res.status, JobStatus::Failed);
-        assert!(res.outputs.is_empty());
-        #[cfg(unix)]
-        {
-            let expected: JobError =
-                ArchiveError::SymlinkProhibited(src_dir.join("symlink_to_secret.txt")).into();
-            assert_eq!(format!("{:?}", res.errors[0]), format!("{expected:?}"));
-            assert!(
-                fs::symlink_metadata(src_dir.join("symlink_to_secret.txt"))
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
+            let res = backend.execute(req, ctx).await;
+            assert_eq!(res.status, JobStatus::Completed, "{:?}", res.errors);
+            assert_eq!(res.errors, vec![JobError::ArchiveLinksSkipped { count: 2 }]);
+            // Inspection rejects any link entry, including one pointing outside the archive.
+            let inspection = backend.inspect_archive(&res.outputs[0]).unwrap();
+            let names: Vec<_> = inspection
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect();
+            assert_eq!(names, ["src_symlink", "src_symlink/regular.txt"]);
+            assert_eq!(
+                inspection.total_uncompressed_bytes,
+                b"Regular content".len() as u64
             );
         }
-        assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 0);
+        assert_eq!(fs::read_link(&link).unwrap(), outside_file);
+        assert_eq!(fs::read_link(&directory_link).unwrap(), temp.path());
         assert_eq!(fs::read(&outside_file).unwrap(), b"CONFIDENTIAL");
         assert_eq!(
             fs::read(src_dir.join("regular.txt")).unwrap(),
@@ -2471,28 +2543,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_reject_synthetic_tar_symlink() {
+    async fn test_extract_tar_skips_symlink_and_hardlink() {
         let temp = tempdir().unwrap();
-        let tar_path = temp.path().join("malicious_symlink.tar");
-
+        let tar_path = temp.path().join("links.tar");
+        let outside = temp.path().join("outside.txt");
+        fs::write(&outside, b"untouched").unwrap();
         {
-            let file = File::create(&tar_path).unwrap();
-            let mut tar = Builder::new(file);
+            let mut tar = Builder::new(File::create(&tar_path).unwrap());
             let mut header = Header::new_gnu();
-            header.set_path("bad_link").unwrap();
-            header.set_size(0);
             header.set_entry_type(EntryType::Symlink);
-            header.set_link_name("/etc/passwd").unwrap();
-            header.set_cksum();
-            tar.append_data(&mut header, "bad_link", io::empty())
+            header.set_size(0);
+            tar.append_link(&mut header, "sym", "../outside.txt")
+                .unwrap();
+            let mut header = Header::new_gnu();
+            header.set_entry_type(EntryType::Link);
+            header.set_size(0);
+            tar.append_link(&mut header, "hard", "target.txt").unwrap();
+            let mut header = Header::new_gnu();
+            header.set_size(4);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, "target.txt", &b"data"[..])
                 .unwrap();
             tar.finish().unwrap();
         }
 
-        let dest = temp.path().join("symlink_out");
-        let backend = ArchiveBackend::new();
+        let dest = temp.path().join("tar_out");
         let (ctx, _) = test_context();
-
         let req = JobRequest {
             id: JobId::new(),
             operation: OperationId::ExtractArchive,
@@ -2503,47 +2579,84 @@ mod tests {
             }),
         };
 
-        let res = backend.execute(req, ctx).await;
-        assert_eq!(res.status, JobStatus::Failed);
-        assert!(!dest.exists());
+        let res = ArchiveBackend::new().execute(req.clone(), ctx).await;
+        assert_eq!(res.status, JobStatus::Completed, "{:?}", res.errors);
+        assert_eq!(res.errors, vec![JobError::ArchiveLinksSkipped { count: 2 }]);
+        assert_eq!(fs::read(dest.join("target.txt")).unwrap(), b"data");
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+        assert_eq!(fs::read(outside).unwrap(), b"untouched");
+
+        let limited_dest = temp.path().join("limited_tar_out");
+        let (ctx, _) = test_context();
+        let limited = ArchiveBackend::with_limits(ArchiveLimits {
+            max_files: 2,
+            ..ArchiveLimits::default()
+        });
+        let limited_result = limited
+            .execute(
+                JobRequest {
+                    options: OperationOptions::ExtractArchive(ExtractArchiveOptions {
+                        destination: limited_dest.clone(),
+                    }),
+                    ..req
+                },
+                ctx,
+            )
+            .await;
+        assert_eq!(limited_result.status, JobStatus::Failed);
+        assert!(!limited_dest.exists());
     }
 
     #[tokio::test]
-    async fn test_reject_synthetic_tar_hardlink() {
+    async fn test_extract_zip_skips_symlink_but_still_bounds_its_payload() {
         let temp = tempdir().unwrap();
-        let tar_path = temp.path().join("malicious_hardlink.tar");
-
+        let zip_path = temp.path().join("links.zip");
         {
-            let file = File::create(&tar_path).unwrap();
-            let mut tar = Builder::new(file);
-            let mut header = Header::new_gnu();
-            header.set_path("bad_hardlink").unwrap();
-            header.set_size(0);
-            header.set_entry_type(EntryType::Link);
-            header.set_link_name("target.txt").unwrap();
-            header.set_cksum();
-            tar.append_data(&mut header, "bad_hardlink", io::empty())
+            let mut zip = ZipWriter::new(File::create(&zip_path).unwrap());
+            zip.add_symlink("sym", "../outside.txt", SimpleFileOptions::default())
                 .unwrap();
-            tar.finish().unwrap();
+            zip.start_file("regular.txt", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"data").unwrap();
+            zip.finish().unwrap();
         }
 
-        let dest = temp.path().join("hardlink_out");
-        let backend = ArchiveBackend::new();
+        let dest = temp.path().join("zip_out");
         let (ctx, _) = test_context();
-
         let req = JobRequest {
             id: JobId::new(),
             operation: OperationId::ExtractArchive,
-            inputs: vec![tar_path],
+            inputs: vec![zip_path],
             output: sample_spec(&dest),
             options: OperationOptions::ExtractArchive(ExtractArchiveOptions {
                 destination: dest.clone(),
             }),
         };
+        let res = ArchiveBackend::new().execute(req.clone(), ctx).await;
+        assert_eq!(res.status, JobStatus::Completed, "{:?}", res.errors);
+        assert_eq!(res.errors, vec![JobError::ArchiveLinksSkipped { count: 1 }]);
+        assert_eq!(fs::read(dest.join("regular.txt")).unwrap(), b"data");
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
 
-        let res = backend.execute(req, ctx).await;
-        assert_eq!(res.status, JobStatus::Failed);
-        assert!(!dest.exists());
+        let limited_dest = temp.path().join("limited_zip_out");
+        let (ctx, _) = test_context();
+        let limited = ArchiveBackend::with_limits(ArchiveLimits {
+            max_entry_bytes: 4,
+            ..ArchiveLimits::default()
+        });
+        let limited_result = limited
+            .execute(
+                JobRequest {
+                    options: OperationOptions::ExtractArchive(ExtractArchiveOptions {
+                        destination: limited_dest.clone(),
+                    }),
+                    ..req
+                },
+                ctx,
+            )
+            .await;
+        assert_eq!(limited_result.status, JobStatus::Failed);
+        assert!(!limited_dest.exists());
     }
 
     #[tokio::test]

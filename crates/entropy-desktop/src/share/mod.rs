@@ -481,16 +481,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn folder_share_rejects_links_without_modifying_any_source() {
+    fn folder_share_skips_links_without_following_them() {
         let source = tempfile::tempdir().unwrap();
         let folder = source.path().join("folder");
         std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("report.txt"), b"shared").unwrap();
         let outside = source.path().join("outside.txt");
         std::fs::write(&outside, b"private source").unwrap();
         std::os::unix::fs::symlink(&outside, folder.join("link")).unwrap();
         let private = private_share_directory().unwrap();
-        assert!(prepare_share(&[folder], private.path()).is_err());
+        let outputs = prepare_share(&[folder], private.path()).unwrap();
+        let inspected = entropy_engine::archive::ArchiveBackend::new()
+            .inspect_archive(&outputs[0])
+            .unwrap();
+        let names: Vec<_> = inspected.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"folder/report.txt"));
+        assert!(!names.iter().any(|name| name.ends_with("link")));
         assert_eq!(std::fs::read(outside).unwrap(), b"private source");
-        assert_eq!(std::fs::read_dir(private.path()).unwrap().count(), 0);
     }
 }
