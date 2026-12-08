@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Wheel action execution.
 //!
-//! Option and output construction mirror the GTK frontend exactly: the same
+//! Option and output construction are fixed here: the same
 //! [`OperationOptions`] per action, the same output spec, and the same
 //! collision policy (drag executions rename, never overwrite).
 

@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""Build the experimental Tauri-frontend Entropy .deb from release binaries and an engine stage.
-
-This package never touches the retained GTK package (`entropy`, built by package-deb.py). It
-owns distinct names everywhere:
+"""Build the Entropy .deb from release binaries and a verified engine stage.
 
 - package           entropy-tauri_<version>_amd64.deb
 - install root      /opt/entropy-tauri      (bin/entropy, bin/entropy-input and the stage's
@@ -15,9 +12,8 @@ owns distinct names everywhere:
 - licenses          /usr/share/doc/entropy-tauri/
 - input helper      systemd system socket and service, plus a sysusers account definition
 
-No /etc/xdg/autostart file is installed (the GTK package owns that path); Settings -> autostart
-writes the per-user entry. The frontend is embedded in the binary (cargo `custom-protocol`
-feature) and the desktop libraries come from the distribution via Depends.
+Settings writes the per-user autostart entry. The frontend is embedded in the binary
+(cargo `custom-protocol` feature); desktop libraries come from the distribution via Depends.
 Nothing is downloaded at install or run time.
 
 Usage:
@@ -29,11 +25,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -82,19 +78,17 @@ Installed-Size: {installed_kib}
 Section: utils
 Priority: optional
 Homepage: https://github.com/Taha2053/Entropy
-Description: Entropy (experimental Tauri frontend)
- Migration build of Entropy's radial file-action wheel on a Tauri/WebKitGTK
- frontend with the same bundled local engines. Installs beside, and never over,
- the GTK package: its own /opt/entropy-tauri root and /usr/bin/entropy-tauri
- command. Nothing is uploaded and nothing is downloaded at install or run time.
+Description: Entropy radial file-action wheel
+ A local file converter and organizer with bundled processing engines.
+ Nothing is uploaded or downloaded at install or run time.
 """
 
 DESKTOP = f"""[Desktop Entry]
 Version=1.5
 Type=Application
-Name=Entropy (Tauri preview)
+Name=Entropy
 GenericName=Radial File Actions
-Comment=Experimental Tauri frontend for the local Entropy file actions
+Comment=Local file conversion and organization
 Exec={PACKAGE} --settings
 TryExec={PACKAGE}
 Icon={PACKAGE}
@@ -179,14 +173,10 @@ class PackagingError(Exception):
     pass
 
 
-def load_gtk_packager():
-    """Reuse the retained GTK packager's mode normalisation and size helpers."""
-    spec = importlib.util.spec_from_file_location("entropy_package_deb", SCRIPTS / "package-deb.py")
-    if spec is None or spec.loader is None:
-        raise PackagingError("cannot load scripts/package-deb.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def tree_size_kib(root: Path) -> int:
+    total = sum(path.stat().st_size for path in root.rglob("*")
+                if path.is_file() and not path.is_symlink())
+    return total // 1024 + 1
 
 
 def glibc_requirement(readelf_versions: str) -> Tuple[int, int]:
@@ -229,7 +219,12 @@ def copy_stage(stage: Path, install: Path, executables: Iterable[str]) -> None:
 
 def normalize_modes(root: Path) -> None:
     """dpkg installs modes verbatim: directories 0755, files 0644 or 0755."""
-    load_gtk_packager().normalize_modes(root)
+    root.chmod(0o755)
+    for path in root.rglob("*"):
+        if path.is_symlink():
+            continue
+        mode = path.stat().st_mode
+        path.chmod(0o755 if stat.S_ISDIR(mode) or mode & stat.S_IXUSR else 0o644)
 
 
 def assemble(binary: Path, input_helper: Path, stage: Path, version: str, scratch: Path,
@@ -289,7 +284,7 @@ def assemble(binary: Path, input_helper: Path, stage: Path, version: str, scratc
             package=PACKAGE,
             version=version,
             depends=depends_line(max(binary_glibc(source) for source, _ in binaries)),
-            installed_kib=load_gtk_packager().tree_size_kib(root),
+            installed_kib=tree_size_kib(root),
         ),
         encoding="utf-8",
     )

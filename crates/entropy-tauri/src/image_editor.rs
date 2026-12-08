@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Native single-image Crop / Resize / Rotate editor session.
 //!
-//! Port of the GTK visual editor (`entropy-app/src/image_editor.rs`). Rust
-//! owns the selected file and every decision: it decodes the image with the
-//! engine's bounded, EXIF-orienting loader, keeps the *true oriented*
+//! Rust owns the selected file and every decision: the engine's bounded decoder
+//! applies EXIF orientation and keeps the *true oriented*
 //! dimensions, and hands the dedicated `image-editor` WebView only an opaque
 //! session id, display metadata and a downscaled RGBA preview (longest edge
 //! [`PREVIEW_MAX`]) through a session-checked command. The renderer returns a
 //! typed [`EditInput`] in true-image pixels, which is validated here and
-//! turned into the same [`OperationOptions`] the GTK editor produced.
+//! turned into [`OperationOptions`].
 //!
 //! A preview that cannot be decoded (HEIC/AVIF need external engines) falls
-//! back to the numeric operation dialog, exactly like the GTK path. There is
+//! back to the numeric operation dialog. There is
 //! at most one pending session; cancel, close or a successful submit revoke
 //! it, a failed submit keeps it so the form stays intact.
 
@@ -43,7 +42,7 @@ const URL: &str = "image-editor.html";
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest preview edge; the full image is never sent to the UI.
 const PREVIEW_MAX: u32 = 1400;
-/// The GTK resize spin buttons allowed up to four times the original edge.
+/// Resize allows up to four times the original edge.
 const RESIZE_MAX_FACTOR: u32 = 4;
 
 /// Which of the three edits the editor performs.
@@ -419,7 +418,7 @@ fn with_session<R>(
 // Edit validation
 // ---------------------------------------------------------------------------
 
-/// Turn the renderer's edit into typed options. Mirrors the GTK apply rules:
+/// Turn the renderer's edit into typed options. Apply rules:
 /// a no-op edit is rejected, everything else must fit the true image.
 fn build_options(
     mode: Mode,
@@ -683,7 +682,7 @@ mod tests {
         assert!(build_options(Mode::Crop, DIMS, &crop(0, 60, 50, 50)).is_err());
         assert!(build_options(Mode::Crop, DIMS, &crop(0, 0, 0, 50)).is_err());
         assert!(build_options(Mode::Crop, DIMS, &crop(u32::MAX, 0, 1, 1)).is_err());
-        // The full image is a no-op, like GTK's disabled apply.
+        // The full image is a no-op: apply stays disabled.
         assert!(build_options(Mode::Crop, DIMS, &crop(0, 0, 200, 100)).is_err());
     }
 

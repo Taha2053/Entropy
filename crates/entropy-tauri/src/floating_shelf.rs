@@ -2,8 +2,7 @@
 //! Floating shelf: a persistent utility window that collects file paths and
 //! hands them to other applications as native Copy-only file drags.
 //!
-//! Port of the GTK shelf (`entropy-app/src/floating_shelf.rs`). Rust owns the
-//! model: absolute paths never reach the dedicated `shelf` WebView, which gets
+//! Rust owns the model: absolute paths never reach the `shelf` WebView, which gets
 //! opaque row ids plus display text and can only name a row id.
 //!
 //! * **Entry**: [`show`] validates the selection as one transaction, merges it

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Bounded, byte-preserving local Copy, Duplicate and Move.
 //!
-//! Frontend-independent: the GTK queue and the Tauri queue both run
+//! Frontend-independent: the Tauri file-action queue runs
 //! [`perform_file_action`] on a worker thread. Sources are revalidated as
 //! regular files or directories, copies are staged next to their destination
 //! and published without replacing anything, collisions get a new name, and a

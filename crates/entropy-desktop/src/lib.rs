@@ -2,9 +2,9 @@
 //! Frontend-independent desktop integration for Entropy.
 //!
 //! Owns everything the application does outside its toolkit: private-engine
-//! job execution, content detection, and the native hold/drag triggers. Both
-//! the GTK application and the Tauri application drive this crate. Native desktop
-//! APIs live here behind platform guards; GTK and libadwaita remain frontend-only.
+//! job execution, content detection, and the native hold/drag triggers. The Tauri
+//! application drives this crate. Native desktop APIs live here behind platform
+//! guards; UI toolkit code stays in `entropy-tauri`.
 
 pub mod desktop_trigger;
 pub mod engine;

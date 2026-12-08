@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Native PDF organizer session.
 //!
-//! Port of the GTK organizer workspace. Every PDF operation stays in the shared
+//! Every PDF operation stays in the shared
 //! engine `OrganizerDocument`; this module owns the window, the native pickers,
 //! the bounded Ghostscript page previews and the one session the dedicated
 //! `pdf-organizer` WebView talks to. The renderer only ever sees an opaque
@@ -51,7 +51,7 @@ const EVENT_VIEW: &str = "pdf-organizer:view";
 /// A window whose renderer never announces readiness is torn down after this.
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 
-// Preview bounds: identical to the retained GTK organizer.
+// Preview bounds: fixed limits for the organizer.
 const THUMBNAIL_CACHE_LIMIT: u64 = 128 * 1024 * 1024;
 const THUMBNAIL_WIDTH: u32 = 160;
 const THUMBNAIL_HEIGHT: u32 = 208;

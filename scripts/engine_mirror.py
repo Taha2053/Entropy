@@ -45,6 +45,6 @@ def fetch(name: str, sha256: str, destination: Path) -> bool:
         return False
     with source.open("rb") as src, destination.open("xb") as out:
         shutil.copyfileobj(src, out, length=1024 * 1024)
-    # stderr: callers such as fetch-innosetup.py print a result path on stdout.
+    # stderr: callers such as fetch-windows-engines.py print a result path on stdout.
     print(f"  using mirror copy of {name}", file=sys.stderr)
     return True

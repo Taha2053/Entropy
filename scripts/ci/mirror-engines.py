@@ -35,9 +35,8 @@ LOCK_GLOBS = (
     "packaging/engines/*.lock.json",
     "packaging/windows/engines.lock.json",
     "packaging/windows/llvm-mingw.lock.json",
-    "packaging/windows/innosetup.lock.json",
 )
-SKIPPED_LOCKS = {"ubuntu-debs.lock.json", "linux-toolchain.lock.json"}
+SKIPPED_LOCKS = {"ubuntu-debs.lock.json"}
 MAX_BYTES = 2 * 1024**3 - 1
 
 

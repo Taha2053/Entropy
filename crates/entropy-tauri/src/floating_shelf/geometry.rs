@@ -2,9 +2,7 @@
 //! Pure placement geometry for the floating shelf.
 //!
 //! All values are physical screen pixels. Areas are `(left, top, right,
-//! bottom)`. The rules are those of the GTK shelf
-//! (`entropy-app/src/desktop_trigger/window.rs`), applied to the native
-//! window frame because the Tauri shelf has no client-side shadow.
+//! bottom)`. Placement uses the native window frame: there is no client-side shadow.
 
 /// Physical `(left, top, right, bottom)` rectangle.
 pub type Area = (i32, i32, i32, i32);

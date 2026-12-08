@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Native operation configuration dialog.
 //!
-//! Ports the GTK generic operation dialog (`entropy-app/src/operation_dialog.rs`):
-//! the same per-operation controls, defaults, format lists, page-range parsing,
-//! output naming and collision choices, now as one dedicated `operation`
-//! WebView. The operation, the verified files and the settings snapshot stay in
+//! The `operation` WebView handles per-operation controls and defaults,
+//! format selection, page ranges, output naming and collision choices.
+//! The operation, the verified files and the settings snapshot stay in
 //! Rust; the renderer receives an opaque session id plus form/display metadata
 //! (never a path) and submits a typed [`SubmitInput`] that this module turns
 //! into the exact core [`JobRequest`].
@@ -41,7 +40,7 @@ const URL: &str = "operation.html";
 /// A window whose renderer never announces readiness is torn down after this.
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// GTK spin-button ceilings, kept as explicit server-side bounds.
+/// Numeric ceilings, kept as explicit server-side bounds.
 const SPIN_MAX: u32 = 1_000_000;
 const SIZE_MAX: u32 = 100_000;
 const ARCHIVE_LEVEL_MAX: u32 = 9;
@@ -55,7 +54,7 @@ const MAX_DISPLAY_NAMES: usize = 4;
 // Typed choices
 // ---------------------------------------------------------------------------
 
-/// Output format ids; the wire strings are the GTK combo ids.
+/// Output format ids; the wire strings are the stable ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FormatId {
@@ -168,7 +167,7 @@ impl PresetId {
     }
 }
 
-/// Rotation choices; the wire ids are the GTK combo ids (`"270"` is 90° CCW).
+/// Rotation choices; the wire ids are stable (`"270"` is 90° CCW).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AngleId {
     #[serde(rename = "90")]
@@ -443,7 +442,7 @@ pub struct SubmitInput {
 }
 
 // ---------------------------------------------------------------------------
-// Format and form construction (GTK defaults preserved verbatim)
+// Format and form construction (defaults preserved verbatim)
 // ---------------------------------------------------------------------------
 
 type FormatList = &'static [(FormatId, &'static str)];
@@ -521,7 +520,7 @@ const ARCHIVE_FORMATS: FormatList = &[
     (FormatId::Targz, "GZIP Tarball (.tar.gz)"),
 ];
 
-/// Output formats and the preselected one per input kind (GTK `populate_formats`).
+/// Output formats and the preselected one per input kind (see the format tables).
 fn formats_for(kind: FileKind) -> (Vec<Choice<FormatId>>, Option<FormatId>) {
     let (list, default): (FormatList, FormatId) = match kind {
         FileKind::Image => (IMAGE_FORMATS, FormatId::Webp),
@@ -533,7 +532,7 @@ fn formats_for(kind: FileKind) -> (Vec<Choice<FormatId>>, Option<FormatId>) {
         FileKind::Spreadsheet => (SPREADSHEET_FORMATS, FormatId::Xlsx),
         FileKind::Subtitle => (SUBTITLE_FORMATS, FormatId::Srt),
         FileKind::Archive => (ARCHIVE_FORMATS, FormatId::Zip),
-        // GTK offered an empty list here: Run reports "Choose an output format".
+        // The list is empty here: Run reports "Choose an output format".
         FileKind::Directory | FileKind::Unknown => return (Vec::new(), None),
     };
     (
@@ -1024,7 +1023,7 @@ fn build_options(
 }
 
 /// Output location from settings, the user's collision choice, and the
-/// `<original>_<action>` suffix; identical to the GTK dialog.
+/// `<original>_<action>` suffix; shared by every dialog.
 fn build_request(
     op: OperationId,
     files: &[DetectedFile],

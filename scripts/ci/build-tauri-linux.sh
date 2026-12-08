@@ -1,20 +1,15 @@
 #!/usr/bin/env bash
-# Build the experimental Tauri-frontend Ubuntu package (entropy-tauri_<debversion>_amd64.deb).
+# Build the Entropy Ubuntu package (entropy-tauri_<debversion>_amd64.deb).
 #
 #   scripts/ci/build-tauri-linux.sh <version> <outdir> [--stage <engine-stage-dir>]
 #
-# The retained GTK release (scripts/ci/build-linux-release.sh, package `entropy`, /opt/entropy) is
-# not touched: this package is `entropy-tauri`, installs under /opt/entropy-tauri and ships
-# /usr/bin/entropy-tauri. Steps:
 #   1. engine stage: --stage <dir> reuses an already staged and verified tree (engines/, lib/,
-#      share/ beside share/entropy/engine-manifest.json). Without it the pinned Ubuntu 24.04
-#      container of the GTK release builds one (docker required): every engine pin and every
-#      locked Ubuntu .deb is SHA-256 checked, exactly as for the GTK package.
+#      share/ beside share/entropy/engine-manifest.json). Without it a pinned Ubuntu 24.04
+#      container builds one (docker required), verifying the engine and Ubuntu .deb checksums.
 #   2. frontend: `npm ci --ignore-scripts` + `npm run build` in crates/entropy-tauri/ui
 #      (ENTROPY_SKIP_NPM_CI=1 keeps an existing node_modules). The lockfile pins every package.
-#   3. Build the locked release binaries in their own target dir (default <repo>/target/tauri)
-#      without replacing the GTK binary of the same name. `custom-protocol` embeds ui/dist
-#      into entropy-tauri; entropy-input is the separate Wayland helper.
+#   3. Build the locked release binaries (default <repo>/target/tauri). `custom-protocol`
+#      embeds ui/dist into entropy-tauri; entropy-input is the separate Wayland helper.
 #   4. scripts/package-tauri-deb.py re-verifies the stage manifest/hashes and assembles the .deb.
 #
 # The host needs: node + npm, rust (rust-version from Cargo.toml), python3, dpkg-deb, readelf and
@@ -24,8 +19,8 @@
 # scripts/package-tauri-deb.py); nothing is downloaded at install or run time. The libc6
 # requirement is the higher of Ubuntu 24.04's (2.39) and the two binaries' requirements.
 #
-# Environment: CARGO_TARGET_DIR, ENTROPY_CACHE_DIR / ENTROPY_WORK_DIR (forwarded to the
-# container build), SOURCE_DATE_EPOCH (default: HEAD commit time), ENTROPY_SKIP_NPM_CI.
+# Environment: CARGO_TARGET_DIR, ENTROPY_CACHE_DIR / ENTROPY_WORK_DIR (for the
+# engine stage), SOURCE_DATE_EPOCH (default: HEAD commit time), ENTROPY_SKIP_NPM_CI.
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -60,7 +55,7 @@ if [ -z "$stage" ]; then
   trap 'rm -rf "$holder"' EXIT
   stage="$holder/stage"
   step "Building the pinned private engine stage"
-  "$repo/scripts/ci/build-linux-release.sh" --stage-only "$stage"
+  "$repo/scripts/ci/stage-linux-engines.sh" "$stage"
 fi
 [ -f "$stage/share/entropy/engine-manifest.json" ] || die "$stage has no share/entropy/engine-manifest.json"
 

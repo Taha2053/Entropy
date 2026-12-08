@@ -267,7 +267,7 @@ impl Default for StateMachineConfig {
     }
 }
 ///
-/// Designed for a ~16 ms poll loop. Operates without GTK/X11 dependencies or system clock calls;
+/// Designed for a ~16 ms poll loop. Operates without UI-toolkit or X11 dependencies or system clock calls;
 /// all time is injected via `Duration` elapsed/now parameters.
 #[derive(Debug)]
 pub struct HoldStateMachine {

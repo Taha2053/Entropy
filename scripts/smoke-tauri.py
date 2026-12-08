@@ -301,8 +301,6 @@ def main() -> int:
         environment["HOME"] = home
         environment["XDG_SESSION_TYPE"] = "x11"
         environment.update(QT_ACCESSIBILITY="1", QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1", NO_AT_BRIDGE="0", KWIN_COMPOSE="N", QT_XCB_GL_INTEGRATION="none")
-        environment.pop("APPIMAGE", None)
-        environment.pop("APPDIR", None)
         if args.check_settings or native_checks:
             config_directory = Path(os.environ["XDG_CONFIG_HOME"]) / "entropy"
             config_directory.mkdir(parents=True, exist_ok=True)

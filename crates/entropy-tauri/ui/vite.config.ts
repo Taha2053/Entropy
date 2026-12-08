@@ -27,7 +27,7 @@ export default defineConfig(({ command, mode }) => ({
     port: 1420,
     strictPort: true,
     fs: {
-      // The shelf inlines the bundled symbolic icons from the repository's data/icons.
+      // The dev server may read files from the repository root.
       allow: [resolve(__dirname, "../../..")],
     },
   },

@@ -175,8 +175,8 @@ fn forward_events(app: AppHandle, service: Arc<ProcessingService>) {
                 return;
             }
             Err(entropy_desktop::processing::TryRecvError::Empty) => {
-                // Engine verification has no readiness event in the retained
-                // GTK bridge. Once ready, blocking_recv eliminates idle wakes.
+                // Engine verification has no readiness event.
+                // Once ready, blocking_recv eliminates idle wakes.
                 thread::sleep(Duration::from_millis(30));
             }
         }

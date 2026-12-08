@@ -4,7 +4,6 @@ members = [
     "crates/entropy-input",
     "crates/entropy-engine",
     "crates/entropy-desktop",
-    "crates/entropy-app",
     "crates/entropy-tauri",
 ]
 resolver = "3"
@@ -15,7 +14,7 @@ edition = "2024"
 rust-version = "1.97"
 license = "AGPL-3.0-or-later"
 authors = ["Entropy contributors"]
-repository = "https://example.invalid/entropy"
+repository = "https://github.com/Taha2053/Entropy"
 
 [workspace.dependencies]
 cfb = "=0.16.0"
@@ -29,10 +28,8 @@ flate2 = "=1.1.11"
 encoding_rs = "=0.8.35"
 evdev = "0.13"
 goblin = "=0.10.0"
-gtk = { package = "gtk4", version = "=0.11.5", features = ["v4_14"] }
 infer = "=0.22.0"
 image = { version = "=0.25.10", default-features = false, features = ["avif", "bmp", "jpeg", "png", "tiff", "webp"] }
-adw = { package = "libadwaita", version = "=0.9.2", features = ["v1_5"] }
 libc = "=0.2.191"
 little_exif = "=0.6.23"
 krilla = { version = "=0.8.2", default-features = false }

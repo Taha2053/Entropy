@@ -8,8 +8,8 @@ use std::path::PathBuf;
 
 /// Resolve the directory that contains `share/entropy/engine-manifest.json`.
 ///
-/// Honours `ENTROPY_INSTALL_ROOT` first, then the AppImage mount and the
-/// executable's own directory/prefix, then the distro location.
+/// Honours `ENTROPY_INSTALL_ROOT` first, then the executable's own directory/prefix,
+/// then the distro location.
 pub fn install_root() -> Result<PathBuf, String> {
     if let Some(configured) = std::env::var_os("ENTROPY_INSTALL_ROOT") {
         let root = PathBuf::from(configured);
@@ -20,9 +20,6 @@ pub fn install_root() -> Result<PathBuf, String> {
     }
 
     let mut candidates = Vec::new();
-    if let Some(appdir) = std::env::var_os("APPDIR") {
-        candidates.push(PathBuf::from(appdir).join("usr"));
-    }
     if let Ok(executable) = std::env::current_exe()
         && let Some(directory) = executable.parent()
     {

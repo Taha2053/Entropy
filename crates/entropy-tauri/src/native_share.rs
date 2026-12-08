@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Native Share and Send via Bluetooth for the wheel's file actions.
 //!
-//! The transport lives in `entropy_desktop::share` (shared with the GTK
-//! frontend). This module supplies the Tauri side of its host interface (main
+//! The transport lives in `entropy_desktop::share` (the shared native
+//! transport). This module supplies the Tauri side of its host interface (main
 //! thread dispatch and the share sheet's owner window), keeps the frontend
 //! informed through `status:info` / `status:error`, and never exposes paths.
 //!

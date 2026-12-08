@@ -43,7 +43,7 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_millis(150);
 const PRESS_PROBE_TIMEOUT: Duration = Duration::from_millis(600);
 /// Explorer updates the selection on mouse-down; ask UI Automation once more after this.
 const PRESS_PROBE_RETRY: Duration = Duration::from_millis(80);
-/// The OLE drop is delivered to GTK on release; only cancel a leftover wheel after this.
+/// The OLE drop is delivered to the frontend on release; only cancel a leftover wheel after this.
 const RELEASE_GRACE: Duration = Duration::from_millis(250);
 const MIN_DRAG_THRESHOLD_PX: u32 = 4;
 const MAX_DRAG_THRESHOLD_PX: u32 = 64;

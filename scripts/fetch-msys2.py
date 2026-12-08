@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Fetch MSYS2 UCRT64 packages and their dependency closure into a sysroot.
 
-Build-time only: provides the Windows GTK/libadwaita runtime and the native
-codec CLIs (libheif, libarchive, libjpeg-turbo) for cross-compiling and
-packaging Entropy for Windows. Nothing here runs on users' machines.
+Build-time only: provides the native codec CLIs and libraries (libheif,
+libarchive, libjpeg-turbo) for cross-compiling and packaging Entropy for
+Windows. Nothing here runs on users' machines.
 
 Every package is checked against the SHA-256 recorded in the signed MSYS2
 repository database, and the resolved set is written to a lock file
@@ -12,7 +12,7 @@ license-reviewable.
 
 Usage:
     scripts/fetch-msys2.py --sysroot /tmp/entropy-win/sysroot \
-        --lock packaging/windows/msys2.lock.json gtk4 libadwaita libheif ...
+        --lock packaging/windows/msys2.lock.json libheif libarchive ...
     scripts/fetch-msys2.py --sysroot ... --from-lock packaging/windows/msys2.lock.json
 """
 

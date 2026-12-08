@@ -11,7 +11,7 @@
 //!   choose the action. URIs are decoded to raw path bytes (no lossy UTF-8).
 //!   Tauri's own drop event stays a fallback if WebKit re-registers.
 //! * **Placement**: monitor ∩ `_NET_WORKAREA`, above/sticky/all desktops via
-//!   the same EWMH messages as the GTK shelf.
+//!   EWMH messages.
 
 use std::cell::RefCell;
 use std::path::PathBuf;

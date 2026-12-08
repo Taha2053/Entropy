@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Pure radial wheel geometry shared by every frontend.
 //!
-//! The wheel's pointer hit-testing is identical in the GTK and web frontends,
+//! The wheel's pointer hit-testing is shared by the Rust and web layers,
 //! so it lives here: no toolkit, no allocation, deterministic.
 
 use std::f64::consts::TAU;

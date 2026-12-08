@@ -53,8 +53,6 @@ def main():
     status.Set("org.a11y.Status", "ScreenReaderEnabled", dbus.Boolean(True))
     environment = os.environ.copy()
     environment.update(QT_ACCESSIBILITY="1", QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1", NO_AT_BRIDGE="0", XDG_SESSION_TYPE="x11", GDK_SCALE="1", GDK_DPI_SCALE="1", QT_SCALE_FACTOR="1", KWIN_COMPOSE="N", QT_XCB_GL_INTEGRATION="none")
-    environment.pop("APPIMAGE", None)
-    environment.pop("APPDIR", None)
 
     def pump():
         while GLib.MainContext.default().pending():

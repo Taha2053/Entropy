@@ -1157,7 +1157,7 @@ fn hide_window(window: &tauri::WebviewWindow, was_standalone: bool) {
 }
 
 /// Show an explicitly requested wheel (CLI file arguments) centered on a
-/// physical root point, focused like the GTK standalone overlay.
+/// physical root point, focused for explicit sessions.
 ///
 /// The session is separate from daemon hold and drag: it needs the renderer's
 /// listeners ([`wheel_ready`]), a complete readable selection, and at least one
@@ -1352,7 +1352,7 @@ pub fn cancel_pending_drag(app: &tauri::AppHandle) {
     }
 }
 
-/// Same place as the GTK overlay: physical size follows the display scale.
+/// Physical size follows the display scale.
 pub fn configured_size(settings: &Settings) -> (u32, u32) {
     window_size(settings.wheel_size)
 }

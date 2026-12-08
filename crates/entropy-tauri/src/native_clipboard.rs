@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Native clipboard for the wheel's Copy and Copy path actions.
 //!
-//! Semantics mirror the GTK frontend (`entropy-app/src/file_actions.rs`): the
-//! selection is revalidated as one local transaction, files are offered as a
+//! The selection is revalidated as one local transaction, files are offered as a
 //! Copy only (never Cut/Move), and path bytes are published verbatim. Nothing
 //! here resolves symlinks, normalizes paths, or substitutes U+FFFD.
 //!

@@ -36,7 +36,7 @@ pub enum DaemonUiResponse {
     ActionReady { request_id: u64, ready: bool },
     DropAccepted { transaction_id: u64, success: bool },
 }
-/// Messages sent from the background desktop trigger thread to the GTK main loop.
+/// Messages sent from the background desktop trigger thread to the UI thread.
 #[derive(Debug, Clone)]
 pub enum DaemonUiMessage {
     ShowOverlay {

@@ -1,8 +1,0 @@
-{
-  "name": "appimagetool-x86_64.AppImage",
-  "version": "continuous-runtime-fedfad5",
-  "runtime_commit": "fedfad5",
-  "url": "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage",
-  "sha256": "62aebc77c2149e96b593b94da9bbd1881e0984a56399ff6d7a03b7ddd7c9ce68",
-  "source": "https://github.com/AppImage/appimagetool/releases/tag/continuous"
-}

@@ -5,9 +5,9 @@
 //! # Architecture and Invariants
 //! - **Dedicated Worker Thread**: Owns a multi-threaded Tokio runtime running on
 //!   a named background thread (`entropy-processing-worker`).
-//! - **Non-Blocking UI Integration**: GTK polls a bounded Tokio receiver on the
-//!   main thread via [`ProcessingService::try_recv`].
-//! - **Strict Thread Separation**: No GTK/GLib objects or handles cross thread
+//! - **Non-Blocking UI Integration**: the frontend drains a bounded Tokio receiver
+//!   without blocking its UI thread via [`ProcessingService::try_recv`].
+//! - **Strict Thread Separation**: No UI-toolkit objects or handles cross thread
 //!   boundaries. The worker communicates purely via standard and Tokio channels.
 //! - **Verified Engine Bundle**: Engines are loaded strictly from an absolute
 //!   installation root via [`EngineBundle`]. Host `PATH` is never queried.
@@ -119,7 +119,7 @@ impl std::error::Error for ProcessingError {}
 /// Asynchronous processing bridge service.
 ///
 /// Owns a command sender to dispatch requests to a background Tokio worker thread
-/// and an event receiver from which GTK can poll processing lifecycle events.
+/// and an event receiver from which the frontend can poll processing lifecycle events.
 pub struct ProcessingService {
     command_tx: tokio::sync::mpsc::Sender<Command>,
     event_rx: Mutex<tokio::sync::mpsc::Receiver<Event>>,
@@ -130,7 +130,7 @@ pub struct ProcessingService {
 
 impl ProcessingService {
     /// Start asynchronous verification of the private engine bundle and then
-    /// register all processing backends. Expensive hashing never blocks GTK.
+    /// register all processing backends. Expensive hashing never blocks the UI thread.
     ///
     /// # Errors
     /// Returns [`EngineError::ManifestInvalid`] when `install_root` is not absolute.
@@ -374,7 +374,7 @@ impl ProcessingService {
 
     /// Try to receive the next event without blocking.
     ///
-    /// Call this from the GTK main loop (e.g. within a glib timeout or idle callback).
+    /// Call this from the UI thread's event loop (e.g. a timeout or idle callback).
     pub fn try_recv(&self) -> Result<Event, TryRecvError> {
         match self.event_rx.lock() {
             Ok(mut rx) => rx.try_recv().map_err(|error| match error {

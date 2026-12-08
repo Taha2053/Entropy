@@ -100,7 +100,6 @@ class MirrorEnumerationTests(unittest.TestCase):
         for artifact in win["artifacts"].values():
             self.assertIn(artifact["filename"], names)
         self.assertIn("llvm-mingw", " ".join(names))
-        self.assertTrue(any(n.startswith("innosetup-") for n in names))
         self.assertFalse(any(n.endswith(".pkg.tar.zst") for n in names))
 
         out = io.StringIO()

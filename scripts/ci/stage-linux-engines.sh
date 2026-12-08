@@ -1,97 +1,42 @@
 #!/usr/bin/env bash
-# Build the Entropy Ubuntu .deb from a clean checkout, with no input from the developer machine.
+# Build the verified private Linux engine stage in the pinned Ubuntu 24.04 container.
 #
-#   scripts/ci/build-linux-release.sh <version> <outdir>
-#   scripts/ci/build-linux-release.sh --stage-only <stage-dir>   # only the verified private engine stage
-#   scripts/ci/build-linux-release.sh --refresh-lock     # maintainers: re-resolve ubuntu-debs.lock.json
+#   scripts/ci/stage-linux-engines.sh <stage-dir>
+#   scripts/ci/stage-linux-engines.sh --refresh-lock
 #
-# Produces <outdir>/entropy_<debversion>_amd64.deb and prints its SHA-256. <version> is the
-# upstream version (e.g. 0.2.0, 0.2.0-rc.1); a "-" becomes "~" so prereleases sort before the
-# release (0.2.0~rc.1).
-#
-# The build runs inside the Ubuntu 24.04 image pinned by digest in packaging/engines/ubuntu-debs.lock.json,
-# so the host (a CI runner or a developer machine) contributes nothing but docker and the checkout.
-# Inside the container, as root:
-#   1. every apt package (toolchain, GTK runtime, LibreOffice, libheif, libarchive, jpegtran and all
-#      their libraries) is installed at the exact version of a dated Ubuntu snapshot, and its .deb
-#      SHA-256 is checked against packaging/engines/ubuntu-debs.lock.json first;
-#   2. rustup-init (checksum pinned in packaging/engines/linux-toolchain.lock.json) installs the toolchain;
-#   3. FFmpeg, PDFium (pinned binaries), QPDF and Ghostscript (pinned sources, built here) are fetched
-#      through scripts/fetch-*.py, which verify their SHA-256 pins;
-#   4. scripts/ci/component_metadata.py derives provenance for the Ubuntu-sourced libraries from dpkg and
-#      refuses to bundle any file that no locked package owns;
-#   5. scripts/stage-engines.py stages the private engine bundle, `cargo build --release --locked`
-#      builds the app, scripts/package-appimage.py assembles and smoke-tests the AppDir, and
-#      scripts/package-deb.py wraps it.
-#
-# Environment:
-#   ENTROPY_CACHE_DIR   downloads and build caches (default ~/.cache/entropy-ci): apt archives, rustup,
-#                       cargo registry, verified engine downloads/builds. Safe to cache between runs.
-#   CARGO_TARGET_DIR    cargo target directory (default <repo>/target, which CI caches).
-#   ENTROPY_WORK_DIR    scratch space for staging and packaging (default a fresh mktemp dir; removed on
-#                       exit unless ENTROPY_KEEP_WORK=1). Needs about 5 GiB.
-#   SOURCE_DATE_EPOCH   packaging timestamp (default: the HEAD commit time).
-#   RUSTUP_DIST_SERVER  optional rustup mirror, forwarded into the container.
-#   ENTROPY_KEEP_CONTAINER=1  keep the stopped container (entropy-ci-linux-build) for debugging.
-# A source archive already present in $ENTROPY_CACHE_DIR/downloads under its lock-file name is used for
-# QPDF/Ghostscript instead of being downloaded again (its SHA-256 is still verified).
+# ENTROPY_CACHE_DIR caches verified archives and builds; ENTROPY_WORK_DIR overrides the
+# scratch directory. Set ENTROPY_KEEP_WORK=1 or ENTROPY_KEEP_CONTAINER=1 to retain them.
 set -euo pipefail
 shopt -s inherit_errexit
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 debs_lock="$repo/packaging/engines/ubuntu-debs.lock.json"
-toolchain_lock="$repo/packaging/engines/linux-toolchain.lock.json"
 
-die() { echo "build-linux-release: $*" >&2; exit 1; }
+die() { echo "stage-linux-engines: $*" >&2; exit 1; }
 step() { echo; echo "=== $* ($(date +%H:%M:%S))"; }
 
 # ------------------------------------------------------------------------------------------ host side
 host_main() {
   command -v docker >/dev/null 2>&1 || die "docker is required (the build runs in a pinned ubuntu:24.04 container)"
   command -v python3 >/dev/null 2>&1 || die "python3 is required on the host to read the lock"
-  local image refresh=0 version="" out="" stage_only=0 stage_out="" inner_mode=build
+  local image
   image=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["base_image"])' "$debs_lock")
-
-  if [ "${1:-}" = "--refresh-lock" ]; then
-    refresh=1
-  elif [ "${1:-}" = "--stage-only" ]; then
-    # Engine stage only (no app build, no package): consumed by scripts/ci/build-tauri-linux.sh.
-    [ $# -eq 2 ] || die "usage: $0 --stage-only <stage-dir>"
-    stage_only=1 inner_mode=stage
-    stage_out=$(realpath -m "$2")
-    out=$(dirname "$stage_out")
-  else
-    [ $# -eq 2 ] || die "usage: $0 <version> <outdir> | --stage-only <stage-dir> | --refresh-lock"
-    version=$1
-    [[ $version =~ ^[0-9][0-9A-Za-z.+~-]*$ ]] || die "version '$version' is not a valid package version"
-    out=$(realpath -m "$2")
+  [ $# -eq 1 ] || die "usage: $0 <stage-dir> | --refresh-lock"
+  if [ "$1" = "--refresh-lock" ]; then
+    exec docker run --rm --init -e ENTROPY_CI_INNER=refresh -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+      -v "$repo:$repo" -w "$repo" "$image" bash "$repo/scripts/ci/stage-linux-engines.sh"
   fi
-
-  local cache work target
+  local stage_out out cache work
+  stage_out=$(realpath -m "$1")
+  [ ! -e "$stage_out" ] && [ ! -L "$stage_out" ] || die "$stage_out already exists; refusing to overwrite"
+  out=$(dirname "$stage_out")
   cache=$(realpath -m "${ENTROPY_CACHE_DIR:-$HOME/.cache/entropy-ci}")
-  target=$(realpath -m "${CARGO_TARGET_DIR:-$repo/target}")
-  mkdir -p "$cache"
+  mkdir -p "$cache" "$out"
   # A release mirror prefetched by scripts/ci/prefetch-mirror.sh; fetchers verify every SHA-256 anyway.
   if [ -z "${ENTROPY_ENGINE_MIRROR:-}" ] && [ -d "$cache/mirror" ]; then export ENTROPY_ENGINE_MIRROR="$cache/mirror"; fi
-
-  if [ "$refresh" = 1 ]; then
-    exec docker run --rm --init -e ENTROPY_CI_INNER=refresh -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
-      -v "$repo:$repo" -w "$repo" "$image" bash "$repo/scripts/ci/build-linux-release.sh" --refresh-lock
-  fi
-
-  local debversion=${version/-/\~}
-  if [ "$stage_only" = 1 ]; then
-    [ ! -e "$stage_out" ] && [ ! -L "$stage_out" ] || die "$stage_out already exists; refusing to overwrite"
-  else
-    [ ! -e "$out/entropy_${debversion}_amd64.deb" ] || die "$out/entropy_${debversion}_amd64.deb already exists; refusing to overwrite"
-  fi
-  mkdir -p "$out" "$target"
   work=$(realpath -m "${ENTROPY_WORK_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/entropy-ci-work.XXXXXX")}")
   mkdir -p "$work"
-
-  local epoch=${SOURCE_DATE_EPOCH:-$(git -C "$repo" log -1 --format=%ct 2>/dev/null || echo 1700000000)}
   local mounts=(-v "$repo:$repo:ro" -v "$cache:$cache" -v "$out:$out" -v "$work:$work")
-  mounts+=(-v "$target:$target")   # may be nested inside the read-only repo mount
   local passthrough=()
   if [ -n "${ENTROPY_ENGINE_MIRROR:-}" ]; then
     local mirror
@@ -99,7 +44,6 @@ host_main() {
     mounts+=(-v "$mirror:$mirror:ro")
     passthrough+=(-e "ENTROPY_ENGINE_MIRROR=$mirror")
   fi
-  [ -z "${RUSTUP_DIST_SERVER:-}" ] || passthrough+=(-e "RUSTUP_DIST_SERVER=$RUSTUP_DIST_SERVER")
 
   # ENTROPY_KEEP_CONTAINER=1 keeps the stopped container (named entropy-ci-linux-build) so a failed
   # build can be rerun with `docker start -a entropy-ci-linux-build` without reinstalling packages.
@@ -107,26 +51,17 @@ host_main() {
   [ "${ENTROPY_KEEP_CONTAINER:-0}" != 1 ] || lifetime=(--name entropy-ci-linux-build)
   set +e
   docker run "${lifetime[@]}" --init \
-    -e ENTROPY_CI_INNER="$inner_mode" -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
-    -e ENTROPY_CACHE_DIR="$cache" -e CARGO_TARGET_DIR="$target" -e ENTROPY_WORK_DIR="$work" \
-    -e SOURCE_DATE_EPOCH="$epoch" -e ENTROPY_VERSION="$version" -e ENTROPY_OUT="${stage_out:-$out}" \
-    "${passthrough[@]}" "${mounts[@]}" -w "$repo" "$image" bash "$repo/scripts/ci/build-linux-release.sh"
-  status=$?
+    -e ENTROPY_CI_INNER=stage -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+    -e ENTROPY_CACHE_DIR="$cache" -e ENTROPY_WORK_DIR="$work" -e ENTROPY_OUT="$stage_out" \
+    "${passthrough[@]}" "${mounts[@]}" -w "$repo" "$image" bash "$repo/scripts/ci/stage-linux-engines.sh"
+  local status=$?
   set -e
   if [ "${ENTROPY_KEEP_WORK:-0}" != 1 ]; then rm -rf "$work"; fi
   [ $status -eq 0 ] || exit $status
 
-  if [ "$stage_only" = 1 ]; then
-    [ -f "$stage_out/share/entropy/engine-manifest.json" ] || die "stage build finished without a manifest in $stage_out"
-    echo
-    echo "Staged engines at $stage_out"
-    return
-  fi
-  local deb="$out/entropy_${debversion}_amd64.deb"
-  [ -f "$deb" ] || die "build finished without producing $deb"
+  [ -f "$stage_out/share/entropy/engine-manifest.json" ] || die "stage build finished without a manifest in $stage_out"
   echo
-  echo "Built $deb"
-  sha256sum "$deb"
+  echo "Staged engines at $stage_out"
 }
 
 # ---------------------------------------------------------------------------------------- inner (root)
@@ -157,28 +92,6 @@ install_locked_packages() {
 }
 
 json_get() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); [d := d[k] for k in sys.argv[2].split(".")]; print(d)' "$1" "$2"; }
-
-install_rust() {
-  step "Installing the pinned Rust toolchain"
-  export RUSTUP_HOME="$cache/rustup" CARGO_HOME="$cache/cargo-home"
-  export PATH="$CARGO_HOME/bin:$PATH"
-  mkdir -p "$RUSTUP_HOME" "$CARGO_HOME"
-  if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
-    local init="$cache/downloads/rustup-init-$(json_get "$toolchain_lock" rustup.version)" url sha
-    url=$(json_get "$toolchain_lock" rustup.url); sha=$(json_get "$toolchain_lock" rustup.sha256)
-    mkdir -p "$cache/downloads"
-    if ! echo "$sha  $init" | sha256sum -c - >/dev/null 2>&1; then
-      curl -fsSL --retry 3 "$url" -o "$init"
-      echo "$sha  $init" | sha256sum -c -
-    fi
-    chmod +x "$init"
-    "$init" -y --no-modify-path --profile minimal --default-toolchain none
-  fi
-  rust_version=$(json_get "$toolchain_lock" rust_toolchain)
-  rustup toolchain install "$rust_version" --profile minimal --no-self-update
-  export RUSTUP_TOOLCHAIN="$rust_version"
-  rustc --version
-}
 
 # Prints the directory holding an engine build, fetching/building it on a cache miss.
 # $1 name, $2 lock, $3 fetch script; remaining args: the fetch command, to which the output path is appended.
@@ -279,32 +192,9 @@ stage_engines() {
     "${allow[@]}"
 }
 
-build_app() {
-  step "Building entropy-app (release, locked)"
-  export PKG_CONFIG_PATH=/usr/lib/x86_64-linux-gnu/pkgconfig:/usr/share/pkgconfig
-  export LIBRARY_PATH=/usr/lib/x86_64-linux-gnu
-  # build.rs stamps the commit; the checkout belongs to another user inside this container.
-  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
-  (cd "$repo" && cargo build --release --locked -p entropy-app)
-  binary="$CARGO_TARGET_DIR/release/entropy"
-  [ -x "$binary" ] || die "cargo did not produce $binary"
-}
-
-package_deb() {
-  step "Assembling and smoke-testing the AppDir"
-  appdir_root="$work/appimage"
-  python3 "$repo/scripts/package-appimage.py" --binary "$binary" --staged-engines "$stage" \
-    --output-dir "$appdir_root" --patchelf "$(command -v patchelf)" --source-date-epoch "$SOURCE_DATE_EPOCH"
-  rm -rf "$stage"
-  step "Building the .deb"
-  python3 "$repo/scripts/package-deb.py" --appdir "$appdir_root/io.entropy.Entropy.AppDir" \
-    --version "${ENTROPY_VERSION/-/\~}" --output-dir "$ENTROPY_OUT"
-  rm -rf "$appdir_root"
-}
-
 fix_ownership() {
   [ -n "${HOST_UID:-}" ] || return 0
-  chown -R "$HOST_UID:$HOST_GID" "$cache" "$CARGO_TARGET_DIR" "$work" "$ENTROPY_OUT" 2>/dev/null || true
+  chown -R "$HOST_UID:$HOST_GID" "$cache" "$work" "$ENTROPY_OUT" 2>/dev/null || true
 }
 
 inner_main() {
@@ -318,19 +208,12 @@ inner_main() {
   cache=$ENTROPY_CACHE_DIR work=$ENTROPY_WORK_DIR
   trap fix_ownership EXIT
   mkdir -p "$cache" "$work"
-  [ "${ENTROPY_CI_INNER}" = stage ] || mkdir -p "$ENTROPY_OUT"
   bootstrap_apt
   install_locked_packages
   build_engines
   stage_engines
-  if [ "${ENTROPY_CI_INNER}" = stage ]; then
-    step "Publishing the engine stage"
-    mv "$stage" "$ENTROPY_OUT"
-    return
-  fi
-  install_rust
-  build_app
-  package_deb
+  step "Publishing the engine stage"
+  mv "$stage" "$ENTROPY_OUT"
 }
 
 if [ -n "${ENTROPY_CI_INNER:-}" ]; then inner_main "$@"; else host_main "$@"; fi

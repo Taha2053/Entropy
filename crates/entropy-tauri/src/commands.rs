@@ -64,7 +64,7 @@ pub fn save_settings(
     }
     let startup_changed = {
         let state = app.state::<AppState>();
-        // Shortcut edits must pass the GTK settings window's checks. A save that
+        // Shortcut edits must pass the shortcut validator's checks. A save that
         // leaves the stored shortcuts untouched is never blocked by them.
         if state.settings.lock().expect("settings lock").shortcuts != settings.shortcuts {
             crate::shortcuts::validate(&settings.shortcuts)?;
@@ -82,7 +82,7 @@ pub fn save_settings(
         *state.settings.lock().expect("settings lock") = settings.clone();
         startup_changed
     };
-    // As in GTK, the settings save commits even if the OS integration fails.
+    // The settings save commits even if the OS integration fails.
     // Do not rewrite an existing installed launcher's entry on unrelated saves.
     let startup_result = if startup_changed {
         entropy_desktop::platform::set_autostart_enabled(settings.autostart_enabled)

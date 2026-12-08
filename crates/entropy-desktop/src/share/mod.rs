@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Native sharing shared by the GTK and Tauri frontends.
+//! Native sharing used by the Tauri frontend.
 //!
 //! * Linux: Share opens the installed BlueDevil or GNOME Bluetooth picker
 //!   (absolute host executable, explicit environment) with a validated, private
@@ -205,9 +205,9 @@ fn share_blocking(paths: &[PathBuf]) -> Result<(), String> {
     }
 }
 
-/// Host desktop services must not inherit AppImage loader/module overrides.
+/// Host desktop services must not inherit bundle loader/module overrides.
 /// Keep only session identity and localization; children resolve desktop helpers
-/// through the fixed host PATH, never an AppDir or caller-controlled PATH.
+/// through the fixed host PATH, never a bundle directory or caller-controlled PATH.
 #[cfg(unix)]
 fn host_command(executable: &Path) -> std::process::Command {
     let mut command = std::process::Command::new(executable);

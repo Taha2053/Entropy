@@ -345,7 +345,7 @@ fn property_read_units(budget: usize) -> u32 {
 }
 
 /// The only action ever negotiated: XdndActionCopy for an accepted status or a
-/// drop GTK executed as a real action, and no action otherwise.
+/// drop the frontend executed as a real action, and no action otherwise.
 fn negotiated_action(accepted: bool, copy_action: Atom) -> Atom {
     if accepted { copy_action } else { x11rb::NONE }
 }
@@ -361,7 +361,7 @@ struct ActiveDrag {
     drop_received: bool,
 }
 
-/// Only the latest GTK hit-test may authorize the current position/category.
+/// Only the latest frontend hit-test may authorize the current position/category.
 #[derive(Debug, Default)]
 struct ActionReadiness {
     request_id: Option<u64>,
@@ -1458,7 +1458,7 @@ impl XdndWorker {
     }
 
     fn send_xdnd_finished(&self, source_window: Window, success: bool) -> Result<(), XdndError> {
-        // Copy is reported only for a drop GTK accepted as a real action; a
+        // Copy is reported only for a drop the frontend accepted as a real action; a
         // rejection reports no action. Move and Link are never reported, so a
         // source never deletes or relocates its original.
         let finished = ClientMessageEvent::new(

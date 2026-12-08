@@ -29,7 +29,7 @@ pub enum CancelReason {
 }
 
 #[cfg(any(unix, test))]
-/// Revocable, single-use authorization for a GTK drop dispatch.
+/// Revocable, single-use authorization for a frontend drop dispatch.
 #[derive(Debug, Clone)]
 pub struct DropPermit {
     live: Arc<AtomicBool>,
@@ -70,7 +70,7 @@ pub enum TriggerEvent {
     PointerMoved { root_point: Point },
     /// Modifier state sampled while, and only while, a gesture is active.
     ModifiersChanged { modifiers: ModifierSnapshot },
-    /// GTK must test the current padded wheel, not an approximate native radius.
+    /// The frontend must test the current padded wheel, not an approximate native radius.
     CheckDropAction { request_id: u64, root_point: Point },
     /// The source dropped validated paths at a root-coordinate point.
     Commit {

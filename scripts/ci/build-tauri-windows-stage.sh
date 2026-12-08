@@ -6,7 +6,7 @@
 # Runs on Linux (it only downloads, SHA-256 verifies, extracts and stages; no Windows binary is
 # executed and no Wine is involved) and writes <outdir>/entropy-windows-engine-stage.tar plus its
 # .sha256. The installer itself is built from that tar on a native Windows runner by
-# scripts/build-tauri-windows.py. The pins are the same ones the GTK installer uses:
+# scripts/build-tauri-windows.py. The source pins are:
 #   packaging/windows/engines.lock.json   packaging/windows/msys2.lock.json
 #
 # Environment: ENTROPY_CACHE_DIR (default ~/.cache/entropy-ci; downloads/engines and msys2 are

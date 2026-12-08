@@ -4,7 +4,7 @@
 //! The settings schema is five fixed slots in `Settings::shortcuts`, with the
 //! legacy aliases `wheel_toggle` and `open_files`. Accelerators are GTK-style
 //! strings (`<Ctrl>o`, `space`, `Escape`). This module is the single parser:
-//! it validates edits exactly like the retained GTK settings window, and turns
+//! it validates edits strictly, and turns
 //! saved accelerators into DOM key tokens the renderer matches synchronously.
 //!
 //! The renderer never names a path or an operation. `run_local_shortcut` takes a
@@ -40,7 +40,7 @@ pub enum Slot {
 
 struct SlotSpec {
     slot: Slot,
-    /// Label used in validation messages (as in the GTK settings window).
+    /// Label used in validation messages (shown in the settings window).
     label: &'static str,
     /// Storage keys in read-priority order; the first is canonical.
     keys: &'static [&'static str],
@@ -241,8 +241,7 @@ fn dom_codes(key: &str) -> Vec<String> {
     vec![code]
 }
 
-/// Parse a GTK-style accelerator with the same accept/reject rules as the
-/// retained GTK settings window: optional `<Modifier>` prefixes, then one
+/// Parse a GTK-style accelerator with these accept/reject rules: optional `<Modifier>` prefixes, then one
 /// non-empty key that is a single non-control character or `[A-Za-z0-9_]+`.
 fn parse_accelerator(text: &str) -> Option<Accel> {
     let mut remainder = text.trim();
@@ -399,8 +398,8 @@ fn analyze(shortcuts: &HashMap<String, String>) -> Analysis<'static> {
     }
 }
 
-/// Edits that change the shortcut map must pass the same checks as the GTK
-/// settings window. Returns the joined messages on failure.
+/// Edits that change the shortcut map must pass the same checks as single
+/// edits. Returns the joined messages on failure.
 pub fn validate(shortcuts: &HashMap<String, String>) -> Result<(), String> {
     let analysis = analyze(shortcuts);
     if analysis.errors.is_empty() {

@@ -2,62 +2,19 @@
 //! Toolkit-free desktop platform integration: launcher, autostart, service menus.
 
 #[cfg(unix)]
-use std::ffi::OsString;
-#[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
 
 #[cfg(unix)]
 /// Resolves the stable launcher to use for desktop integrations.
-/// AppDir launches use `$APPDIR/AppRun`, AppImages use `$APPIMAGE`, and
-/// unbundled development builds fall back to `std::env::current_exe()`.
 pub fn resolve_launcher_executable() -> Result<PathBuf, String> {
-    if let Some(launcher) = resolve_appdir_launcher(std::env::var_os("APPDIR")) {
-        return Ok(launcher);
-    }
-    resolve_launcher_executable_from_env(std::env::var_os("APPIMAGE"), std::env::current_exe)
+    resolve_current_executable(std::env::current_exe)
 }
 
 #[cfg(unix)]
-fn resolve_appdir_launcher(appdir: Option<OsString>) -> Option<PathBuf> {
-    let appdir = appdir.filter(|value| !value.is_empty())?;
-    let path = PathBuf::from(appdir);
-    let base = if path.is_absolute() {
-        path
-    } else if let Ok(canon) = std::fs::canonicalize(&path) {
-        canon
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
-    } else {
-        path
-    };
-    let launcher = base.join("AppRun");
-    launcher.is_file().then_some(launcher)
-}
-
-#[cfg(unix)]
-/// Testable core of executable resolution.
-pub fn resolve_launcher_executable_from_env<F>(
-    appimage: Option<OsString>,
-    current_exe_fn: F,
-) -> Result<PathBuf, String>
-where
-    F: FnOnce() -> std::io::Result<PathBuf>,
-{
-    if let Some(val) = appimage.filter(|value| !value.is_empty()) {
-        let p = PathBuf::from(val);
-        let abs_path = if p.is_absolute() {
-            p
-        } else if let Ok(canon) = std::fs::canonicalize(&p) {
-            canon
-        } else if let Ok(cwd) = std::env::current_dir() {
-            cwd.join(p)
-        } else {
-            p
-        };
-        return Ok(abs_path);
-    }
-
+fn resolve_current_executable(
+    current_exe_fn: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> Result<PathBuf, String> {
     let exe = current_exe_fn()
         .map_err(|e| format!("Failed to determine current executable path: {e}"))?;
     let abs_path = if exe.is_absolute() {
@@ -957,46 +914,9 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn test_resolve_launcher_prefers_appimage() {
-        let appimage = Some(OsString::from("/opt/apps/Entropy.AppImage"));
-        let res = resolve_launcher_executable_from_env(appimage, || {
-            Ok(PathBuf::from("/usr/bin/entropy"))
-        })
-        .expect("should resolve");
-        assert_eq!(res, PathBuf::from("/opt/apps/Entropy.AppImage"));
-    }
-
-    #[test]
-    fn test_resolve_launcher_prefers_appdir_apprun() {
-        let directory = tempdir().expect("tempdir");
-        let launcher = directory.path().join("AppRun");
-        std::fs::write(&launcher, "#!/bin/sh\n").expect("write AppRun");
-
-        assert_eq!(
-            resolve_appdir_launcher(Some(directory.path().as_os_str().to_owned())),
-            Some(launcher)
-        );
-        assert_eq!(
-            resolve_appdir_launcher(Some(OsString::from("/missing/entropy-appdir"))),
-            None
-        );
-    }
-
-    #[test]
-    fn test_resolve_launcher_falls_back_to_current_exe() {
-        let res = resolve_launcher_executable_from_env(None, || {
-            Ok(PathBuf::from("/target/debug/entropy"))
-        })
-        .expect("should resolve");
-        assert_eq!(res, PathBuf::from("/target/debug/entropy"));
-    }
-
-    #[test]
-    fn test_resolve_launcher_empty_appimage_falls_back() {
-        let res = resolve_launcher_executable_from_env(Some(OsString::from("")), || {
-            Ok(PathBuf::from("/target/debug/entropy"))
-        })
-        .expect("should resolve");
+    fn test_resolve_launcher_uses_current_exe() {
+        let res = resolve_current_executable(|| Ok(PathBuf::from("/target/debug/entropy")))
+            .expect("should resolve");
         assert_eq!(res, PathBuf::from("/target/debug/entropy"));
     }
 

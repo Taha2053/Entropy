@@ -2,7 +2,7 @@
 //! Native Duplicate and Move for the wheel's file actions.
 //!
 //! The copy, move, staging and safety-budget algorithms are the shared
-//! `entropy_desktop::file_ops` code the GTK frontend also runs. This module only
+//! `entropy_desktop::file_ops` code. This module only
 //! adds the Tauri frontend plumbing: the selection is validated and captured in
 //! Rust, Move asks for its destination with the native folder picker (never a
 //! renderer-supplied path), and the work runs on one bounded worker thread whose
@@ -26,7 +26,7 @@ use tauri_plugin_dialog::FilePath;
 use crate::actions::{status_error, status_info};
 use crate::state::AppState;
 
-/// Queued file operations beyond the one running, as in the GTK frontend.
+/// Queued file operations beyond the one running, as before.
 const QUEUE_CAPACITY: usize = 16;
 
 /// True while the Move folder picker is open.
@@ -72,7 +72,7 @@ fn validated(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
 
 /// Duplicate every selected item beside its original.
 ///
-/// Honors the saved output directory exactly as the GTK frontend does (it must
+/// Honors the saved output directory exactly as the settings define it (it must
 /// be a real local directory when set). `Err` means nothing was started and the
 /// caller reports it; the outcome of started work arrives as a status event.
 pub fn duplicate(app: &AppHandle, paths: &[PathBuf]) -> Result<(), String> {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Native "Edit Metadata" dialog session.
 //!
-//! Port of the GTK metadata editor. Rust owns the selected paths and every
+//! Rust owns the selected paths and every
 //! decision; the dedicated `metadata` WebView only receives an opaque session
 //! id plus display metadata (labels, prefilled values) and returns the edited
 //! text of the fields it was shown. There is at most one pending session.

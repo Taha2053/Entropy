@@ -4,7 +4,7 @@
 //! This is a desktop action only; processing engines never resolve through
 //! these paths. Terminals are found by absolute path (never via `PATH`), every
 //! folder is passed as one raw argument (no shell, no templates), and the child
-//! gets an explicit environment free of AppImage loader/module overrides.
+//! gets an explicit environment free of bundle loader/module overrides.
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -19,9 +19,9 @@ fn validate(paths: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
-/// Host desktop services must not inherit AppImage loader/module overrides.
+/// Host desktop services must not inherit bundle loader/module overrides.
 /// Keep only session identity and localization; children resolve desktop helpers
-/// through the fixed host PATH, never an AppDir or caller-controlled PATH.
+/// through the fixed host PATH, never a bundle directory or caller-controlled PATH.
 #[cfg(unix)]
 fn host_command(executable: &Path) -> std::process::Command {
     let mut command = std::process::Command::new(executable);
