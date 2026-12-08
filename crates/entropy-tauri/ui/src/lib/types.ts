@@ -5,7 +5,7 @@ import type { HiddenWheelAction } from "./wheelTypes";
 export type ThemeMode = "system" | "light" | "dark";
 export type ModifierKey = "shift" | "control" | "alt";
 export type WheelMode = "hold" | "toggle";
-export type CollisionPolicy = "rename" | "ask" | "skip";
+export type CollisionPolicy = "rename" | "skip";
 export type CompressionPreset = "fast" | "balanced" | "max";
 /** Bundled typefaces: serif is heading-only; body text, controls and the wheel never use serif. */
 export type HeadingFont = "serif" | "sans" | "mono";

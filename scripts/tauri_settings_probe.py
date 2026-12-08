@@ -53,7 +53,7 @@ SWITCH_ROLE_NAMES = {"check box", "toggle button", "switch"}
 MODIFIERS = ["Shift", "Ctrl", "Alt"]
 MODIFIER_IDS = {"Shift": "shift", "Ctrl": "control", "Alt": "alt"}
 PRESETS = ["Fast", "Balanced", "Maximum"]
-COLLISIONS = ["Rename the new file", "Skip it", "Ask me"]
+COLLISIONS = ["Rename", "Skip"]
 KIND_LABELS = ["Images", "Video", "Audio", "PDF", "Documents", "Presentations",
                "Spreadsheets", "Subtitles", "Archives", "Folders", "Other files"]
 TOGGLES = [
@@ -450,16 +450,16 @@ class SettingsProbe:
         self.commit(lambda s: s["compression_preset"] == "fast", "compression Fast")
         self.choose_option("Compression", "Maximum", PRESETS)
         self.commit(lambda s: s["compression_preset"] == "max", "compression Maximum")
-        self.choose_option("If a file already exists", "Skip it", COLLISIONS)
+        self.choose_option("If a file already exists", "Skip", COLLISIONS)
         self.commit(lambda s: s["collision_policy"] == "skip", "collision skip")
-        self.choose_option("If a file already exists", "Ask me", COLLISIONS)
-        self.commit(lambda s: s["collision_policy"] == "ask", "collision ask")
+        self.choose_option("If a file already exists", "Rename", COLLISIONS)
+        self.commit(lambda s: s["collision_policy"] == "rename", "collision rename")
         self.cycle()
-        for label, option in (("Compression", "Maximum"), ("If a file already exists", "Ask me")):
+        for label, option in (("Compression", "Maximum"), ("If a file already exists", "Rename")):
             combo = self.need(label, "combo")
             shown = self.selected_option(combo)
             assert shown in (None, option), f"{label} reopened as {shown!r}"
-        print("PASS: compression preset and all three collision policies persist (Ask is Tauri-only; GTK shows Ask as Rename)")
+        print("PASS: compression preset and both collision policies persist")
 
     def output_directory(self) -> None:
         directory = self.scratch / "settings-output"

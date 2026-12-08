@@ -350,9 +350,7 @@ fn on_command_line(
             glib::ExitCode::SUCCESS
         }
         LaunchCommand::Onboarding => {
-            ensure_daemon_running(app);
-            let config_store = Rc::new(ConfigStore::default_location());
-            let settings = config_store.load().unwrap_or_default();
+            let (settings, config_store) = daemon_configuration(app);
             let status = StatusModel::new();
             present_standalone_onboarding(
                 app,
@@ -471,6 +469,7 @@ struct DaemonHolder {
     _error_notifier: StatusListener,
     handle: Option<crate::desktop_trigger::daemon::TriggerDaemonHandle>,
     overlay: Rc<crate::overlay::OverlaySession>,
+    config_store: Rc<ConfigStore>,
     settings: Rc<RefCell<Settings>>,
 }
 
@@ -494,7 +493,13 @@ fn ensure_daemon_running(app: &adw::Application) {
 
         let hold_guard = app.hold();
         let config_store = Rc::new(ConfigStore::default_location());
-        let mut initial_settings = config_store.load().unwrap_or_default();
+        let (mut initial_settings, settings_notice) = match config_store.load() {
+            Ok(loaded) => (
+                loaded.settings,
+                loaded.recovery.map(|recovery| recovery.to_string()),
+            ),
+            Err(error) => (Settings::default(), Some(error.to_string())),
+        };
         initial_settings.autostart_enabled = entropy_desktop::platform::autostart_is_enabled();
         crate::tray::set_triggers_paused(initial_settings.triggers_paused);
         let settings = Rc::new(RefCell::new(initial_settings));
@@ -529,6 +534,9 @@ fn ensure_daemon_running(app: &adw::Application) {
         let processing_poll_active = Rc::new(Cell::new(false));
         let notifications =
             NotificationController::new(app, settings.borrow().notifications_enabled);
+        if let Some(message) = settings_notice {
+            notifications.notify_error(&message);
+        }
 
         let overlay_session = crate::overlay::OverlaySession::new(
             app,
@@ -576,6 +584,7 @@ fn ensure_daemon_running(app: &adw::Application) {
             _error_notifier: error_notifier,
             handle,
             overlay: overlay_session,
+            config_store,
             settings,
         });
     });
@@ -641,10 +650,20 @@ pub fn open_history_window(app: &adw::Application) {
     });
 }
 
-fn open_main_ui(app: &adw::Application) {
+fn daemon_configuration(app: &adw::Application) -> (Settings, Rc<ConfigStore>) {
     ensure_daemon_running(app);
-    let config_store = Rc::new(ConfigStore::default_location());
-    let settings = config_store.load().unwrap_or_default();
+    DAEMON_HOLDER.with(|cell| {
+        let holder = cell.borrow();
+        let holder = holder.as_ref().expect("daemon initialized");
+        (
+            holder.settings.borrow().clone(),
+            holder.config_store.clone(),
+        )
+    })
+}
+
+fn open_main_ui(app: &adw::Application) {
+    let (settings, config_store) = daemon_configuration(app);
     if !settings.onboarding_completed {
         let status = StatusModel::new();
         present_standalone_onboarding(app, Rc::new(RefCell::new(settings)), config_store, status);
@@ -654,9 +673,7 @@ fn open_main_ui(app: &adw::Application) {
 }
 
 fn open_settings_ui(app: &adw::Application) {
-    ensure_daemon_running(app);
-    let config_store = Rc::new(ConfigStore::default_location());
-    let settings = config_store.load().unwrap_or_default();
+    let (settings, config_store) = daemon_configuration(app);
     present_standalone_settings(app, settings, config_store);
 }
 
@@ -1268,8 +1285,7 @@ fn settings_output_spec(
         OutputLocation::Directory(PathBuf::from(settings.output_directory.trim()))
     };
     let collision = match settings.collision_policy {
-        entropy_core::config::CollisionPolicy::Rename
-        | entropy_core::config::CollisionPolicy::Ask => {
+        entropy_core::config::CollisionPolicy::Rename => {
             entropy_core::jobs::CollisionPolicy::AutoRename
         }
         entropy_core::config::CollisionPolicy::Skip => entropy_core::jobs::CollisionPolicy::Skip,

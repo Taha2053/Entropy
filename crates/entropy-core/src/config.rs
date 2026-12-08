@@ -10,6 +10,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -82,9 +84,8 @@ pub enum ModifierKey {
 #[serde(rename_all = "lowercase")]
 pub enum CollisionPolicy {
     /// Append a numeric suffix: `photo (1).jpg`.
+    #[serde(alias = "ask")]
     Rename,
-    /// Prompt the user before proceeding.
-    Ask,
     /// Skip files that would collide.
     Skip,
 }
@@ -554,6 +555,143 @@ impl Settings {
     }
 }
 
+impl Settings {
+    fn reset_invalid_fields(&mut self, reset_fields: &mut Vec<String>) {
+        let mut errors = self.validate();
+        if errors.is_empty() {
+            return;
+        }
+        let defaults = Self::default();
+        macro_rules! reset {
+            ($field:ident) => {
+                if self.$field != defaults.$field {
+                    self.$field.clone_from(&defaults.$field);
+                    reset_fields.push(stringify!($field).into());
+                }
+            };
+        }
+        while !errors.is_empty() {
+            for error in errors {
+                match error {
+                    ValidationError::InsufficientSurfaceContrast { ref target, .. }
+                        if target == "accent" =>
+                    {
+                        if self.accent_color == defaults.accent_color {
+                            reset!(theme);
+                        } else {
+                            reset!(accent_color);
+                        }
+                    }
+                    ValidationError::InsufficientSurfaceContrast { .. } => {
+                        if self.text_color == defaults.text_color {
+                            reset!(theme);
+                        } else {
+                            reset!(text_color);
+                        }
+                    }
+                    ValidationError::DuplicateShortcut { .. } => reset!(shortcuts),
+                    ValidationError::ConcurrencyOutOfRange { .. } => reset!(concurrency),
+                    ValidationError::HistoryLimitOutOfRange { .. } => reset!(history_limit),
+                    ValidationError::WheelSizeOutOfRange { .. } => reset!(wheel_size),
+                    ValidationError::WheelOpacityOutOfRange { .. } => reset!(wheel_opacity),
+                    ValidationError::HoldDelayOutOfRange { .. } => reset!(hold_delay_ms),
+                    ValidationError::DragDistanceThresholdOutOfRange { .. } => {
+                        reset!(drag_distance_threshold_px);
+                    }
+                    ValidationError::DragHoverDelayOutOfRange { .. } => reset!(drag_hover_delay_ms),
+                    ValidationError::DuplicateWheelModifier => {
+                        self.reset_duplicate_modifiers(&defaults, reset_fields);
+                    }
+                    ValidationError::InsufficientContrast { .. }
+                    | ValidationError::InvalidColor { .. } => unreachable!(),
+                }
+            }
+            errors = self.validate();
+        }
+    }
+
+    fn reset_duplicate_modifiers(&mut self, defaults: &Self, reset_fields: &mut Vec<String>) {
+        let fields = [
+            (
+                "conversion_modifier",
+                &mut self.conversion_modifier,
+                defaults.conversion_modifier,
+            ),
+            (
+                "tools_modifier",
+                &mut self.tools_modifier,
+                defaults.tools_modifier,
+            ),
+            (
+                "actions_modifier",
+                &mut self.actions_modifier,
+                defaults.actions_modifier,
+            ),
+        ];
+        // A valid rotation may use defaults belonging to other categories.
+        // Try each subset so recovery keeps as many custom modifiers as possible.
+        let (_, chosen) = (0u8..8)
+            .filter_map(|mask| {
+                let values = std::array::from_fn(|i| {
+                    let (_, current, default) = &fields[i];
+                    if mask & (1 << i) == 0 {
+                        **current
+                    } else {
+                        *default
+                    }
+                });
+                let [conversion, tools, actions] = values;
+                (conversion != tools && conversion != actions && tools != actions)
+                    .then_some((mask.count_ones(), values))
+            })
+            .min_by_key(|(count, _)| *count)
+            .expect("default modifiers are unique");
+        for ((name, current, _), value) in fields.into_iter().zip(chosen) {
+            if *current != value {
+                *current = value;
+                reset_fields.push(name.into());
+            }
+        }
+    }
+}
+
+/// A settings load, including recovery details only when a file was damaged.
+pub struct LoadedSettings {
+    pub settings: Settings,
+    pub recovery: Option<SettingsRecovery>,
+}
+
+/// Details of recovered settings and the attempt to preserve the original bytes.
+pub struct SettingsRecovery {
+    /// Empty when the file could not be parsed at all.
+    pub reset_fields: Vec<String>,
+    pub backup: io::Result<PathBuf>,
+}
+
+impl fmt::Display for SettingsRecovery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.reset_fields.is_empty() {
+            write!(
+                f,
+                "The settings file could not be read. Defaults are in use."
+            )?;
+        } else {
+            write!(
+                f,
+                "Some settings could not be read and were reset: {}.",
+                self.reset_fields.join(", ")
+            )?;
+        }
+        match &self.backup {
+            Ok(path) => write!(f, " A backup was saved as {}.", path.display()),
+            Err(error) => write!(
+                f,
+                " A backup could not be saved: {error}. Saving settings is disabled to protect the original file."
+            ),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Config errors
 // ---------------------------------------------------------------------------
@@ -564,8 +702,17 @@ pub enum ConfigError {
     #[error("IO error: {0}")]
     Io(#[from] io::Error),
 
-    #[error("TOML parse error: {0}")]
-    Parse(#[from] toml::de::Error),
+    #[error("Could not read {}: {source}. Defaults are in use, and saving settings is disabled to protect the original file.", path.display())]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error(
+        "saving settings is disabled because the original settings file could not be read or backed up"
+    )]
+    OriginalNotProtected,
 
     #[error("TOML serialization error: {0}")]
     Serialize(#[from] toml::ser::Error),
@@ -582,18 +729,23 @@ pub enum ConfigError {
 ///
 /// # File safety
 ///
-/// * Missing file → returns [`Settings::default()`].
-/// * Malformed TOML → returns [`ConfigError::Parse`] without touching the file.
+/// * Missing file → returns [`Settings::default()`] without a recovery notice.
+/// * Malformed settings are recovered only after attempting an owner-only backup
+///   of the original. If reading or backing up fails, this store cannot save.
 /// * Writes go through a temporary file in the same directory, `fsync`, then
 ///   atomic rename. On Unix the file is created with mode `0o600`.
 pub struct ConfigStore {
     path: PathBuf,
+    can_save: Mutex<bool>,
 }
 
 impl ConfigStore {
     /// Create a store targeting the given path. The file need not exist yet.
     pub fn at(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            can_save: Mutex::new(true),
+        }
     }
 
     /// Create a store at the platform-conventional location.
@@ -617,20 +769,83 @@ impl ConfigStore {
         &self.path
     }
 
-    /// Load settings from disk. Returns defaults on missing file, typed parse
-    /// errors on malformed TOML. Normalizes the wheel diameter to the current
-    /// range; call [`Settings::validate`] separately for validation.
-    pub fn load(&self) -> Result<Settings, ConfigError> {
-        match std::fs::read_to_string(&self.path) {
-            Ok(contents) => {
-                let mut settings: Settings = toml::from_str(&contents)?;
-                // Older versions let the user save diameters up to 440.
-                settings.wheel_size = settings.wheel_size.clamp(MIN_WHEEL_SIZE, MAX_WHEEL_SIZE);
-                Ok(settings)
+    /// Read valid settings and reset only unreadable or invalid values.
+    /// Recovery never edits the original file.
+    pub fn load(&self) -> Result<LoadedSettings, ConfigError> {
+        let mut can_save = self.can_save.lock().expect("settings store lock");
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(LoadedSettings {
+                    settings: Settings::default(),
+                    recovery: None,
+                });
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
-            Err(e) => Err(ConfigError::Io(e)),
+            Err(e) => {
+                *can_save = false;
+                return Err(ConfigError::Read {
+                    path: self.path.clone(),
+                    source: e,
+                });
+            }
+        };
+        let mut reset_fields = Vec::new();
+        let decoded = decode_settings(&bytes, &mut reset_fields);
+        let malformed = decoded.is_none();
+        let mut settings = decoded.unwrap_or_default();
+        settings.reset_invalid_fields(&mut reset_fields);
+        let recovery = if malformed || !reset_fields.is_empty() {
+            reset_fields.sort_unstable();
+            reset_fields.dedup();
+            let backup = self.backup(&bytes);
+            if backup.is_err() {
+                *can_save = false;
+            }
+            Some(SettingsRecovery {
+                reset_fields,
+                backup,
+            })
+        } else {
+            None
+        };
+        Ok(LoadedSettings { settings, recovery })
+    }
+
+    fn backup(&self, bytes: &[u8]) -> io::Result<PathBuf> {
+        let parent = self
+            .path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut temporary = TemporaryConfig::create(parent)?;
+        temporary.file.write_all(bytes)?;
+        temporary.file.sync_all()?;
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        for index in 0..128 {
+            let mut name = self.path.as_os_str().to_owned();
+            name.push(format!(".bad-{seconds}"));
+            if index != 0 {
+                name.push(format!("-{index}"));
+            }
+            let path = PathBuf::from(name);
+            // Publish only the complete backup, without replacing a previous backup.
+            match std::fs::hard_link(&temporary.path, &path) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    std::fs::File::open(parent)?.sync_all()?;
+                    return Ok(path);
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
         }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not create a unique settings backup",
+        ))
     }
 
     /// Validate and persist settings atomically.
@@ -642,6 +857,10 @@ impl ConfigStore {
     /// 4. Writes and calls `fsync` on that same file descriptor.
     /// 5. Renames the temporary file over the target path.
     pub fn save(&self, settings: &Settings) -> Result<(), ConfigError> {
+        let can_save = self.can_save.lock().expect("settings store lock");
+        if !*can_save {
+            return Err(ConfigError::OriginalNotProtected);
+        }
         let errors = settings.validate();
         if !errors.is_empty() {
             return Err(ConfigError::Validation { errors });
@@ -663,6 +882,29 @@ impl ConfigStore {
 
         Ok(())
     }
+}
+
+fn decode_settings(bytes: &[u8], reset_fields: &mut Vec<String>) -> Option<Settings> {
+    let contents = std::str::from_utf8(bytes).ok()?;
+    if let Ok(settings) = toml::from_str(contents) {
+        return Some(settings);
+    }
+    let mut table = contents.parse::<toml::Table>().ok()?;
+    // Use the same serde attributes and types as a normal load, with the default
+    // values for other fields. Validate the merged result to honor interactions.
+    table.retain(|key, value| {
+        let field = toml::Table::from_iter([(key.to_owned(), value.clone())]);
+        let valid = toml::Value::Table(field).try_into::<Settings>().is_ok();
+        if !valid {
+            reset_fields.push(key.to_owned());
+        }
+        valid
+    });
+    Some(
+        toml::Value::Table(table)
+            .try_into()
+            .expect("individually readable settings"),
+    )
 }
 
 /// A same-directory, exclusively created staging file, removed on failure.
@@ -995,7 +1237,7 @@ mod tests {
                 b: 0xFF,
             },
             wheel_mode: WheelMode::Toggle,
-            collision_policy: CollisionPolicy::Ask,
+            collision_policy: CollisionPolicy::Skip,
             compression_preset: CompressionPreset::Max,
             concurrency: 8,
             animations_enabled: false,
@@ -1043,12 +1285,15 @@ concurrency = 2
 
         // No file → defaults.
         let loaded = store.load().expect("load missing");
-        assert_eq!(loaded, Settings::default());
+        assert_eq!(loaded.settings, Settings::default());
+        assert!(loaded.recovery.is_none());
 
         // Save and reload.
-        store.save(&loaded).expect("save");
+        store.save(&loaded.settings).expect("save");
         let reloaded = store.load().expect("reload");
-        assert_eq!(loaded, reloaded);
+        assert_eq!(loaded.settings, reloaded.settings);
+        assert!(reloaded.recovery.is_none());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -1079,19 +1324,163 @@ concurrency = 2
     }
 
     #[test]
-    fn store_malformed_file_returns_error_without_destroying() {
+    fn store_keeps_a_backup_of_malformed_toml() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("settings.toml");
-        let bad_content = "not valid [[[ toml";
-        std::fs::write(&path, bad_content).expect("write bad");
+        let store = ConfigStore::at(dir.path().join("settings.toml"));
+        let original = b"not valid [[[ toml";
+        std::fs::write(store.path(), original).unwrap();
 
-        let store = ConfigStore::at(&path);
-        let err = store.load();
-        assert!(matches!(err, Err(ConfigError::Parse(_))));
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.settings, Settings::default());
+        let recovery = loaded.recovery.unwrap();
+        assert!(recovery.reset_fields.is_empty());
+        let backup = recovery.backup.unwrap();
+        assert_eq!(std::fs::read(store.path()).unwrap(), original);
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 
-        // Original bad file must still be on disk, unmodified.
-        let on_disk = std::fs::read_to_string(&path).expect("read back");
-        assert_eq!(on_disk, bad_content);
+        store.save(&loaded.settings).unwrap();
+        assert!(store.load().unwrap().recovery.is_none());
+        assert_eq!(std::fs::read(backup).unwrap(), original);
+    }
+
+    #[test]
+    fn store_keeps_valid_fields_and_backs_up_invalid_values_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("settings.toml"));
+        let original = br##"
+            compression_preset = "future-option"
+            concurrency = 64
+            accent_color = "#008000"
+            text_color = "#FFFFFF"
+            theme = "dark"
+            future_setting = true
+            conversion_modifier = "control"
+            tools_modifier = "shift"
+        "##;
+        std::fs::write(store.path(), original).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(
+            loaded.settings.compression_preset,
+            Settings::default().compression_preset
+        );
+        assert_eq!(loaded.settings.concurrency, 64);
+        assert_eq!(
+            loaded.settings.accent_color,
+            HexColor::parse("#008000").unwrap()
+        );
+        assert_eq!(loaded.settings.theme, ThemeMode::Dark);
+        assert_eq!(loaded.settings.conversion_modifier, ModifierKey::Control);
+        assert_eq!(loaded.settings.tools_modifier, ModifierKey::Shift);
+        assert!(loaded.settings.validate().is_empty());
+        let recovery = loaded.recovery.unwrap();
+        assert_eq!(recovery.reset_fields, ["compression_preset"]);
+        let backup = recovery.backup.unwrap();
+        assert_eq!(backup.parent(), Some(dir.path()));
+        assert!(
+            backup
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("settings.toml.bad-")
+        );
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(backup).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn store_loads_legacy_ask_as_rename_without_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("settings.toml"));
+        std::fs::write(store.path(), r#"collision_policy = "ask""#).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.settings.collision_policy, CollisionPolicy::Rename);
+        assert!(loaded.recovery.is_none());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        store.save(&loaded.settings).unwrap();
+        let serialized: toml::Table = std::fs::read_to_string(store.path())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(serialized["collision_policy"].as_str(), Some("rename"));
+    }
+
+    #[test]
+    fn store_resets_bad_hex_and_out_of_range_values_individually() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("settings.toml"));
+        std::fs::write(
+            store.path(),
+            "accent_color = 'blue'\nconcurrency = 65\nhistory_limit = 10000\nwheel_size = 440\n",
+        )
+        .unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(
+            loaded.settings,
+            Settings {
+                history_limit: 10_000,
+                ..Settings::default()
+            }
+        );
+        assert_eq!(
+            loaded.recovery.unwrap().reset_fields,
+            ["accent_color", "concurrency", "wheel_size"]
+        );
+    }
+
+    #[test]
+    fn store_refuses_to_save_after_read_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("settings.toml"));
+        std::fs::create_dir(store.path()).unwrap();
+        assert!(matches!(store.load(), Err(ConfigError::Read { .. })));
+        assert!(matches!(
+            store.save(&Settings::default()),
+            Err(ConfigError::OriginalNotProtected)
+        ));
+    }
+
+    #[test]
+    fn store_keeps_previous_backups_and_copies_non_utf8_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("settings.toml"));
+        std::fs::write(store.path(), b"theme = 'unknown'").unwrap();
+        let first = store.load().unwrap().recovery.unwrap().backup.unwrap();
+        let invalid_utf8 = b"\xffnot UTF-8";
+        std::fs::write(store.path(), invalid_utf8).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.settings, Settings::default());
+        let second = loaded.recovery.unwrap().backup.unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(first).unwrap(), b"theme = 'unknown'");
+        assert_eq!(std::fs::read(second).unwrap(), invalid_utf8);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn store_preserves_settings_when_backup_cannot_be_created() {
+        let dir = tempfile::tempdir().unwrap();
+        // The source name fits, but appending the backup suffix exceeds NAME_MAX.
+        let store = ConfigStore::at(dir.path().join("x".repeat(255)));
+        let original = b"concurrency = 8\ncompression_preset = 'unknown'\n";
+        std::fs::write(store.path(), original).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.settings.concurrency, 8);
+        assert!(loaded.recovery.unwrap().backup.is_err());
+        assert!(matches!(
+            store.save(&loaded.settings),
+            Err(ConfigError::OriginalNotProtected)
+        ));
+        assert_eq!(std::fs::read(store.path()).unwrap(), original);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -1118,7 +1507,8 @@ concurrency = 2
         };
         store.save(&s).expect("save custom");
         let loaded = store.load().expect("load custom");
-        assert_eq!(s, loaded);
+        assert_eq!(s, loaded.settings);
+        assert!(loaded.recovery.is_none());
     }
 
     #[cfg(unix)]
@@ -1171,7 +1561,7 @@ concurrency = 2
         symlink(&victim, &old_temporary).unwrap();
         let store = ConfigStore::at(dir.path().join("settings.toml"));
         store.save(&Settings::default()).unwrap();
-        assert_eq!(store.load().unwrap(), Settings::default());
+        assert_eq!(store.load().unwrap().settings, Settings::default());
         assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
         assert_eq!(
             std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
@@ -1203,7 +1593,7 @@ concurrency = 2
                 });
             }
         });
-        let loaded = ConfigStore::at(path).load().unwrap();
+        let loaded = ConfigStore::at(path).load().unwrap().settings;
         assert!((1..=8).contains(&loaded.concurrency));
         assert!(loaded.validate().is_empty());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -1294,17 +1684,9 @@ concurrency = 2
     }
 
     #[test]
-    fn wheel_size_is_clamped_only_for_disk_loads() {
+    fn store_rejects_out_of_range_wheel_edits() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = ConfigStore::at(dir.path().join("settings.toml"));
-        for (saved, expected) in [(239, 240), (240, 240), (320, 320), (400, 400), (440, 400)] {
-            let contents = format!("wheel_size = {saved}\n");
-            std::fs::write(store.path(), &contents).expect("write saved wheel size");
-            let loaded = store.load().expect("load saved wheel size");
-            assert_eq!(loaded.wheel_size, expected);
-            assert!(loaded.validate().is_empty());
-            assert_eq!(std::fs::read_to_string(store.path()).unwrap(), contents);
-        }
 
         let edited = Settings {
             wheel_size: 401,

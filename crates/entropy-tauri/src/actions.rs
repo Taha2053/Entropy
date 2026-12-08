@@ -322,9 +322,7 @@ pub(crate) fn output_spec(
         OutputLocation::Directory(PathBuf::from(settings.output_directory.trim()))
     };
     let collision = match settings.collision_policy {
-        CollisionPolicy::Rename | CollisionPolicy::Ask => {
-            entropy_core::jobs::CollisionPolicy::AutoRename
-        }
+        CollisionPolicy::Rename => entropy_core::jobs::CollisionPolicy::AutoRename,
         CollisionPolicy::Skip => entropy_core::jobs::CollisionPolicy::Skip,
     };
     OutputSpec {

@@ -88,10 +88,11 @@ pub fn run() {
             std::process::exit(1);
         }
     };
+    let (app_state, settings_notice) = AppState::load();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .manage(AppState::new())
+        .manage(app_state)
         .manage(startup::LaunchState::default())
         .manage(metadata_editor::MetadataEditorState::default())
         .manage(operation_dialogs::OperationDialogState::default())
@@ -105,6 +106,9 @@ pub fn run() {
             frame_diagnostics::install(app.handle())?;
             let handle = app.handle().clone();
             let app_state = handle.state::<AppState>();
+            if let Some(message) = &settings_notice {
+                actions::status_error(&handle, message);
+            }
             let mut settings = app_state.settings();
             if app_state.first_run {
                 if let Err(error) = entropy_desktop::platform::set_autostart_enabled(true) {

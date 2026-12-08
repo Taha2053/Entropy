@@ -33,15 +33,21 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new() -> Self {
+    pub fn load() -> (Self, Option<String>) {
         let config = ConfigStore::default_location();
-        let first_run = !config.path().exists();
-        let mut settings = config.load().unwrap_or_default();
+        let first_run = matches!(config.path().try_exists(), Ok(false));
+        let (mut settings, notice) = match config.load() {
+            Ok(loaded) => (
+                loaded.settings,
+                loaded.recovery.map(|recovery| recovery.to_string()),
+            ),
+            Err(error) => (Settings::default(), Some(error.to_string())),
+        };
         // A fresh install launches at login, so the tray and wheel work with
         // no setup; later runs mirror the OS entry the user may have changed.
         settings.autostart_enabled = first_run || entropy_desktop::platform::autostart_is_enabled();
         let paused = settings.triggers_paused;
-        Self {
+        let state = Self {
             config,
             settings: Mutex::new(settings),
             processing: Mutex::new(None),
@@ -51,7 +57,8 @@ impl AppState {
             trigger: Mutex::new(None),
             main_opening: AtomicBool::new(false),
             first_run,
-        }
+        };
+        (state, notice)
     }
 
     pub fn settings(&self) -> Settings {
@@ -60,12 +67,6 @@ impl AppState {
 
     pub fn is_paused(&self) -> bool {
         self.triggers_paused.load(Ordering::Relaxed)
-    }
-}
-
-impl Default for AppState {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

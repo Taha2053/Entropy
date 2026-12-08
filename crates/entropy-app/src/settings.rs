@@ -1053,7 +1053,7 @@ pub fn present_settings(
     collision_row.set_model(Some(&collision_model));
     collision_row.set_selected(match current.collision_policy {
         CollisionPolicy::Skip => 1,
-        CollisionPolicy::Rename | CollisionPolicy::Ask => 0,
+        CollisionPolicy::Rename => 0,
     });
     output_group.add(&collision_row);
     output_page.add(&output_group);
