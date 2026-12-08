@@ -1,5 +1,7 @@
 # Entropy Bare-Modifier Radial Wheel Feasibility Spike
 
+> Historical spike record: GTK/libadwaita versions listed here describe the former GTK frontend (archived on branch `gtk-frontend-archive`), not the current Tauri runtime.
+
 ## TL;DR
 
 1. **Gate Decision is NO-GO:** Step 2 and Step 3 implementation are strictly gated and therefore not started. Stock Dolphin 23.08.5 on KDE/X11 exposes no zero-side-effect, continuous mechanism providing exact selected URLs and geometry for an implicit bare-modifier trigger that passes the required acceptance bar.

@@ -2,9 +2,11 @@
 
 ## Decision
 
-Entropy uses Rust 2024 with GTK 4.14 and libadwaita 1.5 for Ubuntu 24.04. GTK wins over Qt 6.4 on this target because Ubuntu ships GTK in `main`, gtk4-rs exposes the custom snapshot and event-controller APIs needed by the radial wheel without a C++/QML boundary, and the runtime is already part of the default GNOME desktop. Qt remains a valid future frontend option, but it is not part of the core.
+Entropy is a Rust 2024 workspace with a Tauri v2 presentation layer: React 19, Tailwind 4 and shadcn-style controls render in the platform WebView (WebKitGTK 4.1 on Ubuntu 24.04, WebView2 on Windows) over the Rust processing core. Embedded browser runtimes (Electron, bundled Chromium) are not used. Rust is pinned to 1.97 by `rust-toolchain.toml`. The former GTK 4 frontend is archived on branch `gtk-frontend-archive`.
 
-GTK and libadwaita are normal desktop runtime requirements. Every file-processing engine is private application data and is resolved by absolute path from the installation root. Entropy never searches `PATH` for an engine.
+The WebView is presentation only. Conversion logic, engines, file handling, settings semantics and the desktop gesture state machines stay in Rust; the renderer never receives paths it could use to choose an action.
+
+Every file-processing engine is private application data and is resolved by absolute path from the installation root. Entropy never searches `PATH` for an engine.
 
 KDE Plasma / X11 supports the signature drag gesture through an active XDND v5 destination, not passive payload observation. XFixes reports `XdndSelection` owner changes; button-1 state and pointer motion establish a drag; an override-redirect `XdndAware` window maps under the cursor before Dolphin resolves its target. The destination accepts only `text/uri-list`, negotiates Copy exclusively, validates every local filesystem object, and unmaps on every terminal state. Shift, Ctrl, and Alt state selects the wheel category without reading key content.
 
@@ -16,71 +18,45 @@ negotiation; Windows already limits drag-origin probing to Explorer surfaces.
 
 ## Workspace
 
-- `entropy-core`: platform-independent file detection, capability registry, operation values, configuration, and organizer document model.
-- `entropy-engine`: platform-independent scheduling plus in-process image/archive/PDF/document/spreadsheet/subtitle implementations; absolute-path adapters for the bundled FFmpeg, FFprobe, QPDF (optional), Ghostscript, jpegtran, heif-dec/heif-enc, bsdtar, and LibreOffice. `BackendRegistry::REQUIRED_ENGINES` lists every engine except QPDF and PDFium. PDFium is represented in the package manifest but has no runtime adapter call.
-- `entropy-app`: GTK/libadwaita UI and Linux desktop adapters. No processing algorithms live here.
+| Crate | Responsibility |
+|---|---|
+| `entropy-core` | Platform-independent file detection, capability registry, wheel catalog and geometry, operation values, configuration, organizer document model. |
+| `entropy-engine` | Platform-independent scheduling plus in-process image/archive/PDF/document/spreadsheet/subtitle implementations; absolute-path adapters for the bundled FFmpeg, FFprobe, QPDF (optional), Ghostscript, jpegtran, heif-dec/heif-enc, bsdtar and LibreOffice. `BackendRegistry::REQUIRED_ENGINES` lists every engine except QPDF and PDFium. PDFium is represented in the package manifest but has no runtime adapter call. |
+| `entropy-desktop` | Shared processing bridge, selection detection (AT-SPI, Explorer), private bundle location, native X11/Windows trigger adapters (XFixes/XDND, click-and-hold state machines), file actions, sharing, launcher/autostart/service-menu integration. May use desktop APIs behind platform guards; imports no UI toolkit. |
+| `entropy-tauri` | Tauri v2 windows, tray, scoped commands, native adapters (clipboard, dialogs, shelf, notifications, sound, Wayland overlays) and the React/Tailwind frontend in `crates/entropy-tauri/ui`. Reuses the website's glass components and assets; see root [`DESIGN.md`](../DESIGN.md) and `design-tokens.json`. |
+| `entropy-input` | Wayland input helper: a socket-activated system service running as user `entropy-input`, authenticated through logind (see below). |
 
-Only these three crates are allowed initially. A new crate requires a demonstrated build or ownership boundary.
+Engine modules at a glance (`crates/entropy-engine/src`): `bundle` (verified bundle inventory), `process` (containment), `scheduler`, `registry`, `output` (staging and publication); `image_backend/`, `media/`, `pdf/` and `archive/` are directories of submodules; `office*`, `heif`, `spreadsheet_backend`, `subtitle_backend`, `slide_backend` and `document_*` hold the remaining families.
 
-### Tauri migration branch
+No new crate is added without a demonstrated build or ownership boundary. `entropy-core` and `entropy-engine` remain independent of UI frameworks and desktop APIs. Native gesture state machines are shared rather than rewritten in JavaScript.
 
-GTK remains the supported frontend until all migration acceptance checks pass.
-The in-progress migration adds two concrete ownership boundaries:
+The Tauri file-action adapters call the bounded `entropy-desktop::file_ops` routines and native terminal launcher (Copy/Duplicate/Move algorithms, collision handling, budgets and cross-device Move behavior live there).
 
-- `entropy-desktop`: shared processing bridge, selection detection, private bundle
-  location and native X11/Windows trigger adapters. It may use desktop APIs behind
-  platform guards, but imports no GTK/libadwaita UI.
-- `entropy-tauri`: Tauri v2 windows, tray, scoped commands and React/Tailwind
-  presentation. Its frontend reuses the local website's glass components and
-  bundled assets; see root `DESIGN.md` and `design-tokens.json`.
+Launcher resolution, autostart overrides, desktop service-menu generation and Windows registry integration live in `entropy-desktop::platform`. Settings read the native startup state at startup. Only a changed login preference edits its OS entry, so unrelated saves do not replace an existing installed launcher.
 
-`entropy-core` and `entropy-engine` remain independent of both frontend toolkits
-and desktop APIs. Native gesture state machines are shared rather than rewritten
-in JavaScript. Migration source presence does not establish feature parity.
-
-The GTK and Tauri file-action adapters call the same bounded
-`entropy-desktop::file_ops` routines and native terminal launcher. Extraction
-does not change Copy/Duplicate/Move algorithms, collision handling, budgets or
-cross-device Move behavior.
-
-Launcher resolution, autostart overrides, desktop service-menu generation and
-Windows registry integration now live in `entropy-desktop::platform`; GTK and
-Tauri reuse that implementation. Settings read the native startup state at
-startup. Only a changed login preference edits its OS entry, so unrelated saves
-do not replace an existing installed launcher.
-
-Explicit launches share `entropy-desktop::launch` with GTK. The Tauri daemon
-forwards native argv and the caller's working directory through a bounded local
-socket/named pipe, without UTF-8 conversion. Frames cap at 4 MiB with a three-second
-I/O budget. Linux authenticates both peers by effective UID; Windows namespaces
-by SID/session, restricts the pipe DACL and verifies the server owner. Explorer
-batching reuses the original coalescer and quiet period.
+Explicit launches go through `entropy-desktop::launch`. The Tauri daemon forwards native argv and the caller's working directory through a bounded local socket/named pipe, without UTF-8 conversion. Frames cap at 4 MiB with a three-second I/O budget. Linux authenticates both peers by effective UID; Windows namespaces by SID/session, restricts the pipe DACL and verifies the server owner. Explorer batching reuses the original coalescer and quiet period.
 
 Explicit wheel sessions use an opaque token and native selection/hit testing.
 Only these sessions take focus; modifier/drag sessions remain passive. The
 committed renderer acknowledges readiness before an explicit window is shown.
 Paths never round-trip through the renderer to choose an action.
 
-Default launches preserve GTK's activation policy: Welcome until onboarding is
-completed, Settings afterwards. Explicit daemon launches stay windowless.
-The X11 wheel's GTK widget is realized at startup, allocating its native surface
-without mapping/focusing it; the first trigger reuses that surface rather than
-paying first-show realization cost.
+Default launches open Welcome until onboarding is completed, Settings afterwards.
+Explicit daemon launches stay windowless. The X11 wheel window's native surface is
+realized at startup without mapping or focusing it; the first trigger reuses that
+surface rather than paying first-show realization cost.
 
-GTK and Tauri share the job-notification message policy. Tauri delivers finished
-job notifications through its native SDK from the backend event bridge, honoring
+Finished job notifications are delivered through its native SDK from the backend event bridge, honoring
 the saved enable flag. Notification preparation failures use the existing status
 channel; actual delivery is asynchronous. No notification IPC permission is
 granted to frontend windows.
 Essential action-error notifications remain enabled independently of optional
-job-result notifications, matching GTK's windowless-daemon behavior.
+job-result notifications.
 
-The Tauri processing event bridge blocks on its existing bounded channel after
-engine initialization; it does not poll at idle. GTK retains its nonblocking
-main-loop receiver. Both consumers use the same processing worker and shutdown
-cancellation semantics.
+The processing event bridge blocks on its bounded channel after engine
+initialization; it does not poll at idle. Shutdown cancels running jobs.
 
-Tauri history output access uses bounded native job-ID/output-index references.
+History output access uses bounded native job-ID/output-index references.
 Rendered paths and errors are display-only UTF-8 strings; native paths never
 round-trip through the renderer. Opening an output revalidates its cached path
 before using the platform file association. The deferred main window requests
@@ -93,7 +69,7 @@ shutdown kills and reaps only owned players. Windows plays the embedded wave
 asynchronously through its system API. Idle playback leaves no polling thread.
 
 Local application shortcuts observe only the main window's own key events.
-Native code parses the saved GTK-style accelerator schema and owns remembered
+Native code parses the saved GTK-style accelerator string schema and owns remembered
 file/action snapshots; the renderer sends a closed intent, never paths or an
 arbitrary operation. Picker and repeat validation run off the async/UI loops.
 Snapshots share path ownership and repeat revalidates current files and catalog
@@ -107,7 +83,7 @@ system share sheet and Bluetooth device picker/RFCOMM transport. No processing
 engine lookup or conversion algorithm changes.
 
 The native shelf keeps a 500-item opaque-ID model and revalidates its paths before
-Copy-only OS drags. GTK consumes the physical release during a native drag, so
+Copy-only OS drags. GTK 3 (under WebKitGTK) consumes the physical release during a native drag, so
 drag-end clears the originating WebView's local press outside its content before
 accepting another click. This dispatch never changes global pointer/button state
 or the desktop gesture state machines. Shelf close clears its model and hides
@@ -117,11 +93,10 @@ Tauri editors keep input paths in native sessions. Their commands require the
 dedicated window label and session ID; renderers receive display metadata,
 opaque page IDs and bounded preview bytes. Image edits reuse typed engine
 options. The PDF organizer reuses `OrganizerDocument`, structural exports and
-the isolated parser. The Tauri binary handles PDF-worker mode before starting
-any GUI, just like the retained GTK entrypoint.
+the isolated parser. The binary handles PDF-worker mode before starting any GUI.
 
 Image previews are EXIF-oriented RGBA with a maximum edge of 1400 pixels. PDF
-previews retain the GTK 160×208/32 MiB per-PNG bounds; native and browser encoded
+previews are bounded to 160×208 and 32 MiB per PNG; native and browser encoded
 caches each cap at 128 MiB. The browser rejects a preview when its active set
 fills the budget rather than repeatedly evicting and requesting visible pages.
 Only image CSP sources gain `blob:` for these previews; no renderer filesystem
@@ -211,17 +186,16 @@ pub trait OutputValidator: Send + Sync {
 
 ## Platform boundary
 
-Core and engine crates accept `Path` values and callbacks; they do not import GTK, D-Bus, X11, Wayland, or Linux-only filesystem APIs. `entropy-app` owns file dialogs, drag-and-drop, notifications, shortcuts, monitor geometry, and desktop files. Architecture boundaries within `entropy-app`:
-- **Processing Core & Engine Adapters**: Subprocess execution and job queueing; headless, isolated, and completely decoupled from UI widgets.
-- **Controllers**: State models for selection (`SelectionModel`), job status (`StatusModel`), and background notification (`NotificationController`).
-- **Radial Wheel Component (`wheel.rs`)**: Unified rendering, bundled symbolic icons, category switching, and wedge math shared by all overlay entry points.
-- **X11 Trigger and XDND Destination (`desktop_trigger/`)**: Idle XFixes detection, bounded state sampling, active Copy-only drop destination, strict URI/path validation, and terminal-state cleanup.
-- **Overlay (`overlay.rs`)**: Cursor-centered transient wheel for active drags and a preselected frameless wheel for file-manager actions.
-- **Desktop Integration (`platform.rs`)**: Stable AppDir/AppImage launcher resolution, autostart, Dolphin ServiceMenu, and Nautilus script generation.
+Core and engine crates accept `Path` values and callbacks; they do not import Tauri, GTK, D-Bus, X11, Wayland, or Linux-only filesystem APIs. `entropy-desktop` and `entropy-tauri` own file dialogs, drag-and-drop, notifications, shortcuts, monitor geometry and desktop files:
 
-Linux process-group cancellation is behind an engine adapter; future Windows and macOS adapters implement the same cancellation contract.
+- **Processing bridge** (`entropy-desktop::processing`): subprocess execution and job queueing; headless and decoupled from any UI.
+- **Wheel** (`entropy-core::wheel`, `entropy-tauri::wheel`): one catalog, category switching and wedge math; the renderer draws it and logical selection is independent of animation.
+- **X11 trigger and XDND destination** (`entropy-desktop::desktop_trigger`): idle XFixes detection, bounded state sampling, active Copy-only drop destination, strict URI/path validation, terminal-state cleanup.
+- **Desktop integration** (`entropy-desktop::platform`): launcher resolution, autostart, Dolphin ServiceMenu and Nautilus script generation.
 
-X11 behavior is covered in isolated Xvfb sessions with a controlled XDND source and real Dolphin; live Plasma verification remains a manual device check. The retained GTK frontend still uses explicit-path actions on Wayland.
+Linux process-group cancellation is behind an engine adapter; Windows uses a job object (`win_job.rs`) under the same cancellation contract.
+
+X11 behavior is covered in isolated Xvfb sessions with a controlled XDND source and real Dolphin; live Plasma verification remains a manual device check. Wayland uses explicit-path actions plus the experimental helper below.
 
 ### Experimental Wayland drag-to-wheel
 
@@ -229,11 +203,11 @@ Tauri selects its Wayland path at runtime, leaving X11 unchanged. The Ubuntu pac
 
 The helper filters evdev events to modifier states and left-button drag gestures. The bounded, versioned socket protocol carries capabilities, modifier states, drag starts and releases; Entropy sends the drag threshold. File paths still travel only through the compositor's drag-and-drop protocol. Any local process under the active UID can connect and receive the same filtered events, not raw input. After upgrading from the old udev-based package, reboot to clear its previous device access.
 
-On drag start, Entropy shows transparent per-monitor GTK 3 drop targets. It uses layer-shell when the compositor supports it and a best-effort, non-focusing fullscreen target on GNOME. GTK negotiates Copy-only `text/uri-list` drops; Rust validates the paths and hit-tests the wheel. The wheel renders on a separate click-through surface. Release, helper disconnect, or a watchdog deadline hides the overlays. The watchdog expires after 5 seconds of inactivity or 15 seconds total.
+On drag start, Entropy shows transparent per-monitor GTK 3 drop targets (the WebKitGTK toolkit). It uses layer-shell when the compositor supports it and a best-effort, non-focusing fullscreen target on GNOME. GTK negotiates Copy-only `text/uri-list` drops; Rust validates the paths and hit-tests the wheel. The wheel renders on a separate click-through surface. Release, helper disconnect, or a watchdog deadline hides the overlays. The watchdog expires after 5 seconds of inactivity or 15 seconds total.
 
 GTK 3 cannot restrict the actions it advertises on `wl_data_offer`, and GNOME/Mutter lets a held Shift or Alt force Move or Ask, so Entropy runs the job for any drop on a wheel slice but finishes the drop as successful only when the negotiated action is Copy; every other action finishes as failed with no delete, so the source never removes the original.
 
-When modifier events are unavailable, hovering a category tab during an active drag switches to that category after the configured delay. If the compositor or helper cannot provide drag-to-wheel, the tray, settings, Dolphin ServiceMenu and Nautilus actions still work. The standalone AppImage installs no system helper and falls back to explicit file-manager actions on Wayland. Modifier-only selection hold is not supported on Wayland. Desktop testing is pending.
+When modifier events are unavailable, hovering a category tab during an active drag switches to that category after the configured delay. If the compositor or helper cannot provide drag-to-wheel, the tray, settings, Dolphin ServiceMenu and Nautilus actions still work. Modifier-only selection hold is not supported on Wayland. Desktop testing is pending.
 
 Hyprland ignores XDG autostart and, during a layer surface's open animation, reports drag coordinates relative to the moving surface; the first drag motion it reports on entering a surface carries the surface centre. Entropy therefore anchors the wheel only from real motion events and keeps one marked block in an existing Hyprland config: in a Lua config it disables animations for `entropy-*` layer surfaces, and in either config syntax it starts the daemon while Launch at login is on. Entropy never creates a Hyprland config and leaves everything outside its block unchanged.
 
@@ -242,7 +216,7 @@ Hyprland ignores XDG autostart and, during a layer surface's open animation, rep
 2. X11 file-manager drag destination and modifier-switched radial wheel (Shift = Conversion, Ctrl = Tools, Alt = Actions).
 3. Output transaction, bundle locator, process runner, scheduler, and job history.
 4. Working image, media, PDF, and archive backends with validators.
-5. Organizer UI and thumbnail worker over the manifest model.
-6. Standalone AppImage and AppDir distribution, desktop integration, security audit, and measurement.
+5. Organizer window and thumbnail worker over the manifest model.
+6. Ubuntu `.deb` and Windows NSIS packaging, desktop integration, security audit, and measurement.
 
 See [`docs/DESKTOP_INTEGRATION.md`](DESKTOP_INTEGRATION.md) for full Linux Wayland/X11 DND protocol analysis.

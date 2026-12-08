@@ -1,5 +1,7 @@
 # Solution audit and repair plan — complete
 
+> Historical record of the GTK-era solution. File paths and commands such as `crates/entropy-app/…`, `scripts/package-appimage.py`, `scripts/package-deb.py` and `scripts/install-user.py` refer to the former GTK frontend and its packaging, archived on branch `gtk-frontend-archive`.
+
 ## Scope and status
 
 Code-only review of the existing three-crate solution, processing formats, desktop

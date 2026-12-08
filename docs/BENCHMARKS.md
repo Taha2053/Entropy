@@ -1,5 +1,7 @@
 # Performance Benchmarks
 
+> Historical record: measurements, binaries and commands that mention GTK, `entropy-app` or `/opt/entropy` refer to the former GTK frontend, archived on branch `gtk-frontend-archive`. `scripts/benchmark-desktop.py` and `scripts/benchmark-wheel-map.py` now measure only the Tauri binary (the `--frontend` and `--gtk-binary` options were removed).
+
 Sections 1–4 are historical reports, not fresh migration acceptance evidence. The migration sections below identify the actual binaries, harness, sampling scope and limitations of newly captured measurements.
 
 ---
@@ -139,13 +141,12 @@ python3 scripts/benchmark-desktop.py \
   --engine-root /opt/entropy/usr \
   --xvfb "$PWD/.sysroot/root/usr/bin/Xvfb" \
   --xdotool "$PWD/.sysroot/root/usr/bin/xdotool" \
-  --frontend tauri --surface daemon \
+  --surface daemon \
   --iterations 3 --idle-seconds 5 --idle-warmup-seconds 8
 ```
 
-For GTK, replace the binary with `/opt/entropy/usr/bin/entropy` and select
-`--frontend gtk`. `--surface settings` measures a mapped settings window;
-Tauri opens it through its native tray, while GTK uses `--settings`. Neither
+`--surface settings` measures a mapped settings window, which Tauri opens
+through its native tray; `--surface daemon` measures the exported tray. Neither
 mode measures first paint. Diagnostics go to stderr; stdout contains JSON.
 The shared tray fixture also passed the settings persistence and Open/Quit smoke.
 
@@ -327,14 +328,13 @@ compilation is not native Windows runtime acceptance.
 
 ### Comparable native wheel-map probe
 
-Run both retained GTK and Tauri binaries in the same private session:
+Run the Tauri binary in a private session (the GTK baseline option has been removed; the GTK comparison below is historical):
 
 ```sh
 ENTROPY_INSTALL_ROOT=/opt/entropy/usr \
 LD_LIBRARY_PATH="$PWD/.sysroot/root/usr/lib/x86_64-linux-gnu:/opt/entropy/usr/runtime/lib" \
 python3 scripts/with-private-display.py --xvfb "$PWD/.sysroot/root/usr/bin/Xvfb" -- \
   python3 scripts/benchmark-wheel-map.py \
-  --gtk-binary /opt/entropy/usr/bin/entropy \
   --tauri-binary /tmp/entropy-tauri-validation.E6R7mN/release/entropy \
   --xdotool "$PWD/.sysroot/root/usr/bin/xdotool" \
   --window-manager /usr/bin/kwin_x11 --samples 3
@@ -434,7 +434,6 @@ ENTROPY_INSTALL_ROOT=/opt/entropy/usr \
 LD_LIBRARY_PATH="$PWD/.sysroot/root/usr/lib/x86_64-linux-gnu:/opt/entropy/usr/runtime/lib" \
 python3 scripts/with-private-display.py --xvfb "$PWD/.sysroot/root/usr/bin/Xvfb" -- \
   python3 scripts/benchmark-wheel-map.py \
-  --gtk-binary /tmp/entropy-frontend-compare.ESWHdo/entropy-gtk \
   --tauri-binary /tmp/entropy-frontend-compare.ESWHdo/entropy-tauri \
   --xdotool "$PWD/.sysroot/root/usr/bin/xdotool" \
   --window-manager /usr/bin/kwin_x11 --samples 3
@@ -536,7 +535,7 @@ python3 scripts/benchmark-desktop.py \
   --engine-root /opt/entropy/usr \
   --xvfb "$PWD/.sysroot/root/usr/bin/Xvfb" \
   --xdotool "$PWD/.sysroot/root/usr/bin/xdotool" \
-  --frontend tauri --surface daemon \
+  --surface daemon \
   --iterations 1 --idle-seconds 1 --idle-warmup-seconds 8
 ```
 

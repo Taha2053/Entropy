@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare real GTK/Tauri hold-to-native-map observations on a private X11 display.
+"""Observe real hold-to-native-map timing of the Tauri wheel on a private X11 display.
 
 No captures, paint/FPS claims or internal gesture instrumentation. The reported
 post-hold value is a conservative observation bound, not exact threshold timing.
@@ -10,12 +10,6 @@ stderr (daemon liveness/threads, whitelisted environment, effective settings,
 X active window versus Dolphin, filtered daemon log lines and the raw AT-SPI
 role/null-child shape a Rust zbus resolver sees). It never sends input or alters
 application state, and no missing measurement is replaced by another one.
-
-Static source finding (bd29bbc7 versus 254a0b31): the X11 poll, state machine and
-daemon loop are identical; the only trigger-pipeline difference is the AT-SPI
-resolver, which the shared crate changed to skip /org/a11y/atspi/null children and
-accept Qt's "splitter" role name. A baseline that cannot resolve Dolphin's
-selection never reaches ShowOverlay, so no titled wheel window can exist.
 """
 from __future__ import annotations
 
@@ -181,7 +175,7 @@ class MapObserver:
 
 DIAGNOSTIC_ENVIRONMENT = ("XDG_SESSION_TYPE", "GDK_BACKEND", "GDK_SCALE", "GDK_DPI_SCALE", "DISPLAY", "QT_ACCESSIBILITY", "XDG_CONFIG_HOME")
 DIAGNOSTIC_PRESENCE = ("WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS")
-DIAGNOSTIC_LOG_PATTERN = re.compile(r"^\[(daemon|drag|extract_buttons)\]|sp_count=|selection resolution|resolver|accessib|StatusNotifier|panic|thread '|Gtk-|GLib-|Adwaita-", re.IGNORECASE)
+DIAGNOSTIC_LOG_PATTERN = re.compile(r"^\[(daemon|drag|extract_buttons)\]|sp_count=|selection resolution|resolver|accessib|StatusNotifier|panic|thread '|Gtk-|GLib-", re.IGNORECASE)
 ATSPI_NULL_PATH = "/org/a11y/atspi/null"
 
 
@@ -321,12 +315,10 @@ def baseline_diagnostic(frontend, title, app, dolphin, log, log_offset, settings
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--gtk-binary", type=Path, required=True)
     parser.add_argument("--tauri-binary", type=Path, required=True)
     parser.add_argument("--xdotool", type=Path, required=True)
     parser.add_argument("--window-manager", type=Path, required=True)
     parser.add_argument("--samples", type=int, default=3)
-    parser.add_argument("--frontend", choices=("both", "gtk", "tauri"), default="both", help="Isolate one daemon when diagnosing an unavailable baseline; only both provides a comparison")
     args = parser.parse_args()
     display = os.environ.get("DISPLAY", "")
     if not display.startswith(":") or not display[1:].split(".")[0].isdecimal() or int(display[1:].split(".")[0]) == 0:
@@ -335,7 +327,7 @@ def main():
         parser.error("private session bus required")
     if not 2 <= args.samples <= 20:
         parser.error("samples must be between two and twenty")
-    for path in (args.gtk_binary, args.tauri_binary, args.xdotool, args.window_manager):
+    for path in (args.tauri_binary, args.xdotool, args.window_manager):
         if not path.is_absolute() or not path.is_file():
             parser.error(f"absolute regular executable required: {path}")
     environment = os.environ.copy()
@@ -384,9 +376,7 @@ def main():
             xdo("windowsize", window, 900, 700)
             time.sleep(1)
             observer = MapObserver()
-            for frontend, binary, title in (("gtk", args.gtk_binary, "Entropy Radial Overlay (desktop)"), ("tauri", args.tauri_binary, "Entropy Wheel")):
-                if args.frontend not in ("both", frontend):
-                    continue
+            for frontend, binary, title in (("tauri", args.tauri_binary, "Entropy Wheel"),):
                 config_home = scratch / frontend
                 (config_home / "entropy").mkdir(parents=True)
                 (config_home / "entropy" / "settings.toml").write_text("hold_delay_ms = 350\nnotifications_enabled = false\n")

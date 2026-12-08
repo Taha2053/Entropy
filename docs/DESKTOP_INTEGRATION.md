@@ -71,42 +71,41 @@ An exhaustive review of Linux desktop subsystems reveals why arbitrary Dolphin d
 4. On drop, Entropy converts the selection, rejects the whole transaction
    unless every URI is a local regular file or directory with no symlink in
    its path, and maps the pointer position to a wedge.
-5. A valid wedge dispatches through the normal action handler off the GTK
+5. A valid wedge dispatches through the normal action handler off the UI
    thread. The overlay unmaps on drop, leave, Escape, source cancel,
    rejection, or daemon failure.
 
 ### Explicit file-manager path
 
 Dolphin's **Actions → Entropy** menu launches
-`entropy --overlay --wheel <category> -- %F`. The frameless overlay receives
-explicit paths, supports modifier category switching, and executes through the
-same action handler. This path does not depend on the global X11 trigger.
+`entropy --overlay --wheel <category> -- %F`. The daemon forwards the explicit
+paths to the wheel, which supports modifier category switching and executes
+through the same action handler. This path does not depend on the global X11
+trigger.
 
 ### Architecture Boundaries
 
-1. **Core Domain (`entropy-core`)**: Platform-independent capability matrix, operation definitions, validation rules, and configuration models. Completely decoupled from UI and IPC.
+1. **Core Domain (`entropy-core`)**: Platform-independent capability matrix, operation definitions, validation rules, wheel catalog and configuration models. Completely decoupled from UI and IPC.
 2. **Engine Runner (`entropy-engine`)**: Manages process execution of bundled engines (FFmpeg, QPDF, etc.) with absolute paths. Never searches `PATH`.
-3. **Application and desktop adapters (`entropy-app`)**:
+3. **Desktop adapters (`entropy-desktop`)**:
    - `desktop_trigger/`: XFixes drag detection, state sampling, XDND destination, URI/path validation, and cleanup.
-   - `overlay.rs`: Cursor-centered drag wheel and explicit-path frameless overlay.
-   - `wheel.rs`: Unified geometry, bundled symbolic icons, category switching, and accessible controls.
-   - `platform.rs`: Stable packaged-launcher resolution, autostart, Dolphin ServiceMenus, and Nautilus scripts.
+   - `platform.rs`: Stable launcher resolution, autostart, Dolphin ServiceMenus, and Nautilus scripts.
+   - `launch.rs`: command-line parsing (`--daemon`, `--settings`, `--onboarding`, `--overlay`, `--install-service-menus`).
+4. **Presentation (`entropy-tauri`)**: the wheel window (created once at startup and kept hidden), tray, settings and tool windows; geometry and category switching come from the shared wheel catalog.
 
 ---
 
 ## 4. Installation, Usage, and Verification Commands
 
-### 4.1 Native per-user installation
+### 4.1 Installation
+
+Install the package (`sudo apt install ./entropy-tauri_*_amd64.deb`) and start the daemon:
 
 ```bash
-python3 scripts/install-user.py \
-    --appdir dist-native/io.entropy.Entropy.AppDir
-~/.local/share/entropy/app/AppRun --daemon
+entropy-tauri --daemon
 ```
 
-The installer publishes the verified AppDir under
-`~/.local/share/entropy/app`, installs the application icon and launcher,
-enables login autostart, and writes:
+The daemon writes the user's Dolphin and Nautilus integrations on first start:
 
 - `~/.local/share/kio/servicemenus/entropy.desktop`
 - `~/.local/share/kservices5/ServiceMenus/entropy.desktop`
@@ -115,7 +114,7 @@ enables login autostart, and writes:
 For an uninstalled development binary only:
 
 ```bash
-target/debug/entropy --install-service-menus
+ENTROPY_INSTALL_ROOT=/absolute/path/to/bundle target/debug/entropy --install-service-menus
 ```
 
 ### 4.2 Manual overlay verification
@@ -123,13 +122,13 @@ To verify the overlay directly from the terminal with test files:
 
 ```bash
 # 1. Test Conversion Wheel Overlay (Shift equivalent)
-entropy --overlay --wheel conversion -- /path/to/image1.png /path/to/image2.jpg
+entropy-tauri --overlay --wheel conversion -- /path/to/image1.png /path/to/image2.jpg
 
 # 2. Test Processing Tools Overlay (Ctrl equivalent)
-entropy --overlay --wheel tools -- /path/to/document.pdf
+entropy-tauri --overlay --wheel tools -- /path/to/document.pdf
 
 # 3. Test File Actions Overlay (Alt equivalent)
-entropy --overlay --wheel actions -- /path/to/file.txt
+entropy-tauri --overlay --wheel actions -- /path/to/file.txt
 ```
 
 ### 4.3 Verifying ServiceMenu registration in Dolphin

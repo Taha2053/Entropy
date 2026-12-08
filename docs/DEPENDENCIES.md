@@ -2,17 +2,16 @@
 
 Versions are pinned in `Cargo.lock`, packaging manifests, and engine checksum files. Updates are reviewed independently; no runtime downloads are allowed.
 
-## Experimental Tauri frontend
+## Tauri frontend
 
-The `tauri-migration` branch additionally locks Tauri v2, its dialog plugin and
-the platform WebView integration in `Cargo.lock`; frontend versions are locked
-in `crates/entropy-tauri/ui/package-lock.json`. React, Tailwind and website-derived
-controls render local bundled assets only. No Electron or bundled Chromium is
-introduced. GTK remains available pending full acceptance.
+`Cargo.lock` locks Tauri v2, its dialog plugin and the platform WebView
+integration; frontend versions are locked in `crates/entropy-tauri/ui/package-lock.json`.
+React, Tailwind and website-derived controls render local bundled assets only. No
+Electron or bundled Chromium is used.
 
-The separate Ubuntu Tauri package uses the distribution's WebKitGTK 4.1, GTK 3,
-GTK Layer Shell (`libgtk-layer-shell0`), appindicator and XDG portal infrastructure.
-It does not require the retained frontend's GTK4/libadwaita presentation stack.
+The Ubuntu package uses the distribution's WebKitGTK 4.1, GTK 3,
+GTK Layer Shell (`libgtk-layer-shell0`), appindicator and XDG portal infrastructure
+(see `scripts/package-tauri-deb.py` for the exact `Depends`).
 Windows requires a preinstalled WebView2 runtime. NSIS uses
 `webviewInstallMode: skip`, with a pre-install check
 that rejects missing/empty runtime versions rather than downloading a bootstrapper.
@@ -27,7 +26,7 @@ The native clipboard and Linux system folder chooser use GTK 3 already linked
 by Wry. Explicit settings/dialog activation on X11 uses its GDK X11 bindings and
 the existing workspace `x11rb` protocol library; these are native presentation
 adapters, not processing-engine dependencies. No new runtime engine lookup is
-introduced. GTK4 presentation remains only in the retained frontend.
+introduced.
 
 Linux file dialogs select the dialog plugin's XDG portal backend. The `rfd`
 GTK backend starts its own GTK initialization/event-loop thread, which conflicts
@@ -46,7 +45,6 @@ The Ubuntu package ships a socket-activated systemd service for Wayland gestures
 `systemd-sysusers` provisions its dedicated account; only the sandboxed helper
 gets package-granted read access to evdev via the `input` group. It verifies the
 socket peer against logind's active seat using the existing `zbus` dependency.
-The standalone AppImage installs neither the service nor raw input permissions.
 Tauri loads `libgtk-layer-shell.so.0` at runtime and uses a best-effort fullscreen
 GTK drop target when layer-shell is unsupported.
 
@@ -69,8 +67,7 @@ helpers, not processing engines. Windows uses the OS `PlaySoundW` API and static
 asset storage. No audio library, runtime download or renderer audio permission is
 introduced.
 
-Migration packages are built separately from GTK releases: Ubuntu uses the
-validated private-engine stage and `package-tauri-deb.py`; Windows uses native
+Ubuntu packages use the validated private-engine stage and `scripts/package-tauri-deb.py`; Windows uses native
 Windows runners and NSIS through Tauri CLI 2.12.6. NSIS tooling downloads happen
 only at build time. Neither installer downloads processing engines or a WebView
 runtime when installed or run.
@@ -81,10 +78,7 @@ runtime when installed or run.
 | Component | Selected line | License | Distribution decision |
 |---|---:|---|---|
 | Rust | 1.97 | Apache-2.0 / MIT | build toolchain only |
-| GTK | 4.14 (Ubuntu 24.04) | LGPL-2.1-or-later | documented Ubuntu desktop runtime |
-| libadwaita | 1.5 (Ubuntu 24.04) | LGPL-2.1-or-later | documented Ubuntu desktop runtime |
-| gtk4-rs | 0.11.5 | MIT | linked by application |
-| libadwaita-rs | 0.9.2 | MIT | linked by application |
+| WebKitGTK / GTK 3 | 4.1 / 3 (Ubuntu 24.04) | LGPL-2.1-or-later | documented Ubuntu desktop runtime for the Tauri package |
 | image | 0.25.10 | MIT OR Apache-2.0 | in-process image decode/encode |
 | fast_image_resize | 6.1.0 | MIT | bounded-memory resize |
 | oxipng | 9.1.5 | MIT | PNG optimization |
@@ -135,9 +129,9 @@ The private LibreOffice tree is ~407 MiB and pulls in many Ubuntu system librari
 
 ## Packaging choice
 
-The implemented artifact is a standalone AppDir/AppImage built by `scripts/package-appimage.py`. `scripts/install-user.py` validates that AppDir and publishes a rootless per-user installation while preserving `AppRun` as the launcher. The repository has no Debian package builder; `/opt/entropy` describes a possible system-install layout, not a produced `.deb`. Flatpak remains a later distribution channel because host-file workflows and file-manager extensions require additional integration work.
+Linux ships as one `.deb` (`entropy-tauri_<version>_amd64.deb`, built by `scripts/ci/build-tauri-linux.sh` and `scripts/package-tauri-deb.py`) that installs under `/opt/entropy-tauri` and depends on the Ubuntu 24.04 desktop runtime listed above and glibc; Windows ships as an NSIS installer (`scripts/build-tauri-windows.py`). See `docs/PACKAGING.md`. Flatpak remains a possible later channel because host-file workflows and file-manager extensions need additional integration work.
 
-The application relies on documented Ubuntu 24.04 desktop infrastructure: glibc, GTK 4.14, libadwaita 1.5, and D-Bus. It does not search host `PATH` for processing utilities.
+The application does not search host `PATH` for processing utilities.
 
 File actions use local desktop services, not processing-engine fallbacks:
 Bluetooth sharing invokes `/usr/bin/bluedevil-sendfile` on KDE or

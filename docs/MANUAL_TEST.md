@@ -4,10 +4,10 @@ Entropy's global selection and drag triggers are X11-only. Wayland intentionally
 
 ## Prerequisites
 
-1. Install the verified AppDir with `python3 scripts/install-user.py --appdir dist-native/io.entropy.Entropy.AppDir` or build `cargo build --bin entropy` for development.
+1. Install the package (`sudo apt install ./dist-tauri/entropy-tauri_*_amd64.deb`) or, for development, build the frontend (`npm --prefix crates/entropy-tauri/ui ci --ignore-scripts && npm --prefix crates/entropy-tauri/ui run build`) and `cargo build -p entropy-tauri --features custom-protocol`, then run `target/debug/entropy` with `ENTROPY_INSTALL_ROOT` pointing at a verified engine bundle.
 2. In Dolphin, enable accessibility only if testing the optional selection-hold trigger; the drag destination does not depend on AT-SPI.
 3. Ensure the session is X11: `echo "$XDG_SESSION_TYPE"` must print `x11`.
-4. Start the installed daemon with `~/.local/share/entropy/app/AppRun --daemon` (or `target/debug/entropy --daemon` for development).
+4. Start the installed daemon with `entropy-tauri --daemon` (or `target/debug/entropy --daemon` for development).
 5. Confirm the tray reports **Global wheel triggers active**.
 
 The daemon never reads `/dev/input`, requires no root access, and does not use clipboard contents. It observes modifier/button state through X11 and resolves selected files through AT-SPI only while a Dolphin window is active.
@@ -55,43 +55,31 @@ Protocol and safety expectations:
 
 - The transient destination advertises XDND v5 and accepts only `text/uri-list`.
 - Every successful `XdndStatus` and `XdndFinished` response advertises `XdndActionCopy`; Move and Link are never negotiated.
-- Filesystem work runs outside the GTK thread.
+- Filesystem work runs outside the UI thread.
 - Sources remain unchanged unless the user explicitly chooses the Move file action.
 - Outputs are staged or created without overwriting an existing path.
 - The target and visual wheel unmap after Drop, Leave, Escape, rejection, source cancellation, or daemon pause.
 - On Wayland, no global drop target is advertised; use the ServiceMenu or in-application fallback.
 
-## Automated nested-session checks
+## Automated private-display checks
 
-Complete XDND destination, action execution, fail-safe, and real-Dolphin smoke:
+Run the Tauri smoke scripts only on a private display, never `:0`. Fetch Xvfb and xdotool once
+with `python3 scripts/bootstrap-dev-sysroot.py`, then wrap each script in
+`scripts/with-private-display.py --xvfb .sysroot/root/usr/bin/Xvfb -- <script> …`:
 
-```bash
-python3 scripts/test-xdnd-drag-nested.py
-```
+- `scripts/smoke-tauri.py` (startup, tray open/quit; `--check-settings`, `--check-native-pickers`).
+- `scripts/smoke-tauri-wheel.py` (real Dolphin selection-hold, release over a wedge, output decode and source hash; `--drag-drop` adds a real Dolphin XDND drop; further flags cover clipboard, dialogs, file actions, editors and conversion matrices).
+- `scripts/wheel_xdnd_security_smoke.py` (XDND destination against a deterministic XDND source: Copy-only negotiation and rejection of symlinks, FIFOs, sockets, devices, remote URIs and Move/Link-only offers).
 
-The script starts a private Xvfb display, D-Bus session, AT-SPI bus, real Entropy daemon, deterministic XDND source, and real Dolphin. It verifies idle invisibility, target-map latency, pointer centering, Copy-only negotiation, category switching, conversion, duplicate, multi-file and directory processing, source hashes, independent ZIP validation, rejection cases, cancellation cleanup, and a real Dolphin drag driven by `xdotool`.
-
-Selection-hold checks:
-
-```bash
-dbus-run-session -- python3 scripts/test-desktop-trigger-nested.py
-```
-
-The selection script covers select-hold, short-tap cancellation, Ctrl+C cancellation, virtual-search fail-safe, and split-view pointer routing. On the recorded Qt 5 Dolphin/Xvfb environment, the AT-SPI bridge exposes the selected table but reports an empty location-toolbar container to Entropy's direct D-Bus client. Selection resolution therefore fails closed and the success/split-view scenarios do not complete. This limitation does not apply to the XDND destination test above.
+The AT-SPI selection path fails closed when Dolphin's accessibility bridge does not expose the location toolbar; see `docs/ACCEPTANCE.md` for recorded results.
 
 ## ServiceMenu fallback
 
-Install integrations as part of the native user install:
+The daemon installs the integrations on first start. For a development binary only, run `target/debug/entropy --install-service-menus`.
 
-```bash
-python3 scripts/install-user.py --appdir dist-native/io.entropy.Entropy.AppDir
-```
+In Dolphin, select local files and open **Actions → Entropy**. The wheel receives explicit paths from Dolphin and does not depend on AT-SPI selection resolution.
 
-For a development binary only, run `target/debug/entropy --install-service-menus`.
-
-In Dolphin, select local files and open **Actions → Entropy**. The overlay receives explicit paths from Dolphin and does not depend on AT-SPI selection resolution.
-
-Direct overlay smoke commands:
+Direct wheel smoke commands:
 
 ```bash
 target/debug/entropy --overlay --wheel conversion -- /absolute/path/image.png

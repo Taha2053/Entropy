@@ -7,16 +7,16 @@ This document outlines architectural and operational boundaries of the current r
 ## 1. Wayland Desktop Integration Constraints
 
 - **Desktop-Wide Activation**: Under Wayland, security isolation prevents any application from intercepting global keyboard/mouse state or freely positioning overlay windows anywhere on the screen without compositor-specific privileges.
-- **Current Behavior**: The radial action wheel is triggered and displayed inside Entropy's native application window, where it works reliably and responsively.
+- **Current Behavior**: Explicit file-manager actions work. The experimental drag-to-wheel path uses the `entropy-input` helper (see `docs/ARCHITECTURE.md`).
 - **Desktop Actions**: File manager integrations (GNOME Nautilus scripts, KDE Dolphin servicemenus) allow opening selected files directly into Entropy, which automatically detects formats and readies the wheel.
-- **Future Direction**: Global shortcuts and overlays will utilize the XDG Global Shortcuts Portal and Wayland Layer Shell protocols as they stabilize across GNOME and KDE.
+- **Future Direction**: Global shortcuts may use the XDG Global Shortcuts Portal as it stabilizes across GNOME and KDE.
 
 ---
 
 ## 2. Platform Scope
 
-- **Initial Release Target**: Ubuntu 24.04 LTS (x86_64).
-- **Other Platforms**: The processing core (`entropy-core`, `entropy-engine`) is OS-independent and compiles cleanly on other targets, but native platform packaging and UI adapters for Windows (WinUI/Qt) and macOS (AppKit/Swift) are deferred to future milestones.
+- **Primary Target**: Ubuntu 24.04 LTS (x86_64), X11.
+- **Windows**: a Tauri NSIS installer is built in CI; Windows runtime behavior is not yet verified for daily use.
 
 ---
 

@@ -11,24 +11,38 @@ packages is governed by their individual licenses. Nothing in the Entropy projec
 licensing terms of these independent components.
 
 Per-component license texts, package notices, and source distribution materials are
-provided in package installations under `share/licenses/<component>/` and within the
-packaging source repository under `packaging/engines/`.
+provided in package installations under `share/licenses/<component>/`; the pinned
+upstream source or release URL, version and checksum of each component are recorded in
+`packaging/engines/*.lock.json`, `packaging/windows/*.lock.json` and the installed
+`share/entropy/engine-manifest.json`.
 
 ---
 
 ## 1. FFmpeg and FFprobe
 
 - **Component:** FFmpeg / FFprobe (`ffmpeg`, `ffprobe`)
-- **Upstream Project:** FFmpeg developers (https://ffmpeg.org)
-- **License Intent:** GNU Lesser General Public License version 2.1 or later (LGPL-2.1-or-later)
+- **Upstream Project:** FFmpeg developers (https://ffmpeg.org); binaries are the pinned
+  static GPL builds from FFmpeg-Builds (`packaging/engines/ffmpeg.lock.json`, variant
+  `linux64-gpl-static`; the Windows bundle uses the `win64-gpl-shared` build pinned in
+  `packaging/windows/engines.lock.json`).
+- **License:** GNU General Public License version 3 or later (GPL-3.0-or-later). The
+  builds are configured with `--enable-gpl --enable-version3`.
 - **Distribution Notice:**
-  Entropy's packaging builds and bundles private FFmpeg and FFprobe executables configured
-  under LGPL-2.1-or-later build intent. All GPL-only components and non-free codecs are
-  explicitly disabled in build configuration scripts.
-- **Source Availability & Packaging:**
-  Source archives, build configurations, and patch sets are maintained under
-  `packaging/engines/ffmpeg/`. Full license text for LGPL-2.1 is available at
-  `share/licenses/ffmpeg/LICENSE.LGPLv2.1`.
+  FFmpeg and FFprobe are separate programs that Entropy starts as child processes by
+  absolute path; they are not linked into Entropy. They are distributed alongside
+  Entropy (AGPL-3.0-or-later) in the same package, each under its own license. The
+  builds include GPL-licensed components, notably libx264 (H.264), libx265 (HEVC),
+  libxvid, libdavs2, libxavs2, libvidstab, libdvdread and libdvdnav, together with many
+  permissively and LGPL-licensed libraries. No non-free components are enabled.
+- **License text:** the GPL-3.0 text ships as `share/licenses/ffmpeg/LICENSE` and
+  `share/licenses/ffprobe/LICENSE`; the exact build configuration is printed by
+  `engines/ffmpeg -version`. `engine-manifest.json` records the version, license and
+  source URL of each executable.
+- **Source:** the manifest `source` points to the FFmpeg-Builds release that produced
+  the binaries. Corresponding source for FFmpeg and its bundled libraries is available
+  from the FFmpeg-Builds build scripts and the upstream projects named there. The
+  `engine-mirror` release of this repository stores a byte-identical copy of the pinned
+  binary archive (it does not contain library source).
 
 ---
 
@@ -47,7 +61,8 @@ packaging source repository under `packaging/engines/`.
   permissions and limitations under the License.
 - **Notices:**
   The original copyright notice and Apache-2.0 license text are retained in
-  `share/licenses/qpdf/` and `packaging/engines/qpdf/`.
+  `share/licenses/qpdf/`; the pinned source release is recorded in
+  `packaging/engines/qpdf.lock.json`.
 
 ---
 
@@ -70,7 +85,8 @@ packaging source repository under `packaging/engines/`.
 - **Third-Party Notices:**
   PDFium incorporates third-party software including components licensed under BSD, MIT,
   Apache-2.0, zlib/libpng, and other permissive licenses. Comprehensive attribution and license
-  notices are preserved under `share/licenses/pdfium/` and `packaging/engines/pdfium/`.
+  notices are preserved under `share/licenses/pdfium/`; the pinned release is recorded in
+  `packaging/engines/pdfium.lock.json`.
 
 ---
 
@@ -87,9 +103,10 @@ packaging source repository under `packaging/engines/`.
   - Distribution packages providing the Ghostscript binary include or accompany the complete
     corresponding source code or a compliant written offer to provide such source code, in
     accordance with AGPL-3.0 Section 6.
-  - Complete corresponding source archives, build instructions, and patches for the bundled
-    Ghostscript release are provided under `packaging/engines/ghostscript/` and through the
-    corresponding release source distribution.
+  - The bundled Ghostscript is built from the upstream source archive pinned in
+    `packaging/engines/ghostscript.lock.json` (URL and SHA-256), using
+    `scripts/fetch-ghostscript.py`; the `engine-mirror` release holds a byte-identical
+    copy of that archive.
   - Upstream copyright notices, warranty disclaimers, and the AGPL-3.0 license text are
     maintained under `share/licenses/ghostscript/`.
 

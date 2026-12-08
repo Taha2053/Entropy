@@ -5,11 +5,11 @@
 ## 1. Development Roadmap
 
 ### Phase 1: Ubuntu 24.04 Production Release (Completed)
-- Rust GTK4 / Libadwaita native desktop interface.
+- Tauri v2 + React/Tailwind desktop interface over the Rust core.
 - Three modifier-driven radial wheels (Shift = Conversion, Ctrl = Tools, Alt = File Actions) with drop-to-execute confirmation.
 - Visual PDF organizer workspace with thumbnail caching and vector preservation.
 - Bundled offline engine architecture (FFmpeg, FFprobe, QPDF, Ghostscript, PDFium).
-- Self-contained AppImage and AppDir packaging with zero host utility requirements.
+- Self-contained Ubuntu `.deb` with a private engine bundle and zero host utility requirements.
 - Full privacy with 100% local, offline processing.
 
 ### Phase 2: Enhanced Desktop Integration
@@ -18,9 +18,8 @@
 - **Extended Presets**: User-definable custom encoding pipelines and multi-step workflows.
 
 ### Phase 3: Cross-Platform Expansion
-- **Windows Release**: WinUI 3 or Qt6 frontend binding to the existing `entropy-core` and `entropy-engine` crates.
-- **macOS Release**: Native AppKit / SwiftUI frontend binding to the Rust engine core.
-- **Hardware Acceleration**: Optional VA-API / NVENC / VideoToolbox media acceleration when supported by host drivers.
+- **Windows Release**: the same Tauri frontend with a WebView2 NSIS installer (builds in CI; runtime verification open).
+- **Hardware Acceleration**: Optional VA-API / NVENC media acceleration when supported by host drivers.
 
 ---
 
@@ -34,7 +33,7 @@ All bundled engines and dynamic libraries in Entropy are strictly decoupled from
 
 2. **Source Build & Validation**:
    - Recompile the patched engine binary using the reproducible build recipes in `packaging/engines/`.
-   - Ensure configure flags maintain license compliance (e.g. LGPL compliance for FFmpeg).
+   - Keep the FFmpeg build's license (GPL-3.0-or-later) consistent with `COPYING-ENGINES.md`.
 
 3. **Staging & Hash Generation**:
    - Run `scripts/stage-engines.py` with the updated engine binary.
@@ -46,6 +45,5 @@ All bundled engines and dynamic libraries in Entropy are strictly decoupled from
    - Run malicious input tests (e.g. malformed PDFs, zip bombs, invalid media streams) to ensure engines fail closed gracefully.
 
 5. **Packaging & Offline Verification**:
-   - Re-run `scripts/package-appimage.py` to produce a new AppImage.
-   - Execute the offline smoke test with `PATH=""` to verify bundle self-containment.
-   - Release the updated AppImage with signed release checksums.
+   - Rebuild the package with `scripts/ci/build-tauri-linux.sh` and run `scripts/test-tauri-deb-clean.sh`.
+   - Release the updated package with `SHA256SUMS`.

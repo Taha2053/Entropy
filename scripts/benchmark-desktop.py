@@ -187,7 +187,6 @@ def main() -> int:
     parser.add_argument("--engine-root", type=Path, required=True)
     parser.add_argument("--xvfb", type=Path, required=True)
     parser.add_argument("--xdotool", type=Path, required=True)
-    parser.add_argument("--frontend", choices=("gtk", "tauri"), default="gtk")
     parser.add_argument("--surface", choices=("settings", "daemon"), default="settings")
     parser.add_argument(
         "--xvfb-library-path",
@@ -270,11 +269,7 @@ def main() -> int:
                 environment = base_environment.copy()
                 environment["G_APPLICATION_NON_UNIQUE"] = "1"
                 known: set[tuple[int, int]] = set()
-                arguments = [str(args.binary)]
-                if args.frontend == "tauri" or args.surface == "daemon":
-                    arguments.append("--daemon")
-                elif args.frontend == "gtk":
-                    arguments.append("--settings")
+                arguments = [str(args.binary), "--daemon"]
                 started = time.monotonic_ns()
                 app = subprocess.Popen(
                     arguments,
@@ -285,10 +280,9 @@ def main() -> int:
                     start_new_session=True,
                 )
                 try:
-                    if args.frontend == "tauri" or args.surface == "daemon":
-                        service, path = wait_for_tray(app, bus, watcher, known)
-                        if args.surface == "settings":
-                            open_settings_from_tray(bus, service, path)
+                    service, path = wait_for_tray(app, bus, watcher, known)
+                    if args.surface == "settings":
+                        open_settings_from_tray(bus, service, path)
                     if args.surface == "settings":
                         wait_for_window(args.xdotool, environment, app, known)
                     startup_ms.append((time.monotonic_ns() - started) / 1_000_000)
@@ -354,10 +348,10 @@ def main() -> int:
             "iterations": args.iterations,
             "idle_seconds": args.idle_seconds,
             "idle_warmup_seconds": args.idle_warmup_seconds,
-            "frontend": args.frontend,
+            "frontend": "tauri",
             "surface": args.surface,
             "startup_milestone": "native settings window mapped" if args.surface == "settings" else "native tray exported",
-            "tauri_settings_opened_via_tray": args.frontend == "tauri" and args.surface == "settings",
+            "tauri_settings_opened_via_tray": args.surface == "settings",
         },
         "startup_ms": {
             "first": startup_ms[0],

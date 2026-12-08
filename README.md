@@ -143,7 +143,7 @@ In a Wayland session, drag local files a short distance to open the wheel. Tap y
 
 The Ubuntu package starts a sandboxed `entropy-input` helper on demand. The helper's dedicated system account can read input devices; Entropy and other desktop processes do not get raw input access from the package. The helper serves only processes owned by the active local seat user. It reads devices only while such a client is connected and forwards only Shift, Ctrl, Alt and drag signals over a local socket. It does not record, log, or forward other keys.
 
-If you're upgrading from the old udev-based package, **reboot after upgrading** to clear its previous device access. The standalone AppImage cannot install the helper; use the file manager's right-click actions or the tray on Wayland.
+If you're upgrading from the old udev-based package, **reboot after upgrading** to clear its previous device access.
 
 For diagnostics, set `ENTROPY_WAYLAND_DEBUG=1` for Entropy or `ENTROPY_INPUT_DEBUG=1` for the helper. Helper diagnostics show event kinds, not key contents.
 
@@ -151,12 +151,24 @@ For diagnostics, set `ENTROPY_WAYLAND_DEBUG=1` for Entropy or `ENTROPY_INPUT_DEB
 
 ## Build from source
 
-Prerequisites on Ubuntu 24.04: Rust 1.97 or newer, Node.js with npm, and the Tauri libraries.
+Prerequisites on Ubuntu 24.04: Node.js with npm, `build-essential`, `pkg-config`, and Rust. `rust-toolchain.toml` pins Rust 1.97 (with clippy and rustfmt), so rustup selects it automatically.
+
+The Tauri Linux build needs WebKitGTK 4.1 development files. Either install them system-wide:
 
 ```bash
 sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev \
   libayatana-appindicator3-dev librsvg2-dev
+```
 
+or fetch them rootlessly into `.sysroot`, which `.cargo/config.toml` already points `PKG_CONFIG_PATH` and `LIBRARY_PATH` at. The same script also fetches Xvfb and xdotool for the private-display smoke tests (`scripts/with-private-display.py`):
+
+```bash
+python3 scripts/bootstrap-dev-sysroot.py
+```
+
+Then build the frontend and the app:
+
+```bash
 npm --prefix crates/entropy-tauri/ui ci --ignore-scripts
 npm --prefix crates/entropy-tauri/ui run build
 cargo build --locked -p entropy-tauri --features custom-protocol
@@ -165,7 +177,7 @@ cargo build --locked -p entropy-tauri --features custom-protocol
 Entropy never looks up engines on `PATH`. Point it at a verified engine bundle to run the debug build:
 
 ```bash
-ENTROPY_INSTALL_ROOT=/absolute/path/to/bundle/usr target/debug/entropy
+ENTROPY_INSTALL_ROOT=/absolute/path/to/bundle target/debug/entropy
 ```
 
 Build the `.deb` with its pinned engine bundle (needs Docker):
@@ -175,13 +187,13 @@ scripts/ci/build-tauri-linux.sh 0.2.0 dist-tauri
 scripts/test-tauri-deb-clean.sh dist-tauri/entropy-tauri_0.2.0_amd64.deb 24.04
 ```
 
-Run the tests:
+Run the tests (the frontend must be built first, because `entropy-tauri` embeds it):
 
 ```bash
 cargo test --workspace
 ```
 
-Windows builds, the engine mirror and release steps are covered in [docs/PACKAGING.md](docs/PACKAGING.md) and [docs/RELEASING.md](docs/RELEASING.md).
+The Windows NSIS installer is built natively on a Windows runner (`scripts/build-tauri-windows.py`). The engine mirror and release steps are covered in [docs/PACKAGING.md](docs/PACKAGING.md) and [docs/RELEASING.md](docs/RELEASING.md).
 
 <br>
 
@@ -190,12 +202,12 @@ Windows builds, the engine mirror and release steps are covered in [docs/PACKAGI
 | Layer | |
 | :--- | :--- |
 | Interface | Tauri 2, React 19, Tailwind 4, Lucide icons, Inter, Instrument Serif, DM Mono |
-| Core | Rust workspace: `entropy-core` (detection, capabilities, wheel), `entropy-engine` (processing), `entropy-desktop` (X11, AT-SPI, XDND, tray, file actions) |
+| Core | Rust workspace: `entropy-core` (detection, capabilities, wheel), `entropy-engine` (processing), `entropy-desktop` (X11, AT-SPI, XDND, file actions), `entropy-tauri` (windows, tray, UI), `entropy-input` (Wayland input helper) |
 | In-process | `image`, `oxipng`, libwebp, `lopdf`, `krilla`, `calamine`, BLAKE3 |
 | Bundled engines | FFmpeg, Ghostscript, QPDF, jpegtran, libheif, bsdtar, LibreOffice |
 | Isolation | Cleared environment, private temp dirs, resource limits, process groups, seccomp filter blocking IP sockets |
 
-The earlier GTK 4 frontend (`entropy-app`) is still in the workspace. Architecture notes live in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Architecture notes live in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The former GTK frontend is archived on branch `gtk-frontend-archive`.
 
 <br>
 

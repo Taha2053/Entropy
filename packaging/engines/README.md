@@ -53,7 +53,7 @@ Entropy is an offline, self-contained desktop utility. In accordance with `AGENT
 ### CLI Syntax
 ```bash
 python3 scripts/stage-engines.py \
-    --dest-dir /opt/entropy \
+    --dest-dir /tmp/entropy-stage \
     --ffmpeg /path/to/ffmpeg \
     --ffprobe /path/to/ffprobe \
     --qpdf /path/to/qpdf \
@@ -162,8 +162,8 @@ stage; it also accepts the encoder arguments used by `heif.rs`).
 
 Upstream autobuild hosts (FFmpeg-Builds) delete artifacts after about two weeks, so pinned URLs
 go stale. The `engine-mirror` release of this repository holds byte-identical copies of every
-pinned archive from `packaging/engines/*.lock.json` and the Windows `engines`, `llvm-mingw` and
-`innosetup` locks (Ubuntu snapshot, rustup and MSYS2 hosts are durable and not mirrored).
+pinned archive from `packaging/engines/*.lock.json` and the Windows `engines` and `llvm-mingw`
+locks (Ubuntu snapshot, rustup and MSYS2 hosts are durable and not mirrored).
 
 - `.github/workflows/mirror-engines.yml` (manual + weekly) runs `scripts/ci/mirror-engines.py`, which
   downloads any missing archive, verifies the lock SHA-256, and uploads it. `--dry-run` lists the plan.

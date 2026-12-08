@@ -1,5 +1,7 @@
 # Acceptance contract
 
+> The milestones below are a historical record. References to `entropy-app`, the GTK application or its AppDir/AppImage refer to the former GTK frontend, archived on branch `gtk-frontend-archive`; the product is Tauri-only.
+
 ## Milestone 1 — foundation
 
 - `entropy-app` launches as a GTK application on Ubuntu 24.04.

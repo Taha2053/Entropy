@@ -2,7 +2,7 @@
 
 Extracted from every image in `design-refrence/` (1–37, 40, `wheel-light.png`, `wheel-dark.png`) and bound by the user's design decisions. The mockups are a **style** reference: features they show that Entropy lacks (CPU/GPU mode, hardware acceleration, sidebar density, tooltips toggle, highlight style, window material, reduce transparency, preview size, check for updates, play sounds, search shortcuts, Space-to-spin, folder breadcrumb popover, crop presets list beyond the real editor, date picker) are **not** built. macOS chrome in the mockups (traffic lights, menu bar, ⌘/⌥/⌃ glyphs, SF Pro) is replaced as listed under "Overrides".
 
-All values live in `crates/entropy-tauri/ui/src/styles/tokens.css`. Components reference tokens only.
+All values live in `crates/entropy-tauri/ui/src/styles/tokens.css`. Components reference tokens only. Product behavior (wheel rules, editors, output naming, accessibility) is in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Overrides (beat the mockups)
 
