@@ -7,10 +7,11 @@ use std::sync::Arc;
 
 use entropy_core::capabilities::OperationId;
 use entropy_core::jobs::{
-    CollisionPolicy, ConvertFormat, JobId, JobRequest, JobStatus, MediaConvertOptions, MediaPreset,
-    OperationOptions, OutputLocation, OutputNaming, OutputSpec, TrimOptions,
+    CollisionPolicy, CompressOptions, CompressionMode, ConvertFormat, JobError, JobId, JobRequest,
+    JobStatus, MediaCompressOptions, MediaConvertOptions, MediaPreset, OperationOptions,
+    OutputLocation, OutputNaming, OutputSpec, TrimOptions,
 };
-use entropy_engine::bundle::{EngineBundle, EngineKind};
+use entropy_engine::bundle::{EngineBundle, EngineKind, Sha256};
 use entropy_engine::media::MediaBackend;
 use entropy_engine::scheduler::{Backend, JobContext};
 use tempfile::tempdir;
@@ -452,5 +453,241 @@ async fn real_ffmpeg_video_audio_and_trim_outputs_validate() {
     assert_eq!(
         blake3::hash(&std::fs::read(&source).unwrap()),
         original_hash
+    );
+}
+
+fn probe_video(ffprobe: &Path, path: &Path) -> serde_json::Value {
+    let probe = Command::new(ffprobe)
+        .env_clear()
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-read_intervals",
+            "%+#1",
+            "-show_streams",
+            "-show_frames",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        probe.status.success(),
+        "{}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    serde_json::from_slice(&probe.stdout).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires ENTROPY_MEDIA_TEST_BUNDLE pointing to a verified pinned bundle"]
+async fn real_ffmpeg_video_compression_keeps_avc_and_hdr_hevc() {
+    let root = PathBuf::from(
+        std::env::var_os("ENTROPY_MEDIA_TEST_BUNDLE")
+            .expect("set ENTROPY_MEDIA_TEST_BUNDLE to the absolute bundle root"),
+    );
+    let bundle = Arc::new(EngineBundle::open(&root).expect("open verified engine bundle"));
+    let ffmpeg = bundle.path(EngineKind::Ffmpeg).unwrap();
+    let ffprobe = bundle.path(EngineKind::Ffprobe).unwrap();
+    let backend = MediaBackend::with_bundle(Arc::clone(&bundle));
+    let temp = tempdir().unwrap();
+    let light = || {
+        OperationOptions::MediaCompress(MediaCompressOptions {
+            preset: MediaPreset::HighQuality,
+            custom: None,
+        })
+    };
+
+    for (name, encoder, codec, pixel, transfer, primaries, space, options) in [
+        (
+            "hlg.mov",
+            "libx265",
+            "hevc",
+            "yuv420p10le",
+            "arib-std-b67",
+            "bt2020",
+            "bt2020nc",
+            light(),
+        ),
+        (
+            "pq.mp4",
+            "libx265",
+            "hevc",
+            "yuv420p10le",
+            "smpte2084",
+            "bt2020",
+            "bt2020nc",
+            light(),
+        ),
+        (
+            "camera.mp4",
+            "libx264",
+            "h264",
+            "yuv420p",
+            "bt709",
+            "bt709",
+            "bt709",
+            OperationOptions::Compress(CompressOptions {
+                mode: CompressionMode::Lossy { quality: 90 },
+            }),
+        ),
+    ] {
+        let source = temp.path().join(name);
+        let pattern = format!(
+            "testsrc2=size=640x360:rate=24,format={pixel},setparams=range=tv:color_primaries={primaries}:color_trc={transfer}:colorspace={space}"
+        );
+        let mut generate = Command::new(ffmpeg);
+        generate.env_clear().args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            pattern.as_str(),
+            "-t",
+            "1",
+            "-c:v",
+            encoder,
+            "-preset",
+            "medium",
+            "-crf",
+            "8",
+            "-pix_fmt",
+            pixel,
+        ]);
+        if codec == "hevc" {
+            let params = if transfer == "smpte2084" {
+                "pools=4:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400"
+            } else {
+                "pools=4"
+            };
+            generate.args(["-x265-params", params, "-tag:v", "hvc1"]);
+        }
+        let generated = generate.arg(&source).output().unwrap();
+        assert!(
+            generated.status.success(),
+            "{}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+        let source_bytes = std::fs::metadata(&source).unwrap().len();
+        let source_hash = Sha256::digest_hex(&std::fs::read(&source).unwrap());
+        let before = probe_video(ffprobe, &source);
+        let before_stream = &before["streams"][0];
+        assert_eq!(before_stream["codec_name"], codec);
+        assert_eq!(before_stream["pix_fmt"], pixel);
+        assert_eq!(before_stream["color_transfer"], transfer);
+        if codec == "h264" {
+            let bitrate: u64 = before_stream["bit_rate"].as_str().unwrap().parse().unwrap();
+            assert!(bitrate as f64 / (640.0 * 360.0 * 24.0) > 0.2);
+        }
+
+        let result = backend
+            .execute(
+                JobRequest {
+                    id: JobId::new(),
+                    operation: OperationId::Compress,
+                    inputs: vec![source.clone()],
+                    output: output(temp.path(), "_compressed"),
+                    options,
+                },
+                context(),
+            )
+            .await;
+        assert_eq!(
+            result.status,
+            JobStatus::Completed,
+            "{name}: {:?}",
+            result.errors
+        );
+        let [published] = result.outputs.as_slice() else {
+            panic!("{name}: expected one compressed file");
+        };
+        let compressed_bytes = std::fs::metadata(published).unwrap().len();
+        assert!(compressed_bytes < source_bytes);
+
+        let after = probe_video(ffprobe, published);
+        let stream = &after["streams"][0];
+        for key in [
+            "codec_name",
+            "pix_fmt",
+            "color_primaries",
+            "color_transfer",
+            "color_space",
+        ] {
+            assert_eq!(stream[key], before_stream[key], "{name}: {key}");
+        }
+        if codec == "hevc" {
+            assert_eq!(stream["codec_tag_string"], "hvc1");
+        }
+        if transfer == "smpte2084" {
+            for kind in ["Mastering display metadata", "Content light level metadata"] {
+                let frame_metadata = |probe: &serde_json::Value| {
+                    probe["frames"][0]["side_data_list"]
+                        .as_array()
+                        .and_then(|list| list.iter().find(|data| data["side_data_type"] == kind))
+                        .cloned()
+                };
+                let original = frame_metadata(&before).expect("PQ source has HDR metadata");
+                assert_eq!(frame_metadata(&after), Some(original), "{name}: {kind}");
+            }
+        }
+        assert_eq!(
+            Sha256::digest_hex(&std::fs::read(&source).unwrap()),
+            source_hash
+        );
+        println!(
+            "{name} | {source_bytes} B | {compressed_bytes} B | {} ms | SHA-256 unchanged",
+            result.duration_ms
+        );
+    }
+
+    let compact = temp.path().join("compact.mp4");
+    let generated = Command::new(ffmpeg)
+        .env_clear()
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=640x360:rate=24",
+            "-t",
+            "1",
+            "-c:v",
+            "libx264",
+        ])
+        .arg(&compact)
+        .output()
+        .unwrap();
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let result = backend
+        .execute(
+            JobRequest {
+                id: JobId::new(),
+                operation: OperationId::Compress,
+                inputs: vec![compact.clone()],
+                output: output(temp.path(), "_compressed"),
+                options: light(),
+            },
+            context(),
+        )
+        .await;
+    assert!(result.outputs.is_empty());
+    assert!(matches!(
+        result.errors.as_slice(),
+        [JobError::AlreadyCompact { path }] if path == &compact
+    ));
+    println!(
+        "compact.mp4 | no output | {} ms | AlreadyCompact",
+        result.duration_ms
     );
 }

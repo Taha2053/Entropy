@@ -62,10 +62,30 @@ pub struct StreamInfo {
     pub sample_rate: Option<String>,
     pub channels: Option<u32>,
     pub sample_fmt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pix_fmt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_primaries: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_transfer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_space: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_range: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<StreamDisposition>,
     pub bits_per_sample: Option<u32>,
     pub bits_per_raw_sample: Option<String>,
     #[serde(default)]
     pub tags: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct StreamDisposition {
+    #[serde(default)]
+    pub attached_pic: u8,
+    #[serde(default)]
+    pub default: u8,
 }
 
 /// Container-level format metadata.
@@ -432,10 +452,29 @@ fn validate_output_semantics(
     input: &FfprobeOutput,
     output: &FfprobeOutput,
     options: &OperationOptions,
+    target_format: Option<ConvertFormat>,
 ) -> Result<(), EngineError> {
     let fail = |message: &str| EngineError::ValidationFailed {
         message: message.to_string(),
     };
+    if compression_preset(options).is_some()
+        && let Some((codec, before)) = compression_video(target_format, input)
+    {
+        let after = output
+            .video_stream()
+            .ok_or_else(|| fail("compressed output has no video stream"))?;
+        if before.codec_name != after.codec_name
+            || codec.pixel_format(after) != codec.pixel_format(before)
+            || video_color_tags(before)
+                .into_iter()
+                .zip(video_color_tags(after))
+                .any(|((_, before), (_, after))| before.is_some() && before != after)
+        {
+            return Err(fail(
+                "compression changed the video codec, bit depth, or color signaling",
+            ));
+        }
+    }
     let lossless = matches!(options, OperationOptions::Compress(opts)
         if opts.mode == CompressionMode::Lossless);
     let retained = lossless
@@ -559,6 +598,7 @@ pub fn build_ffmpeg_args(ctx: &FfmpegArgContext) -> Result<Vec<OsString>, JobErr
                 opts.preset,
                 opts.custom.as_ref(),
                 ctx.input_probe,
+                false,
             )?;
         }
         OperationOptions::MediaCompress(opts) => {
@@ -582,6 +622,7 @@ pub fn build_ffmpeg_args(ctx: &FfmpegArgContext) -> Result<Vec<OsString>, JobErr
                 opts.preset,
                 opts.custom.as_ref(),
                 ctx.input_probe,
+                true,
             )?;
         }
         OperationOptions::Convert(opts) => {
@@ -591,13 +632,17 @@ pub fn build_ffmpeg_args(ctx: &FfmpegArgContext) -> Result<Vec<OsString>, JobErr
                     path: ctx.input_path.to_path_buf(),
                 });
             }
-            let preset = match opts.quality {
-                Some(q) if q >= 85 => MediaPreset::HighQuality,
-                Some(q) if q >= 60 => MediaPreset::Balanced,
-                Some(_) => MediaPreset::SmallFile,
-                None => MediaPreset::Balanced,
-            };
-            append_media_convert_args(&mut args, opts.format, preset, None, ctx.input_probe)?;
+            let preset = opts
+                .quality
+                .map_or(MediaPreset::Balanced, preset_for_quality);
+            append_media_convert_args(
+                &mut args,
+                opts.format,
+                preset,
+                None,
+                ctx.input_probe,
+                false,
+            )?;
         }
         OperationOptions::Compress(opts) => {
             let target_format = ctx
@@ -620,19 +665,14 @@ pub fn build_ffmpeg_args(ctx: &FfmpegArgContext) -> Result<Vec<OsString>, JobErr
                     append_lossless_compress_args(&mut args, target_format, ctx.input_probe)?;
                 }
                 CompressionMode::Lossy { quality } => {
-                    let preset = if quality >= 85 {
-                        MediaPreset::HighQuality
-                    } else if quality >= 60 {
-                        MediaPreset::Balanced
-                    } else {
-                        MediaPreset::SmallFile
-                    };
+                    let preset = preset_for_quality(quality);
                     append_media_convert_args(
                         &mut args,
                         target_format,
                         preset,
                         None,
                         ctx.input_probe,
+                        true,
                     )?;
                 }
             }
@@ -743,12 +783,301 @@ fn muxer_name(format: ConvertFormat) -> Option<&'static str> {
     }
 }
 
+fn preset_for_quality(quality: u8) -> MediaPreset {
+    match quality {
+        85.. => MediaPreset::HighQuality,
+        60.. => MediaPreset::Balanced,
+        _ => MediaPreset::SmallFile,
+    }
+}
+
+fn compression_preset(options: &OperationOptions) -> Option<MediaPreset> {
+    match options {
+        OperationOptions::MediaCompress(opts) => Some(opts.preset),
+        OperationOptions::Compress(opts) => match opts.mode {
+            CompressionMode::Lossy { quality } => Some(preset_for_quality(quality)),
+            CompressionMode::Lossless => None,
+        },
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CompressionVideoCodec {
+    H264,
+    Hevc,
+}
+
+impl CompressionVideoCodec {
+    fn encoder(self) -> &'static str {
+        match self {
+            Self::H264 => "libx264",
+            Self::Hevc => "libx265",
+        }
+    }
+
+    fn pixel_format(self, video: &StreamInfo) -> Option<&'static str> {
+        // HEVC usually omits bits_per_raw_sample; software decoders expose
+        // the depth in the planar pixel format (e.g. yuv420p10le) instead.
+        let format_depth = video
+            .pix_fmt
+            .as_deref()
+            .and_then(|fmt| fmt.strip_suffix("le").or_else(|| fmt.strip_suffix("be")))
+            .and_then(|fmt| {
+                fmt.rsplit_once('p')
+                    .map(|(_, depth)| depth)
+                    .or_else(|| fmt.strip_prefix("gray"))
+            })
+            .and_then(|n| n.parse::<u8>().ok())
+            .filter(|&depth| (9..=16).contains(&depth));
+        let depth = video
+            .bits_per_raw_sample
+            .as_deref()
+            .and_then(|n| n.parse::<u8>().ok())
+            .max(format_depth)
+            .unwrap_or(8);
+        match depth {
+            0..=8 => Some("yuv420p"),
+            9..=10 => Some("yuv420p10le"),
+            11..=12 if matches!(self, Self::Hevc) => Some("yuv420p12le"),
+            _ => None,
+        }
+    }
+
+    fn rate_control(self, preset: MediaPreset) -> Option<(&'static str, f64)> {
+        use MediaPreset::{Balanced, HighQuality, SmallFile, WebOptimized};
+        // Bundled FFmpeg, medium, 640x360 @ 24 fps testsrc2 (clean / seeded
+        // noise=6), measured video bits/pixel/frame, Light/Balanced/Web/Small:
+        // x264 .152/.120/.096/.074 clean, .183/.126/.096/.072 noisy;
+        // Main10 x265 HLG .114/.083/.066/.051 clean, .096/.069/.051/.040 noisy.
+        // Use roughly half the lower measured rates as conservative skip
+        // floors: CRF output size varies with content, not just resolution.
+        Some(match (self, preset) {
+            (Self::H264, HighQuality) => ("21", 0.075),
+            (Self::H264, Balanced) => ("24", 0.055),
+            (Self::H264, WebOptimized) => ("26", 0.045),
+            (Self::H264, SmallFile) => ("28", 0.035),
+            (Self::Hevc, HighQuality) => ("26", 0.050),
+            (Self::Hevc, Balanced) => ("29", 0.035),
+            (Self::Hevc, WebOptimized) => ("31", 0.025),
+            (Self::Hevc, SmallFile) => ("33", 0.020),
+            (_, MediaPreset::Custom) => return None,
+        })
+    }
+}
+
+fn compression_video(
+    format: Option<ConvertFormat>,
+    probe: &FfprobeOutput,
+) -> Option<(CompressionVideoCodec, &StreamInfo)> {
+    if !matches!(
+        format,
+        Some(ConvertFormat::Mp4 | ConvertFormat::Mov | ConvertFormat::Mkv)
+    ) {
+        return None;
+    }
+    // Match FFmpeg's automatic selection by default disposition, then area.
+    // An attached picture is not the video to be compressed.
+    let video = probe
+        .streams
+        .iter()
+        .filter(|s| {
+            s.codec_type.as_deref() == Some("video")
+                && s.disposition.as_ref().is_none_or(|d| d.attached_pic == 0)
+        })
+        .max_by_key(|s| {
+            (
+                s.disposition.as_ref().is_some_and(|d| d.default == 1),
+                u64::from(s.width.unwrap_or(0)) * u64::from(s.height.unwrap_or(0)),
+                std::cmp::Reverse(s.index),
+            )
+        })?;
+    let codec = match video.codec_name.as_deref()? {
+        "h264" => CompressionVideoCodec::H264,
+        "hevc" => CompressionVideoCodec::Hevc,
+        _ => return None,
+    };
+    Some((codec, video))
+}
+
+fn video_color_tags(video: &StreamInfo) -> [(&'static str, Option<&str>); 4] {
+    [
+        ("-color_primaries", video.color_primaries.as_deref()),
+        ("-color_trc", video.color_transfer.as_deref()),
+        ("-colorspace", video.color_space.as_deref()),
+        ("-color_range", video.color_range.as_deref()),
+    ]
+    .map(|(flag, value)| {
+        (
+            flag,
+            value.filter(|&tag| !matches!(tag, "unknown" | "unspecified" | "reserved")),
+        )
+    })
+}
+
+fn default_audio(probe: &FfprobeOutput) -> Option<&StreamInfo> {
+    probe
+        .streams
+        .iter()
+        .filter(|s| s.codec_type.as_deref() == Some("audio"))
+        .max_by_key(|s| {
+            (
+                s.disposition.as_ref().is_some_and(|d| d.default == 1),
+                s.channels.unwrap_or(0),
+                std::cmp::Reverse(s.index),
+            )
+        })
+}
+
+fn preset_audio_kbps(preset: MediaPreset) -> Option<u32> {
+    match preset {
+        MediaPreset::HighQuality => Some(256),
+        MediaPreset::Balanced => Some(192),
+        MediaPreset::SmallFile | MediaPreset::WebOptimized => Some(128),
+        MediaPreset::Custom => None,
+    }
+}
+
+fn video_bits_per_pixel(video: &StreamInfo) -> Option<f64> {
+    let parse_rate = |rate: &str| {
+        let (num, den) = rate.split_once('/')?;
+        let num: u32 = num.parse().ok()?;
+        let den: u32 = den.parse().ok()?;
+        (num > 0 && den > 0).then(|| f64::from(num) / f64::from(den))
+    };
+    let fps = video
+        .avg_frame_rate
+        .as_deref()
+        .and_then(parse_rate)
+        .or_else(|| video.r_frame_rate.as_deref().and_then(parse_rate))?;
+    let pixels = f64::from(video.width?) * f64::from(video.height?);
+    let bitrate: u64 = video.bit_rate.as_deref()?.parse().ok()?;
+    (pixels > 0.0 && bitrate > 0).then(|| bitrate as f64 / (pixels * fps))
+}
+
+fn check_video_compression(
+    path: &Path,
+    probe: &FfprobeOutput,
+    options: &OperationOptions,
+) -> Result<(), JobError> {
+    let format = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .and_then(format_from_extension);
+    if let Some(preset) = compression_preset(options)
+        && let Some((codec, video)) = compression_video(format, probe)
+        && let Some((_, floor)) = codec.rate_control(preset)
+        && video_bits_per_pixel(video).is_some_and(|bpp| bpp <= floor)
+        // Don't skip if re-encoding the selected audio alone could save space,
+        // or if its bitrate isn't known.
+        && default_audio(probe).is_none_or(|audio| {
+            audio
+                .bit_rate
+                .as_deref()
+                .and_then(|rate| rate.parse::<u32>().ok())
+                .zip(preset_audio_kbps(preset))
+                .is_some_and(|(rate, target)| rate <= target * 1000)
+        })
+    {
+        return Err(JobError::AlreadyCompact {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+fn append_h26x_args(
+    args: &mut Vec<OsString>,
+    format: ConvertFormat,
+    preset: MediaPreset,
+    custom: Option<&MediaEncodingOptions>,
+    probe: &FfprobeOutput,
+    compress: bool,
+) -> Result<(), JobError> {
+    let compression = compress
+        .then(|| compression_video(Some(format), probe))
+        .flatten();
+    let (encoder, pixel_format) = if let Some((codec, video)) = compression {
+        let pixel_format = codec
+            .pixel_format(video)
+            .ok_or_else(|| JobError::InvalidRequest {
+                message: "bundled video encoder cannot preserve the source bit depth".to_string(),
+            })?;
+        // Bind the probe data to the encoded stream, even with cover art or
+        // more than one video stream in the source.
+        args.extend([OsString::from("-map"), format!("0:{}", video.index).into()]);
+        if let Some(audio) = default_audio(probe) {
+            args.extend([OsString::from("-map"), format!("0:{}", audio.index).into()]);
+        }
+        for (flag, tag) in video_color_tags(video) {
+            if let Some(tag) = tag {
+                args.extend([flag, tag].map(OsString::from));
+            }
+        }
+        if matches!(codec, CompressionVideoCodec::Hevc) {
+            // Bundled libx265 imports decoded mastering-display and content
+            // light metadata from FFmpeg frame side data, for HLG and PQ.
+            // No tonemapping filter or fabricated HDR metadata is needed.
+            args.extend(["-x265-params", "pools=4"].map(OsString::from));
+            if matches!(format, ConvertFormat::Mp4 | ConvertFormat::Mov) {
+                args.extend(["-tag:v", "hvc1"].map(OsString::from));
+            }
+        }
+        (codec.encoder(), pixel_format)
+    } else {
+        ("libx264", "yuv420p")
+    };
+    args.extend(["-c:v", encoder].map(OsString::from));
+    let rate = compression
+        .and_then(|(codec, _)| codec.rate_control(preset))
+        .map(|(crf, _)| ("medium", crf))
+        .or(match preset {
+            MediaPreset::HighQuality => Some(("slow", "18")),
+            MediaPreset::Balanced => Some(("slow", "23")),
+            MediaPreset::SmallFile => Some(("fast", "28")),
+            MediaPreset::WebOptimized => Some(("medium", "24")),
+            MediaPreset::Custom => None,
+        });
+    if let Some((speed, crf)) = rate {
+        args.extend(["-preset", speed, "-crf", crf].map(OsString::from));
+    }
+    args.extend(["-pix_fmt", pixel_format].map(OsString::from));
+    if preset == MediaPreset::WebOptimized
+        && matches!(format, ConvertFormat::Mp4 | ConvertFormat::Mov)
+    {
+        args.extend(["-movflags", "+faststart"].map(OsString::from));
+    }
+    if preset == MediaPreset::Custom
+        && let Some(c) = custom
+    {
+        if let Some(bitrate) = c.video_bitrate_kbps {
+            args.extend([OsString::from("-b:v"), format!("{bitrate}k").into()]);
+        }
+        if let Some(scale) = custom_scale(c) {
+            args.extend([OsString::from("-vf"), scale.into()]);
+        }
+    }
+    if probe.has_audio() {
+        args.extend(["-c:a", "aac"].map(OsString::from));
+        let bitrate = if preset == MediaPreset::Custom {
+            custom.and_then(|c| c.audio_bitrate_kbps)
+        } else {
+            preset_audio_kbps(preset)
+        };
+        if let Some(bitrate) = bitrate {
+            args.extend([OsString::from("-b:a"), format!("{bitrate}k").into()]);
+        }
+    }
+    Ok(())
+}
+
 fn append_media_convert_args(
     args: &mut Vec<OsString>,
     format: ConvertFormat,
     preset: MediaPreset,
     custom: Option<&MediaEncodingOptions>,
     probe: &FfprobeOutput,
+    compress: bool,
 ) -> Result<(), JobError> {
     if !is_media_format(format) {
         return Err(JobError::InvalidRequest {
@@ -773,144 +1102,8 @@ fn append_media_convert_args(
     }
 
     match format {
-        ConvertFormat::Mp4 | ConvertFormat::Mov => {
-            args.extend(["-c:v", "libx264"].iter().map(OsString::from));
-            match preset {
-                MediaPreset::HighQuality => {
-                    args.extend(
-                        ["-preset", "slow", "-crf", "18", "-pix_fmt", "yuv420p"]
-                            .iter()
-                            .map(OsString::from),
-                    );
-                    if probe.has_audio() {
-                        args.extend(["-c:a", "aac", "-b:a", "256k"].iter().map(OsString::from));
-                    }
-                }
-                MediaPreset::Balanced => {
-                    args.extend(
-                        ["-preset", "slow", "-crf", "23", "-pix_fmt", "yuv420p"]
-                            .iter()
-                            .map(OsString::from),
-                    );
-                    if probe.has_audio() {
-                        args.extend(["-c:a", "aac", "-b:a", "192k"].iter().map(OsString::from));
-                    }
-                }
-                MediaPreset::SmallFile => {
-                    args.extend(
-                        ["-preset", "fast", "-crf", "28", "-pix_fmt", "yuv420p"]
-                            .iter()
-                            .map(OsString::from),
-                    );
-                    if probe.has_audio() {
-                        args.extend(["-c:a", "aac", "-b:a", "128k"].iter().map(OsString::from));
-                    }
-                }
-                MediaPreset::WebOptimized => {
-                    args.extend(
-                        [
-                            "-preset",
-                            "medium",
-                            "-crf",
-                            "24",
-                            "-pix_fmt",
-                            "yuv420p",
-                            "-movflags",
-                            "+faststart",
-                        ]
-                        .iter()
-                        .map(OsString::from),
-                    );
-                    if probe.has_audio() {
-                        args.extend(["-c:a", "aac", "-b:a", "128k"].iter().map(OsString::from));
-                    }
-                }
-                MediaPreset::Custom => {
-                    args.extend(["-pix_fmt", "yuv420p"].iter().map(OsString::from));
-                    if let Some(c) = custom {
-                        if let Some(vb) = c.video_bitrate_kbps {
-                            args.push(OsString::from("-b:v"));
-                            args.push(OsString::from(format!("{}k", vb)));
-                        }
-                        if let Some(scale) = custom_scale(c) {
-                            args.push(OsString::from("-vf"));
-                            args.push(OsString::from(scale));
-                        }
-                        if probe.has_audio() {
-                            args.extend(["-c:a", "aac"].iter().map(OsString::from));
-                            if let Some(ab) = c.audio_bitrate_kbps {
-                                args.push(OsString::from("-b:a"));
-                                args.push(OsString::from(format!("{}k", ab)));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        ConvertFormat::Mkv => {
-            args.extend(["-c:v", "libx264"].iter().map(OsString::from));
-            match preset {
-                MediaPreset::HighQuality => {
-                    args.extend(
-                        ["-preset", "slow", "-crf", "18", "-pix_fmt", "yuv420p"]
-                            .iter()
-                            .map(OsString::from),
-                    );
-                    if probe.has_audio() {
-                        args.extend(["-c:a", "aac", "-b:a", "256k"].iter().map(OsString::from));
-                    }
-                }
-                MediaPreset::Balanced => {
-                    args.extend(
-                        ["-preset", "slow", "-crf", "23", "-pix_fmt", "yuv420p"]
-                            .iter()
-                            .map(OsString::from),
-                    );
-                    if probe.has_audio() {
-                        args.extend(["-c:a", "aac", "-b:a", "192k"].iter().map(OsString::from));
-                    }
-                }
-                MediaPreset::SmallFile => {
-                    args.extend(
-                        ["-preset", "fast", "-crf", "28", "-pix_fmt", "yuv420p"]
-                            .iter()
-                            .map(OsString::from),
-                    );
-                    if probe.has_audio() {
-                        args.extend(["-c:a", "aac", "-b:a", "128k"].iter().map(OsString::from));
-                    }
-                }
-                MediaPreset::WebOptimized => {
-                    args.extend(
-                        ["-preset", "medium", "-crf", "24", "-pix_fmt", "yuv420p"]
-                            .iter()
-                            .map(OsString::from),
-                    );
-                    if probe.has_audio() {
-                        args.extend(["-c:a", "aac", "-b:a", "128k"].iter().map(OsString::from));
-                    }
-                }
-                MediaPreset::Custom => {
-                    args.extend(["-pix_fmt", "yuv420p"].iter().map(OsString::from));
-                    if let Some(c) = custom {
-                        if let Some(vb) = c.video_bitrate_kbps {
-                            args.push(OsString::from("-b:v"));
-                            args.push(OsString::from(format!("{}k", vb)));
-                        }
-                        if let Some(scale) = custom_scale(c) {
-                            args.push(OsString::from("-vf"));
-                            args.push(OsString::from(scale));
-                        }
-                        if probe.has_audio() {
-                            args.extend(["-c:a", "aac"].iter().map(OsString::from));
-                            if let Some(ab) = c.audio_bitrate_kbps {
-                                args.push(OsString::from("-b:a"));
-                                args.push(OsString::from(format!("{}k", ab)));
-                            }
-                        }
-                    }
-                }
-            }
+        ConvertFormat::Mp4 | ConvertFormat::Mov | ConvertFormat::Mkv => {
+            append_h26x_args(args, format, preset, custom, probe, compress)?;
         }
         ConvertFormat::Webm => {
             args.extend(["-c:v", "libvpx-vp9"].iter().map(OsString::from));
@@ -1523,7 +1716,7 @@ fn append_retained_container_encoders(
             ),
         })?;
     args.extend(["-map", "0", "-c", "copy"].iter().map(OsString::from));
-    append_media_convert_args(args, format, MediaPreset::Balanced, None, probe)
+    append_media_convert_args(args, format, MediaPreset::Balanced, None, probe, false)
 }
 
 fn append_extract_audio_args(
@@ -2057,6 +2250,11 @@ impl Backend for MediaBackend {
                 });
                 continue;
             }
+            if let Err(error) = check_video_compression(input_path, &input_probe, &request.options)
+            {
+                errors.push(error);
+                continue;
+            }
 
             // 2. Inspect special operation branch
             if matches!(request.options, OperationOptions::Inspect) {
@@ -2423,9 +2621,12 @@ impl Backend for MediaBackend {
                 errors.push(e.into());
                 continue;
             }
-            if let Err(error) =
-                validate_output_semantics(&input_probe, &staged_probe, &request.options)
-            {
+            if let Err(error) = validate_output_semantics(
+                &input_probe,
+                &staged_probe,
+                &request.options,
+                target_format,
+            ) {
                 errors.push(error.into());
                 continue;
             }
@@ -2521,7 +2722,125 @@ impl Backend for MediaBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use entropy_core::jobs::{CollisionPolicy, MediaConvertOptions, OutputNaming};
+    use entropy_core::jobs::{
+        CollisionPolicy, CompressOptions, MediaCompressOptions, MediaConvertOptions, OutputNaming,
+    };
+
+    #[test]
+    fn video_compression_keeps_the_codec_depth_and_hdr_signaling() {
+        let probe = parse_probe_json(
+            br#"{"streams":[
+                {"index":0,"codec_type":"video","codec_name":"mjpeg","width":4500,"height":4500,
+                 "disposition":{"attached_pic":1}},
+                {"index":1,"codec_type":"video","codec_name":"hevc","width":3840,"height":2160,
+                 "pix_fmt":"yuv420p10le","color_primaries":"bt2020",
+                 "color_transfer":"arib-std-b67","color_space":"bt2020nc","color_range":"tv"}
+            ]}"#,
+        )
+        .unwrap();
+        let options = OperationOptions::MediaCompress(MediaCompressOptions {
+            preset: MediaPreset::HighQuality,
+            custom: None,
+        });
+        let ctx = FfmpegArgContext {
+            input_path: Path::new("phone.mov"),
+            staging_path: Path::new("stage.mov"),
+            options: &options,
+            input_probe: &probe,
+            target_format: Some(ConvertFormat::Mov),
+        };
+        let args = build_ffmpeg_args(&ctx).unwrap();
+        for (flag, value) in [
+            ("-map", "0:1"),
+            ("-c:v", "libx265"),
+            ("-pix_fmt", "yuv420p10le"),
+            ("-tag:v", "hvc1"),
+            ("-color_primaries", "bt2020"),
+            ("-color_trc", "arib-std-b67"),
+            ("-colorspace", "bt2020nc"),
+            ("-color_range", "tv"),
+            ("-crf", "26"),
+        ] {
+            assert!(
+                args.windows(2).any(|pair| pair == [flag, value]),
+                "{args:?}"
+            );
+        }
+        assert!(!args.iter().any(|arg| arg == "-vf"));
+
+        let convert = OperationOptions::MediaConvert(MediaConvertOptions {
+            format: ConvertFormat::Mov,
+            preset: MediaPreset::HighQuality,
+            custom: None,
+        });
+        let args = build_ffmpeg_args(&FfmpegArgContext {
+            options: &convert,
+            ..ctx
+        })
+        .unwrap();
+        assert!(args.windows(2).any(|pair| pair == ["-c:v", "libx264"]));
+        assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "yuv420p"]));
+        assert!(args.windows(2).any(|pair| pair == ["-crf", "18"]));
+    }
+
+    #[test]
+    fn generic_video_compression_keeps_avc_in_either_bit_depth() {
+        let options = OperationOptions::Compress(CompressOptions {
+            mode: CompressionMode::Lossy { quality: 90 },
+        });
+        for pixel_format in ["yuv420p", "yuv420p10le"] {
+            let mut probe = make_test_probe(true, false, "mp4", Some(1.0));
+            probe.streams[0].pix_fmt = Some(pixel_format.into());
+            let args = build_ffmpeg_args(&FfmpegArgContext {
+                input_path: Path::new("camera.mp4"),
+                staging_path: Path::new("stage.mp4"),
+                options: &options,
+                input_probe: &probe,
+                target_format: Some(ConvertFormat::Mp4),
+            })
+            .unwrap();
+            assert!(args.windows(2).any(|pair| pair == ["-c:v", "libx264"]));
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["-pix_fmt", pixel_format])
+            );
+            assert!(args.windows(2).any(|pair| pair == ["-crf", "21"]));
+        }
+    }
+
+    #[test]
+    fn video_compression_preflight_skips_only_compact_source_rates() {
+        let path = Path::new("camera.mp4");
+        let mut probe = make_test_probe(true, false, "mp4", Some(1.0));
+        probe.streams[0].avg_frame_rate = Some("30000/1001".into());
+        let media = |preset| {
+            OperationOptions::MediaCompress(MediaCompressOptions {
+                preset,
+                custom: None,
+            })
+        };
+        let light = media(MediaPreset::HighQuality);
+        let generic = OperationOptions::Compress(CompressOptions {
+            mode: CompressionMode::Lossy { quality: 90 },
+        });
+        // 0.064 bpp: too compact for AVC Light, but not AVC Balanced or HEVC Light.
+        probe.streams[0].bit_rate = Some("4000000".into());
+        for options in [&light, &generic] {
+            assert!(matches!(
+                check_video_compression(path, &probe, options),
+                Err(JobError::AlreadyCompact { path: skipped }) if skipped == path
+            ));
+        }
+        assert!(check_video_compression(path, &probe, &media(MediaPreset::Balanced)).is_ok());
+        probe.streams[0].codec_name = Some("hevc".into());
+        assert!(check_video_compression(path, &probe, &light).is_ok());
+
+        probe.streams[0].codec_name = Some("h264".into());
+        probe.streams[0].bit_rate = Some("13000000".into()); // Camera footage, 0.209 bpp.
+        assert!(check_video_compression(path, &probe, &light).is_ok());
+        probe.streams[0].bit_rate = None; // Unknown; encode and let ShrinkValidator decide.
+        assert!(check_video_compression(path, &probe, &light).is_ok());
+    }
 
     fn make_test_probe(
         has_v: bool,
