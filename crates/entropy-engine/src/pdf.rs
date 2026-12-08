@@ -940,8 +940,10 @@ fn pdf_text_value(object: &lopdf::Object) -> Option<String> {
     };
     Some(if let [0xFE, 0xFF, rest @ ..] = bytes.as_slice() {
         let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
             .collect();
         String::from_utf16_lossy(&units)
     } else {
@@ -1890,6 +1892,40 @@ impl PdfBackend {
         }
     }
 
+    fn lossy_compression_spec(quality: u8, input: &Path, output: &Path) -> ProcessSpec {
+        let profile: &[&str] = match quality {
+            85.. => &["-dPDFSETTINGS=/printer"],
+            75..=84 => &["-dPDFSETTINGS=/ebook"],
+            // Use /ebook rather than /screen's 72 dpi. Keep monochrome scans at 300 dpi.
+            _ => &[
+                "-dPDFSETTINGS=/ebook",
+                "-dDownsampleColorImages=true",
+                "-dColorImageResolution=100",
+                "-dDownsampleGrayImages=true",
+                "-dGrayImageResolution=100",
+                "-dDownsampleMonoImages=true",
+                "-dMonoImageResolution=300",
+            ],
+        };
+        let mut output_arg = OsString::from("-sOutputFile=");
+        output_arg.push(output);
+        ProcessSpec::new(
+            EngineKind::Ghostscript,
+            ["-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.5"]
+                .into_iter()
+                .chain(profile.iter().copied())
+                .chain([
+                    "-dDetectDuplicateImages=true",
+                    "-dCompressFonts=true",
+                    "-dNOPAUSE",
+                    "-dQUIET",
+                    "-dBATCH",
+                ])
+                .map(OsString::from)
+                .chain([output_arg, input.as_os_str().to_os_string()]),
+        )
+    }
+
     async fn execute_compress(
         &self,
         request: &JobRequest,
@@ -2013,32 +2049,7 @@ impl PdfBackend {
                 }
                 CompressionMode::Lossy { quality } => {
                     let runner = self.runner.as_ref().unwrap();
-                    let out_arg = format!("-sOutputFile={}", tx.staging_path().display());
-                    // Ghostscript image-resolution profiles: /printer keeps
-                    // 300 dpi, /ebook 150 dpi (readable on screen and in
-                    // print), /screen 72 dpi.
-                    let profile = if quality >= 85 {
-                        "-dPDFSETTINGS=/printer"
-                    } else if quality >= 50 {
-                        "-dPDFSETTINGS=/ebook"
-                    } else {
-                        "-dPDFSETTINGS=/screen"
-                    };
-                    let spec = ProcessSpec::new(
-                        EngineKind::Ghostscript,
-                        vec![
-                            OsString::from("-sDEVICE=pdfwrite"),
-                            OsString::from("-dCompatibilityLevel=1.5"),
-                            OsString::from(profile),
-                            OsString::from("-dDetectDuplicateImages=true"),
-                            OsString::from("-dCompressFonts=true"),
-                            OsString::from("-dNOPAUSE"),
-                            OsString::from("-dQUIET"),
-                            OsString::from("-dBATCH"),
-                            OsString::from(out_arg),
-                            input.as_os_str().to_os_string(),
-                        ],
-                    );
+                    let spec = Self::lossy_compression_spec(quality, input, tx.staging_path());
 
                     match runner.run(spec, context.cancellation.clone(), None).await {
                         Ok(output) => {
@@ -3471,6 +3482,51 @@ mod tests {
             assert!(fs::metadata(&res.outputs[0]).unwrap().len() < before.len() as u64);
         }
         assert_eq!(fs::read(&pdf_path).unwrap(), before, "source untouched");
+    }
+
+    #[test]
+    fn lossy_pdf_compression_selects_distinct_ghostscript_profiles() {
+        let cases: &[(&[u8], &[&str])] = &[
+            (&[90, 85], &["-dPDFSETTINGS=/printer"]),
+            (&[84, 80, 75], &["-dPDFSETTINGS=/ebook"]),
+            (
+                &[74, 65, 1],
+                &[
+                    "-dPDFSETTINGS=/ebook",
+                    "-dDownsampleColorImages=true",
+                    "-dColorImageResolution=100",
+                    "-dDownsampleGrayImages=true",
+                    "-dGrayImageResolution=100",
+                    "-dDownsampleMonoImages=true",
+                    "-dMonoImageResolution=300",
+                ],
+            ),
+        ];
+        for &(qualities, profile) in cases {
+            let expected: Vec<_> = ["-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.5"]
+                .into_iter()
+                .chain(profile.iter().copied())
+                .chain([
+                    "-dDetectDuplicateImages=true",
+                    "-dCompressFonts=true",
+                    "-dNOPAUSE",
+                    "-dQUIET",
+                    "-dBATCH",
+                    "-sOutputFile=staging file.pdf",
+                    "source file.pdf",
+                ])
+                .map(OsString::from)
+                .collect();
+            for &quality in qualities {
+                let spec = PdfBackend::lossy_compression_spec(
+                    quality,
+                    Path::new("source file.pdf"),
+                    Path::new("staging file.pdf"),
+                );
+                assert_eq!(spec.engine, EngineKind::Ghostscript);
+                assert_eq!(spec.args, expected, "quality {quality}");
+            }
+        }
     }
 
     #[tokio::test]

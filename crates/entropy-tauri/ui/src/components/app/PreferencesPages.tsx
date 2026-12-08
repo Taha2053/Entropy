@@ -160,10 +160,10 @@ export function WheelPage({ model }: { model: InstantSettings }) {
 }
 
 const COMPRESSION: readonly ChoiceOption<CompressionPreset>[] = [
-  { value: "fast", label: "Fast" }, { value: "balanced", label: "Balanced" }, { value: "max", label: "Best" },
+  { value: "fast", label: "Light" }, { value: "balanced", label: "Balanced" }, { value: "max", label: "Strong" },
 ];
 const COLLISIONS: readonly ChoiceOption<CollisionPolicy>[] = [
-  { value: "rename", label: "Rename" }, { value: "skip", label: "Skip" }, { value: "ask", label: "Ask" },
+  { value: "rename", label: "Rename" }, { value: "skip", label: "Skip" },
 ];
 
 export function ProcessingPage({ model }: { model: InstantSettings }) {
@@ -184,7 +184,8 @@ export function ProcessingPage({ model }: { model: InstantSettings }) {
   return <div className="main-form">
     <SettingsGroup title="Processing defaults">
       <NumberSetting model={model} field="concurrency" label="Parallel jobs" min={1} max={64} />
-      <ChoiceSetting model={model} field="compression_preset" label="Compression" options={COMPRESSION} />
+      <ChoiceSetting model={model} field="compression_preset" label="Compression"
+        hint="Stronger compression makes smaller files at the cost of quality." options={COMPRESSION} />
     </SettingsGroup>
     <SettingsGroup title="Output">
       <ChoiceSetting model={model} field="collision_policy" label="If a file already exists" options={COLLISIONS} />
