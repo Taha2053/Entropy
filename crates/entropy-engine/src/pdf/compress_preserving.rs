@@ -883,3 +883,6 @@ pub(super) fn recompress(doc: &mut Document, quality: u8) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
