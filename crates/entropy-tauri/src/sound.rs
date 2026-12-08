@@ -124,6 +124,9 @@ mod linux {
         }
     }
 
+    // `fetch_update` is deprecated in favour of `try_update` after Rust 1.97,
+    // which the workspace pins; switch when the pin moves past it.
+    #[allow(deprecated)]
     pub fn play() {
         let player = &*PLAYER;
         if player.stopping.load(Ordering::Acquire)

@@ -98,12 +98,14 @@ fn decode_text(bytes: &[u8]) -> Result<String, JobError> {
         }
         let little_endian = bytes[0] == 0xff;
         let units: Vec<_> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| {
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| {
                 if little_endian {
-                    u16::from_le_bytes([c[0], c[1]])
+                    u16::from_le_bytes(c)
                 } else {
-                    u16::from_be_bytes([c[0], c[1]])
+                    u16::from_be_bytes(c)
                 }
             })
             .collect();

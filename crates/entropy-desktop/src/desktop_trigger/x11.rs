@@ -731,8 +731,8 @@ impl X11Client {
                     && reply.format == 32
                     && reply.value.len() >= 4
                 {
-                    for chunk in reply.value.chunks_exact(4) {
-                        let win = u32::from_ne_bytes(chunk.try_into().unwrap());
+                    for &chunk in reply.value.as_chunks::<4>().0 {
+                        let win = u32::from_ne_bytes(chunk);
                         if win != 0 && win != x11rb::NONE {
                             result.push(win);
                         }
@@ -862,7 +862,7 @@ impl X11Client {
             .and_then(|values| values.first().copied())
             .unwrap_or(0) as usize;
         let areas = read_cardinals(self.atoms.net_workarea, 4096)?;
-        let area = areas.chunks_exact(4).nth(desktop)?;
+        let area = areas.as_chunks::<4>().0.get(desktop)?;
         let (x, y) = (area[0] as i32, area[1] as i32);
         let right = x.checked_add(i32::try_from(area[2]).ok()?)?;
         let bottom = y.checked_add(i32::try_from(area[3]).ok()?)?;
