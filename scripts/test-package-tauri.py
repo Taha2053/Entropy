@@ -444,8 +444,9 @@ class DebTests(unittest.TestCase):
             "opt/entropy-tauri/lib/engine-libraries/libfake.so.1",
             "opt/entropy-tauri/share/ghostscript/Resource/Init/gs_init.ps",
             "usr/bin/entropy-tauri",
-            "usr/lib/systemd/user/entropy-input.service",
-            "usr/lib/udev/rules.d/70-entropy-input.rules",
+            "usr/lib/systemd/system/entropy-input.socket",
+            "usr/lib/systemd/system/entropy-input.service",
+            "usr/lib/sysusers.d/entropy-input.conf",
             "usr/share/applications/entropy-tauri.desktop",
             "usr/share/icons/hicolor/128x128/apps/entropy-tauri.png",
             "usr/share/doc/entropy-tauri/LICENSE",
@@ -458,6 +459,8 @@ class DebTests(unittest.TestCase):
             self.assertNotEqual(forbidden, "usr/bin/entropy")
             self.assertFalse(forbidden.startswith("etc/xdg/autostart"), forbidden)
             self.assertNotIn("io.entropy.Entropy", forbidden)
+            self.assertFalse(forbidden.startswith("usr/lib/udev/"), forbidden)
+            self.assertFalse(forbidden.startswith("usr/lib/systemd/user/"), forbidden)
         self.assertEqual(os.readlink(root / "usr/bin/entropy-tauri"), "../../opt/entropy-tauri/bin/entropy")
         self.assertEqual((root / "opt/entropy-tauri/engines/ffmpeg").stat().st_mode & 0o777, 0o755)
         self.assertEqual((root / "opt/entropy-tauri/lib/engine-libraries/libfake.so.1").stat().st_mode & 0o777, 0o644)
@@ -479,6 +482,17 @@ class DebTests(unittest.TestCase):
         self.assertIn("./opt/entropy-tauri/share/entropy/engine-manifest.json", listing)
         self.assertIn("./usr/bin/entropy-tauri -> ../../opt/entropy-tauri/bin/entropy", listing)
         self.assertNotIn(" ./opt/entropy/", listing)
+        for path in ("systemd/system/entropy-input.socket", "systemd/system/entropy-input.service",
+                     "sysusers.d/entropy-input.conf"):
+            self.assertIn(f"./usr/lib/{path}", listing)
+        self.assertNotIn("./usr/lib/udev/", listing)
+        self.assertNotIn("./usr/lib/systemd/user/", listing)
+        control = self.work / "control"
+        subprocess.run(["dpkg-deb", "-e", str(deb), str(control)], check=True)
+        for script in ("preinst", "postinst", "prerm", "postrm"):
+            path = control / script
+            self.assertTrue(os.access(path, os.X_OK))
+            subprocess.run(["/bin/sh", "-n", str(path)], check=True)
         with self.assertRaisesRegex(tauri_deb.PackagingError, "already exists"):
             tauri_deb.build(self.binary, self.input_helper, self.stage, "0.2.0~ci.1", out)
 

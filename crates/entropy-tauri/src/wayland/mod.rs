@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use entropy_core::capabilities::{WheelCategory, selection_formats_compatible};
 use entropy_core::config::Settings;
-use entropy_core::wayland_input::{HelperEvent, OverlayWatchdog, socket_path};
+use entropy_core::wayland_input::{HelperEvent, OverlayWatchdog, SOCKET_PATH};
 use entropy_desktop::desktop_trigger::daemon::build_modifier_bindings;
 use entropy_desktop::desktop_trigger::paths::parse_and_validate_uri_list;
 use entropy_desktop::desktop_trigger::state_machine::{ModifierBindings, ModifierSnapshot};
@@ -96,28 +96,13 @@ pub(crate) fn start(app: &AppHandle) {
         let _ = app.run_on_main_thread(move || start(&handle));
         return;
     }
-    let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
-        debug(format_args!(
-            "XDG_RUNTIME_DIR unavailable; input helper disabled"
-        ));
-        return;
-    };
-    if !runtime_dir.is_absolute() {
-        debug(format_args!(
-            "XDG_RUNTIME_DIR is not absolute; input helper disabled"
-        ));
-        return;
-    }
     let Some(display) = gdk::Display::default() else {
         return;
     };
     let settings = app.state::<AppState>().settings();
     let screen = display.default_screen();
     let id = next_id();
-    let (input, receiver) = spawn_client(
-        socket_path(&runtime_dir),
-        settings.drag_distance_threshold_px,
-    );
+    let (input, receiver) = spawn_client(SOCKET_PATH.into(), settings.drag_distance_threshold_px);
     let monitor_changes = screen.connect_monitors_changed({
         let app = app.clone();
         let display = display.clone();
@@ -148,15 +133,6 @@ pub(crate) fn start(app: &AppHandle) {
     });
 
     debug(format_args!("waiting for input helper"));
-    // Without a session manager (plain Hyprland, sway, ...) graphical-session.target
-    // never starts the helper. StartUnit is a no-op when it already runs.
-    let _ = std::thread::Builder::new()
-        .name("entropy-input-start".into())
-        .spawn(|| {
-            if let Err(error) = entropy_desktop::platform::start_input_helper_service() {
-                eprintln!("[entropy-wayland] {error}");
-            }
-        });
     glib::timeout_add_local_once(Duration::from_secs(2), move || {
         if current(id, |state| !state.connected) == Some(true) {
             eprintln!("[entropy-wayland] input helper unavailable; waiting for its socket");
@@ -621,7 +597,7 @@ fn show_keys_notice(app: &AppHandle) {
     }
     let message = entropy_desktop::notification::NotificationMessage {
         title: "Entropy cannot read Wayland modifiers",
-        body: "Use the wheel tabs to switch categories during a drag. Reinstall Entropy to restore its input udev rule, then log out and back in to use modifier keys.".into(),
+        body: "Use the wheel tabs to switch categories during a drag. Modifier keys require the Ubuntu package’s system input helper and an active local session.".into(),
     };
     if app
         .notification()

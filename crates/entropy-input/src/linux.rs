@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 mod devices;
+mod seat;
 mod socket;
 
-use devices::{DeviceId, DeviceWatch, Identity, Input, Reader};
+use devices::{DeviceId, DeviceWatch, Identity, Input, Reader, Worker};
 use entropy_core::wayland_input::{
     DragGesture, GestureEvent, HelperEvent, ModifierTracker, Modifiers, PROTOCOL_VERSION,
     encode_helper_event,
@@ -12,16 +13,18 @@ use std::{
     collections::{HashMap, HashSet},
     env,
     ffi::OsStr,
-    io::{self, Write},
+    fs::File,
+    io,
     net::Shutdown,
     os::unix::net::UnixStream,
-    sync::mpsc::{self, SyncSender},
+    sync::mpsc::{self, RecvTimeoutError, SyncSender},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const DEFAULT_THRESHOLD: u32 = 16;
-const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+const SEAT_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 enum Message {
     Rescan,
@@ -34,24 +37,46 @@ enum Message {
 }
 
 pub(super) fn run() -> io::Result<()> {
-    let (listener, _socket_lock) = socket::bind()?;
+    let listener = socket::activated_listener()?;
     let watch = DeviceWatch::new()?;
     let (tx, rx) = mpsc::sync_channel(128);
     start_listener("input-hotplug", tx.clone(), move |tx| watch.run(tx))?;
     start_listener("input-listener", tx.clone(), move |tx| {
         socket::accept(listener, tx)
     })?;
+    let mut logind = seat::Logind::default();
     let mut owner = Owner::new(
         tx,
         env::var_os("ENTROPY_INPUT_DEBUG").as_deref() == Some(OsStr::new("1")),
+        move || logind.active_uid(),
     );
-    owner.rescan();
-    while let Ok(message) = rx.recv() {
+    let mut deadline = Instant::now() + IDLE_TIMEOUT;
+    loop {
+        if Instant::now() >= deadline {
+            if owner.client.is_none() {
+                return Ok(());
+            }
+            owner.check_seat();
+            deadline = Instant::now() + owner.check_interval();
+        }
+        let connected = owner.client.is_some();
+        let message = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(message) => message,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        };
         match message {
             Message::Rescan => owner.rescan(),
             Message::DeviceInput(id, event) => owner.device_input(id, event),
             Message::DeviceGone(id) => owner.device_gone(id),
-            Message::Client(stream) => owner.attach(stream),
+            Message::Client(stream) => {
+                if owner.attach(stream) {
+                    owner.scan_devices(devices::readable_nodes);
+                    owner.capabilities = owner.device_capabilities();
+                    owner.send_capabilities();
+                    owner.send(HelperEvent::Modifiers(owner.modifiers));
+                }
+            }
             Message::Config {
                 id,
                 drag_threshold_px,
@@ -68,8 +93,10 @@ pub(super) fn run() -> io::Result<()> {
             }
             Message::TransportFailure(error) => return Err(error),
         }
+        if connected != owner.client.is_some() {
+            deadline = Instant::now() + owner.check_interval();
+        }
     }
-    Ok(())
 }
 
 fn start_listener(
@@ -90,17 +117,16 @@ struct Device {
     keyboard: bool,
     pointer: bool,
     modifiers: ModifierTracker,
-    // Closing this fd wakes the reader, including when an ACL is revoked
-    // without the kernel device actually being unplugged.
-    _stop: UnixStream,
+    _worker: Worker,
 }
 
 struct Client {
     id: u64,
+    uid: libc::uid_t,
     stream: UnixStream,
 }
 
-struct Owner {
+struct Owner<Seat> {
     tx: SyncSender<Message>,
     debug: bool,
     sequence: u64,
@@ -110,10 +136,11 @@ struct Owner {
     active_pointer: Option<DeviceId>,
     gesture: DragGesture,
     client: Option<Client>,
+    active_uid: Seat,
 }
 
-impl Owner {
-    fn new(tx: SyncSender<Message>, debug: bool) -> Self {
+impl<Seat: FnMut() -> Option<libc::uid_t>> Owner<Seat> {
+    fn new(tx: SyncSender<Message>, debug: bool, active_uid: Seat) -> Self {
         Self {
             tx,
             debug,
@@ -124,6 +151,7 @@ impl Owner {
             active_pointer: None,
             gesture: DragGesture::new(DEFAULT_THRESHOLD),
             client: None,
+            active_uid,
         }
     }
 
@@ -133,8 +161,20 @@ impl Owner {
     }
 
     fn rescan(&mut self) {
+        self.scan_devices(devices::readable_nodes);
+        self.update_capabilities();
+        self.update_modifiers();
+    }
+
+    fn scan_devices<Nodes: Iterator<Item = (Identity, File)>>(
+        &mut self,
+        nodes: impl FnOnce() -> Nodes,
+    ) {
+        if !self.check_seat() {
+            return;
+        }
         let mut present = HashSet::new();
-        for (identity, file) in devices::readable_nodes() {
+        for (identity, file) in nodes() {
             present.insert(identity);
             if self.devices.contains_key(&identity) {
                 continue;
@@ -148,7 +188,7 @@ impl Owner {
                 identity,
                 generation: self.next_id(),
             };
-            if let Ok(stop) = reader.start(id, self.tx.clone()) {
+            if let Ok(worker) = reader.start(id, self.tx.clone()) {
                 self.devices.insert(
                     identity,
                     Device {
@@ -156,7 +196,7 @@ impl Owner {
                         keyboard,
                         pointer,
                         modifiers: ModifierTracker::new(),
-                        _stop: stop,
+                        _worker: worker,
                     },
                 );
             }
@@ -168,8 +208,6 @@ impl Owner {
         {
             self.release_pointer();
         }
-        self.update_capabilities();
-        self.update_modifiers();
     }
 
     fn is_current_device(&self, id: DeviceId) -> bool {
@@ -234,12 +272,17 @@ impl Owner {
         }
     }
 
-    fn update_capabilities(&mut self) {
+    fn device_capabilities(&self) -> (bool, bool) {
         let mut next = (false, false);
         for device in self.devices.values() {
             next.0 |= device.keyboard;
             next.1 |= device.pointer;
         }
+        next
+    }
+
+    fn update_capabilities(&mut self) {
+        let next = self.device_capabilities();
         if self.capabilities != next {
             self.capabilities = next;
             self.send_capabilities();
@@ -265,43 +308,67 @@ impl Owner {
         self.send(HelperEvent::Capabilities { keyboard, pointer });
     }
 
-    fn attach(&mut self, stream: UnixStream) {
-        self.detach();
-        if stream.set_write_timeout(Some(WRITE_TIMEOUT)).is_err() {
-            return;
+    fn attach(&mut self, stream: UnixStream) -> bool {
+        if self.client.is_some() {
+            return false;
+        }
+        let Some(uid) = socket::peer_uid(&stream) else {
+            return false;
+        };
+        if (self.active_uid)() != Some(uid) {
+            return false;
         }
         let Ok(reader) = stream.try_clone() else {
-            return;
+            return false;
         };
         let id = self.next_id();
         if socket::read_client(reader, id, self.tx.clone()).is_err() {
-            return;
+            return false;
         }
         self.gesture.set_threshold(DEFAULT_THRESHOLD);
-        self.client = Some(Client { id, stream });
+        self.client = Some(Client { id, uid, stream });
         self.send(HelperEvent::Hello {
             version: PROTOCOL_VERSION,
         });
-        self.send_capabilities();
-        self.send(HelperEvent::Modifiers(self.modifiers));
+        self.client.is_some()
+    }
+
+    fn check_seat(&mut self) -> bool {
+        let Some(client) = &self.client else {
+            return false;
+        };
+        if !socket::peer_connected(&client.stream) || (self.active_uid)() != Some(client.uid) {
+            self.detach();
+            return false;
+        }
+        true
+    }
+
+    fn check_interval(&self) -> Duration {
+        if self.client.is_some() {
+            SEAT_CHECK_INTERVAL
+        } else {
+            IDLE_TIMEOUT
+        }
     }
 
     fn detach(&mut self) {
         if let Some(client) = self.client.take() {
             let _ = client.stream.shutdown(Shutdown::Both);
         }
-        self.release_pointer();
+        self.devices.clear();
+        self.capabilities = (false, false);
+        self.modifiers = Modifiers::default();
+        self.active_pointer = None;
+        self.gesture.button(false);
     }
 
     fn send(&mut self, event: HelperEvent) {
-        let Some(client) = &mut self.client else {
+        if !self.check_seat() {
             return;
-        };
-        if client
-            .stream
-            .write_all(encode_helper_event(&event).as_bytes())
-            .is_err()
-        {
+        }
+        let client = self.client.as_ref().expect("seat check requires a client");
+        if !socket::send_frame(&client.stream, encode_helper_event(&event).as_bytes()) {
             self.detach();
             return;
         }
@@ -318,5 +385,122 @@ impl Owner {
         if self.debug {
             eprintln!("[entropy-input] {kind}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use entropy_core::wayland_input::parse_helper_event;
+    use std::{
+        cell::Cell,
+        io::{BufRead, BufReader, Read},
+    };
+
+    fn fake_device(owner: &mut Owner<impl FnMut() -> Option<libc::uid_t>>) -> UnixStream {
+        let (observer, device_fd) = UnixStream::pair().unwrap();
+        observer.set_nonblocking(true).unwrap();
+        let identity = (0, 1);
+        let id = DeviceId {
+            identity,
+            generation: owner.next_id(),
+        };
+        let worker = Worker::spawn(move |mut cancel| {
+            assert_eq!(cancel.read(&mut [0]).unwrap(), 0);
+            drop(device_fd);
+        })
+        .unwrap();
+        owner.devices.insert(
+            identity,
+            Device {
+                id,
+                keyboard: true,
+                pointer: true,
+                modifiers: ModifierTracker::new(),
+                _worker: worker,
+            },
+        );
+        observer
+    }
+
+    #[test]
+    fn wayland_peer_must_own_the_active_seat_before_devices_open() {
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let (rejected, mut rejected_peer) = UnixStream::pair().unwrap();
+        let uid = socket::peer_uid(&rejected).unwrap();
+        let active = Cell::new(Some(uid ^ 1));
+        let mut owner = Owner::new(tx, false, || active.get());
+        let scans = Cell::new(0);
+        let nodes = || {
+            scans.set(scans.get() + 1);
+            std::iter::empty()
+        };
+
+        owner.scan_devices(nodes);
+        assert!(!owner.attach(rejected));
+        assert_eq!(rejected_peer.read(&mut [0]).unwrap(), 0);
+        owner.scan_devices(nodes);
+        assert_eq!(scans.get(), 0);
+
+        active.set(Some(uid));
+        let (accepted, accepted_peer) = UnixStream::pair().unwrap();
+        assert!(owner.attach(accepted));
+        accepted_peer
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut hello = String::new();
+        BufReader::new(&accepted_peer)
+            .read_line(&mut hello)
+            .unwrap();
+        assert_eq!(
+            parse_helper_event(&hello).unwrap(),
+            HelperEvent::Hello {
+                version: PROTOCOL_VERSION
+            },
+        );
+        owner.scan_devices(nodes);
+        assert_eq!(scans.get(), 1);
+    }
+
+    #[test]
+    fn wayland_detach_and_seat_switch_close_readers_and_stop_forwarding() {
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let (initial, mut initial_peer) = UnixStream::pair().unwrap();
+        let uid = socket::peer_uid(&initial).unwrap();
+        let active = Cell::new(Some(uid));
+        let mut owner = Owner::new(tx, false, || active.get());
+
+        assert!(owner.attach(initial));
+        let mut first_device = fake_device(&mut owner);
+        assert_eq!(
+            first_device.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        initial_peer.shutdown(Shutdown::Write).unwrap();
+        assert!(!owner.check_seat());
+        assert_eq!(first_device.read(&mut [0]).unwrap(), 0);
+        let mut frames = String::new();
+        initial_peer.read_to_string(&mut frames).unwrap();
+        assert_eq!(
+            frames,
+            encode_helper_event(&HelperEvent::Hello {
+                version: PROTOCOL_VERSION
+            })
+        );
+
+        let (next, mut next_peer) = UnixStream::pair().unwrap();
+        assert!(owner.attach(next));
+        let mut second_device = fake_device(&mut owner);
+        active.set(Some(uid ^ 1));
+        owner.send(HelperEvent::DragStart);
+        assert_eq!(second_device.read(&mut [0]).unwrap(), 0);
+        frames.clear();
+        next_peer.read_to_string(&mut frames).unwrap();
+        assert_eq!(
+            frames,
+            encode_helper_event(&HelperEvent::Hello {
+                version: PROTOCOL_VERSION
+            })
+        );
     }
 }

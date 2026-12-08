@@ -42,10 +42,13 @@ server supports XRes 1.2, XDND checks the selection owner's local process ID
 before mapping its destination, excluding internal application drags without
 reading their payload. This adds no native library or processing engine.
 
-The Ubuntu package ships `entropy-input` as a graphical-session systemd user
-service. A udev rule grants evdev access to the active seat user. Tauri loads
-`libgtk-layer-shell.so.0` at runtime for the experimental Wayland drop targets
-and uses a best-effort fullscreen GTK target when layer-shell is unsupported.
+The Ubuntu package ships a socket-activated systemd service for Wayland gestures.
+`systemd-sysusers` provisions its dedicated account; only the sandboxed helper
+gets package-granted read access to evdev via the `input` group. It verifies the
+socket peer against logind's active seat using the existing `zbus` dependency.
+The standalone AppImage installs neither the service nor raw input permissions.
+Tauri loads `libgtk-layer-shell.so.0` at runtime and uses a best-effort fullscreen
+GTK drop target when layer-shell is unsupported.
 
 Job-result notifications use `tauri-plugin-notification` 2.8.1 (MIT/Apache-2.0),
 locked with Tauri 2.12.7. Its native desktop backend uses D-Bus on Linux and WinRT

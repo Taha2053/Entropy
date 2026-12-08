@@ -141,7 +141,9 @@ Tap <kbd>Shift</kbd>, <kbd>Ctrl</kbd> or <kbd>Alt</kbd> while dragging to switch
 
 In a Wayland session, drag local files a short distance to open the wheel. Tap your configured modifier to switch categories, then drop on a wedge to run it or outside the wheel to cancel. KDE Plasma and wlroots compositors use layer-shell; GNOME uses a best-effort fullscreen overlay. If drag-to-wheel is unavailable, use the file manager's right-click actions or the tray. Opening the wheel by holding a modifier without dragging still requires X11 on Linux.
 
-The Ubuntu package enables an unprivileged `entropy-input` service at the next graphical login. It can read the active seat's keyboard events but reacts only to Shift, Ctrl, Alt and mouse drag gestures. It discards all other keys without storing, logging or forwarding them. Modifier states and drag signals go to Entropy over a private local socket; nothing is sent over the network.
+The Ubuntu package starts a sandboxed `entropy-input` helper on demand. The helper's dedicated system account can read input devices; Entropy and other desktop processes do not get raw input access from the package. The helper serves only processes owned by the active local seat user. It reads devices only while such a client is connected and forwards only Shift, Ctrl, Alt and drag signals over a local socket. It does not record, log, or forward other keys.
+
+If you're upgrading from the old udev-based package, **reboot after upgrading** to clear its previous device access. The standalone AppImage cannot install the helper; use the file manager's right-click actions or the tray on Wayland.
 
 For diagnostics, set `ENTROPY_WAYLAND_DEBUG=1` for Entropy or `ENTROPY_INPUT_DEBUG=1` for the helper. Helper diagnostics show event kinds, not key contents.
 

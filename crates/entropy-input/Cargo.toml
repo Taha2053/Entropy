@@ -11,3 +11,4 @@ entropy-core = { path = "../entropy-core" }
 evdev.workspace = true
 libc.workspace = true
 nix = { workspace = true, features = ["inotify"] }
+zbus.workspace = true

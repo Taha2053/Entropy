@@ -6,7 +6,6 @@
 //! boundaries, never other keys, raw motion deltas, or drag contents.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Version advertised by the helper on every connection.
@@ -14,10 +13,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Maximum line body length in bytes, excluding the LF or CRLF terminator.
 pub const MAX_LINE_LEN: usize = 128;
 
-/// Location of the local helper socket within a session's runtime directory.
-pub fn socket_path(runtime_dir: &Path) -> PathBuf {
-    runtime_dir.join("entropy").join("input.sock")
-}
+/// The fixed systemd activation socket used on Linux.
+pub const SOCKET_PATH: &str = "/run/entropy-input/input.sock";
 
 /// Combined state of the three tracked modifiers, regardless of side.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

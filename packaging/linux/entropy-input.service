@@ -1,22 +1,36 @@
 [Unit]
 Description=Entropy Wayland input helper
-PartOf=graphical-session.target
-# Avoid the target's implicit reverse ordering of its WantedBy units.
-DefaultDependencies=no
-After=graphical-session.target
+PartOf=entropy-input.socket
+After=systemd-logind.service
+Wants=systemd-logind.service
 
 [Service]
 ExecStart=/opt/entropy-tauri/bin/entropy-input
-Restart=on-failure
-RestartSec=2
+User=entropy-input
+Group=entropy-input
+DynamicUser=no
+SupplementaryGroups=input
+DevicePolicy=closed
+DeviceAllow=char-input r
+CapabilityBoundingSet=
+AmbientCapabilities=
 NoNewPrivileges=yes
 PrivateTmp=yes
+PrivateNetwork=yes
+PrivateIPC=yes
 ProtectSystem=strict
-ProtectHome=read-only
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
 RestrictAddressFamilies=AF_UNIX
 MemoryMax=32M
-RuntimeDirectory=entropy
-RuntimeDirectoryMode=0700
-
-[Install]
-WantedBy=graphical-session.target
+TasksMax=128

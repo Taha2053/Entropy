@@ -12,7 +12,7 @@ use nix::{
 use std::{
     ffi::OsStr,
     fs::{self, File, OpenOptions},
-    io,
+    io::{self, Read},
     os::{
         fd::AsRawFd,
         unix::{
@@ -21,13 +21,14 @@ use std::{
         },
     },
     path::Path,
-    sync::mpsc::SyncSender,
-    thread,
+    sync::mpsc::{SyncSender, TrySendError},
+    thread::{self, JoinHandle},
 };
 
 use super::Message;
 
 const INPUT_DIR: &str = "/dev/input";
+const UDEV_DATA: &str = "/run/udev/data";
 pub(super) type Identity = (u64, u64);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,20 +50,42 @@ pub(super) fn readable_nodes() -> impl Iterator<Item = (Identity, File)> {
         .flatten()
         .filter_map(Result::ok)
         .filter_map(|entry| {
-            if !is_event_node(&entry.file_name()) || !entry.file_type().ok()?.is_char_device() {
+            if !is_event_node(&entry.file_name()) {
                 return None;
             }
-            // Reopen the path even for a known device: an existing fd can stay
-            // readable after the session's uaccess ACL has been revoked.
+            let info = fs::symlink_metadata(entry.path()).ok()?;
+            if !info.file_type().is_char_device() || !belongs_to_seat0(info.rdev()) {
+                return None;
+            }
+            let rdev = info.rdev();
             let file = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(entry.path())
                 .ok()?;
             let info = file.metadata().ok()?;
-            info.file_type()
-                .is_char_device()
+            (info.file_type().is_char_device() && info.rdev() == rdev)
                 .then_some(((info.dev(), info.ino()), file))
+        })
+}
+
+fn belongs_to_seat0(device: u64) -> bool {
+    // An initialized udev device belongs to seat0 unless ID_SEAT says otherwise.
+    // Missing data is not the default seat: udev may not have assigned it yet.
+    let key = format!("c{}:{}", libc::major(device), libc::minor(device));
+    let Ok(record) = File::open(Path::new(UDEV_DATA).join(key)) else {
+        return false;
+    };
+    const MAX_RECORD_BYTES: u64 = 64 * 1024;
+    let mut data = String::new();
+    record
+        .take(MAX_RECORD_BYTES + 1)
+        .read_to_string(&mut data)
+        .is_ok_and(|size| size as u64 <= MAX_RECORD_BYTES)
+        && data.lines().any(|line| line.starts_with("I:"))
+        && data.lines().all(|line| {
+            line.strip_prefix("E:ID_SEAT=")
+                .is_none_or(|seat| seat == "seat0")
         })
 }
 
@@ -76,6 +99,7 @@ pub(super) struct DeviceWatch {
     inotify: Inotify,
     parent: WatchDescriptor,
     input: Option<WatchDescriptor>,
+    udev_data: WatchDescriptor,
 }
 
 impl DeviceWatch {
@@ -89,10 +113,15 @@ impl DeviceWatch {
                 | AddWatchFlags::IN_ATTRIB,
         )?;
         let input = Self::watch_input(&inotify)?;
+        let udev_data = inotify.add_watch(
+            Path::new(UDEV_DATA),
+            AddWatchFlags::IN_CLOSE_WRITE | AddWatchFlags::IN_MOVE | AddWatchFlags::IN_DELETE,
+        )?;
         Ok(Self {
             inotify,
             parent,
             input,
+            udev_data,
         })
     }
 
@@ -127,6 +156,11 @@ impl DeviceWatch {
                         && event.name.as_deref() == Some(OsStr::new("input")))
                 {
                     rewatch = true;
+                } else if event.wd == self.udev_data {
+                    changed |= event
+                        .name
+                        .as_deref()
+                        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"c13:"));
                 } else if self.input == Some(event.wd) {
                     match event.name {
                         Some(name) => changed |= is_event_node(&name),
@@ -154,6 +188,57 @@ impl DeviceWatch {
             if (changed || rewatch) && tx.send(Message::Rescan).is_err() {
                 return Ok(());
             }
+        }
+    }
+}
+
+pub(super) struct Worker {
+    stop: Option<UnixStream>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    pub(super) fn spawn(work: impl FnOnce(UnixStream) + Send + 'static) -> io::Result<Self> {
+        let (stop, cancel) = UnixStream::pair()?;
+        let thread = thread::Builder::new()
+            .name("input-device".into())
+            .spawn(move || work(cancel))?;
+        Ok(Self {
+            stop: Some(stop),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn send_until_cancelled(
+    tx: &SyncSender<Message>,
+    cancel: &UnixStream,
+    mut message: Message,
+) -> bool {
+    loop {
+        match tx.try_send(message) {
+            Ok(()) => return true,
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full(pending)) => message = pending,
+        }
+        // A full queue must not prevent the owner from joining this reader.
+        let mut stop = libc::pollfd {
+            fd: cancel.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: stop is writable and cancel is open.
+        if unsafe { libc::poll(&raw mut stop, 1, 10) } != 0 {
+            return false;
         }
     }
 }
@@ -200,15 +285,11 @@ impl Reader {
         self.axes.is_some()
     }
 
-    pub(super) fn start(self, id: DeviceId, tx: SyncSender<Message>) -> io::Result<UnixStream> {
-        let (stop, cancel) = UnixStream::pair()?;
-        thread::Builder::new()
-            .name("input-device".into())
-            .spawn(move || {
-                self.read(&cancel, id, &tx);
-                let _ = tx.send(Message::DeviceGone(id));
-            })?;
-        Ok(stop)
+    pub(super) fn start(self, id: DeviceId, tx: SyncSender<Message>) -> io::Result<Worker> {
+        Worker::spawn(move |cancel| {
+            self.read(&cancel, id, &tx);
+            send_until_cancelled(&tx, &cancel, Message::DeviceGone(id));
+        })
     }
 
     fn read(mut self, cancel: &UnixStream, id: DeviceId, tx: &SyncSender<Message>) {
@@ -320,7 +401,7 @@ impl Reader {
                     }
                     _ => continue,
                 };
-                if tx.send(Message::DeviceInput(id, input)).is_err() {
+                if !send_until_cancelled(tx, cancel, Message::DeviceInput(id, input)) {
                     return;
                 }
             }

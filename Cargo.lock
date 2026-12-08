@@ -1557,6 +1557,7 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.21",
+ "tiff",
  "tokio",
  "tokio-util",
  "unicode-bidi",
@@ -1579,6 +1580,7 @@ dependencies = [
  "evdev",
  "libc",
  "nix 0.29.0",
+ "zbus 6.2.1",
 ]
 
 [[package]]

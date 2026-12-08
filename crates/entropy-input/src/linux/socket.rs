@@ -1,113 +1,50 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use entropy_core::wayland_input::{AppCommand, MAX_LINE_LEN, parse_app_command, socket_path};
+use entropy_core::wayland_input::{AppCommand, MAX_LINE_LEN, parse_app_command};
 use std::{
     env,
-    fs::{self, DirBuilder, File, OpenOptions},
     io::{self, BufReader, Read},
     os::{
-        fd::AsRawFd,
-        unix::{
-            fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
-            net::{UnixListener, UnixStream},
-        },
+        fd::{AsRawFd, FromRawFd},
+        unix::net::{UnixListener, UnixStream},
     },
-    path::PathBuf,
     sync::mpsc::SyncSender,
     thread,
 };
 
 use super::Message;
 
-pub(super) fn bind() -> io::Result<(UnixListener, File)> {
-    let runtime = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    let runtime = runtime.filter(|dir| dir.is_absolute()).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "XDG_RUNTIME_DIR must be an absolute path",
-        )
-    })?;
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    let runtime_info = fs::symlink_metadata(&runtime)?;
-    if !runtime_info.is_dir() || runtime_info.uid() != uid || runtime_info.mode() & 0o777 != 0o700 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "runtime directory is not private",
+pub(super) fn activated_listener() -> io::Result<UnixListener> {
+    const LISTEN_FD: libc::c_int = 3;
+    let pid = env::var("LISTEN_PID").ok().and_then(|pid| pid.parse().ok());
+    if pid != Some(std::process::id()) || env::var("LISTEN_FDS").as_deref() != Ok("1") {
+        return Err(io::Error::other(
+            "entropy-input requires systemd socket activation",
         ));
     }
-    let path = socket_path(&runtime);
-    let dir = path.parent().expect("socket_path includes a directory");
-    match DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => (),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-        Err(error) => return Err(error),
-    }
-    let lock = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(dir)?;
-    let info = lock.metadata()?;
-    if info.uid() != uid || info.mode() & 0o777 != 0o700 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "input socket directory is not private",
-        ));
-    }
-    // Decide whether to remove a stale socket under a single-instance lock.
-    // SAFETY: lock is a live file descriptor owned by this process.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == -1 {
+    // SAFETY: fcntl verifies that the activation descriptor is open and
+    // marks it close-on-exec before handing its ownership to UnixListener.
+    if unsafe { libc::fcntl(LISTEN_FD, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
         return Err(io::Error::last_os_error());
     }
-    match fs::symlink_metadata(&path) {
-        Ok(info) if info.file_type().is_socket() && info.uid() == uid => {
-            match UnixStream::connect(&path) {
-                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
-                    fs::remove_file(&path)?
-                }
-                Err(error) => return Err(error),
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AddrInUse,
-                        "input socket is already active",
-                    ));
-                }
-            }
-        }
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "input socket path is not an owned socket",
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error),
-    }
-    // SAFETY: bind runs before starting threads. Apply the mode atomically
-    // rather than making the socket temporarily writable before chmod.
-    let mask = unsafe { libc::umask(0o177) };
-    let listener = UnixListener::bind(path);
-    // SAFETY: restore the mask captured in this single-threaded initialization.
-    unsafe { libc::umask(mask) };
-    Ok((listener?, lock))
+    // SAFETY: systemd transfers ownership of its sole listening descriptor.
+    Ok(unsafe { UnixListener::from_raw_fd(LISTEN_FD) })
 }
 
 pub(super) fn accept(listener: UnixListener, tx: &SyncSender<Message>) -> io::Result<()> {
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
     loop {
         let (stream, _) = match listener.accept() {
             Ok(connection) => connection,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         };
-        if peer_uid(&stream) == Some(uid) && tx.send(Message::Client(stream)).is_err() {
+        if tx.send(Message::Client(stream)).is_err() {
             return Ok(());
         }
     }
 }
 
-fn peer_uid(stream: &UnixStream) -> Option<libc::uid_t> {
+pub(super) fn peer_uid(stream: &UnixStream) -> Option<libc::uid_t> {
     let mut peer = libc::ucred {
         pid: 0,
         uid: 0,
@@ -125,6 +62,30 @@ fn peer_uid(stream: &UnixStream) -> Option<libc::uid_t> {
         )
     };
     (result == 0 && len as usize == size_of::<libc::ucred>()).then_some(peer.uid)
+}
+
+pub(super) fn peer_connected(stream: &UnixStream) -> bool {
+    let mut peer = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLRDHUP,
+        revents: 0,
+    };
+    // SAFETY: peer is writable and stream is open.
+    unsafe { libc::poll(&raw mut peer, 1, 0) == 0 }
+}
+
+pub(super) fn send_frame(stream: &UnixStream, frame: &[u8]) -> bool {
+    // SAFETY: stream and frame are live for the duration of the call.
+    let written = unsafe {
+        libc::send(
+            stream.as_raw_fd(),
+            frame.as_ptr().cast(),
+            frame.len(),
+            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+        )
+    };
+    // Frames are small; drop a slow client instead of blocking seat checks.
+    written == frame.len() as isize
 }
 
 pub(super) fn read_client(stream: UnixStream, id: u64, tx: SyncSender<Message>) -> io::Result<()> {

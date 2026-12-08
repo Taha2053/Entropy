@@ -417,29 +417,6 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
     crate::hyprland::sync(enabled).map(|_| ())
 }
 
-/// Ask the user's systemd manager to start the packaged Wayland input helper.
-/// Compositors started without a session manager never reach
-/// `graphical-session.target`, which is what normally starts it.
-#[cfg(target_os = "linux")]
-pub fn start_input_helper_service() -> Result<(), String> {
-    zbus::block_on(async {
-        let connection = zbus::Connection::session()
-            .await
-            .map_err(|error| format!("session bus: {error}"))?;
-        connection
-            .call_method(
-                Some("org.freedesktop.systemd1"),
-                "/org/freedesktop/systemd1",
-                Some("org.freedesktop.systemd1.Manager"),
-                "StartUnit",
-                &("entropy-input.service", "replace"),
-            )
-            .await
-            .map(|_| ())
-            .map_err(|error| format!("start entropy-input.service: {error}"))
-    })
-}
-
 #[cfg(unix)]
 pub fn is_wayland_session() -> bool {
     crate::desktop_trigger::x11::detect_session_type()

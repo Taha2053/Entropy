@@ -13,7 +13,7 @@ owns distinct names everywhere:
 - desktop entry     /usr/share/applications/entropy-tauri.desktop
 - icons             /usr/share/icons/hicolor/<size>/apps/entropy-tauri.png
 - licenses          /usr/share/doc/entropy-tauri/
-- input helper      /usr/lib/systemd/user/entropy-input.service and its udev access rule
+- input helper      systemd system socket and service, plus a sysusers account definition
 
 No /etc/xdg/autostart file is installed (the GTK package owns that path); Settings -> autostart
 writes the per-user entry. The frontend is embedded in the binary (cargo `custom-protocol`
@@ -58,14 +58,20 @@ DEPENDS = (
     "libdbus-1-3",
     "libayatana-appindicator3-1",
     "xdg-desktop-portal",
+    "systemd",
+    "init-system-helpers",
+    "udev",
     # Wheel switch sound: the native player runs /usr/bin/pw-play, /usr/bin/paplay or /usr/bin/aplay.
     "pipewire-bin | pulseaudio-utils | alsa-utils",
 )
 ICON_SIZES = (("32x32", "32x32.png"), ("128x128", "128x128.png"), ("256x256", "256x256.png"), ("512x512", "512x512.png"))
 ICON_SOURCE = ROOT / "crates" / "entropy-tauri" / "icons"
 LINUX_PACKAGING = ROOT / "packaging" / "linux"
-INPUT_RULE = Path("usr/lib/udev/rules.d/70-entropy-input.rules")
-INPUT_UNIT = Path("usr/lib/systemd/user/entropy-input.service")
+INPUT_FILES = (
+    Path("usr/lib/systemd/system/entropy-input.socket"),
+    Path("usr/lib/systemd/system/entropy-input.service"),
+    Path("usr/lib/sysusers.d/entropy-input.conf"),
+)
 
 CONTROL = """Package: {package}
 Version: {version}
@@ -111,10 +117,36 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
 fi
 """
 
+PREINST = SCRIPT_HEADER + """
+if [ "$1" = upgrade ] && [ -f /usr/lib/udev/rules.d/70-entropy-input.rules ]; then
+    touch /run/entropy-input-legacy-upgrade
+    systemctl --global disable entropy-input.service || true
+    if [ -d /run/systemd/system ]; then
+        deb-systemd-invoke --user stop entropy-input.service || true
+    fi
+fi
+exit 0
+"""
+
 POSTINST = SCRIPT_HEADER + REFRESH_DESKTOP_CACHES + """
 if [ "$1" = configure ]; then
-    udevadm control --reload-rules && udevadm trigger --subsystem-match=input --action=change || true
-    systemctl --global enable entropy-input.service || true
+    systemd-sysusers entropy-input.conf
+    if [ -f /run/entropy-input-legacy-upgrade ]; then
+        if [ -d /run/systemd/system ]; then
+            udevadm control --reload-rules && udevadm trigger --subsystem-match=input --action=change || true
+            deb-systemd-invoke --user daemon-reload || true
+        fi
+        echo 'Entropy: reboot after upgrading to clear the old user access to input devices.' >&2
+        rm -f /run/entropy-input-legacy-upgrade
+    fi
+    systemctl --system enable entropy-input.socket
+    if [ -d /run/systemd/system ]; then
+        systemctl --system daemon-reload
+        deb-systemd-invoke start entropy-input.socket
+        if systemctl --system is-active --quiet entropy-input.service; then
+            deb-systemd-invoke restart entropy-input.service
+        fi
+    fi
 fi
 exit 0
 """
@@ -122,9 +154,9 @@ exit 0
 PRERM = SCRIPT_HEADER + """
 case "$1" in
     remove|purge)
-        systemctl --global disable entropy-input.service || true
-        if [ -d /run/systemd/system ] && command -v deb-systemd-invoke >/dev/null 2>&1; then
-            deb-systemd-invoke --user stop entropy-input.service || true
+        systemctl --system disable entropy-input.socket || true
+        if [ -d /run/systemd/system ]; then
+            deb-systemd-invoke stop entropy-input.socket entropy-input.service || true
         fi
         ;;
 esac
@@ -132,7 +164,13 @@ exit 0
 """
 
 POSTRM = SCRIPT_HEADER + REFRESH_DESKTOP_CACHES + """
-udevadm control --reload-rules || true
+case "$1" in
+    remove|purge)
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl --system daemon-reload
+        fi
+        ;;
+esac
 exit 0
 """
 
@@ -218,9 +256,9 @@ def assemble(binary: Path, input_helper: Path, stage: Path, version: str, scratc
         destination.chmod(0o755)
     copy_stage(stage, install, tauri_stage.executable_paths(verified["manifest"]))
 
-    for relative in (INPUT_RULE, INPUT_UNIT):
+    for relative in INPUT_FILES:
         destination = root / relative
-        destination.parent.mkdir(parents=True)
+        destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(LINUX_PACKAGING / relative.name, destination)
 
     (root / "usr/bin").mkdir(parents=True)
@@ -255,7 +293,7 @@ def assemble(binary: Path, input_helper: Path, stage: Path, version: str, scratc
         ),
         encoding="utf-8",
     )
-    for name, body in (("postinst", POSTINST), ("prerm", PRERM), ("postrm", POSTRM)):
+    for name, body in (("preinst", PREINST), ("postinst", POSTINST), ("prerm", PRERM), ("postrm", POSTRM)):
         script = debian / name
         script.write_text(body, encoding="utf-8")
         script.chmod(0o755)
