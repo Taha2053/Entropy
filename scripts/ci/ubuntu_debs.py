@@ -101,7 +101,7 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-ATTEMPTS = 6
+ATTEMPTS = 10
 RETRY_DELAY = 2.0
 
 
@@ -127,7 +127,7 @@ def fetch(url: str, target: Path, expected: str) -> None:
         except Exception as error:
             last = error
             partial.unlink(missing_ok=True)
-            time.sleep(min(RETRY_DELAY * 2 ** attempt, 20))
+            time.sleep(min(RETRY_DELAY * 2 ** attempt, 60))
     raise LockError(f"{url}: {last}")
 
 
