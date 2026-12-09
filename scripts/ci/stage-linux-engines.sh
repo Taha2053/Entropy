@@ -4,7 +4,7 @@
 #   scripts/ci/stage-linux-engines.sh <stage-dir>
 #   scripts/ci/stage-linux-engines.sh --refresh-lock
 #
-# ENTROPY_CACHE_DIR caches verified archives and builds; ENTROPY_WORK_DIR overrides the
+# ENTROPY_CACHE_DIR caches downloaded archives; ENTROPY_WORK_DIR overrides the
 # scratch directory. Set ENTROPY_KEEP_WORK=1 or ENTROPY_KEEP_CONTAINER=1 to retain them.
 set -euo pipefail
 shopt -s inherit_errexit
@@ -93,45 +93,37 @@ install_locked_packages() {
 
 json_get() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); [d := d[k] for k in sys.argv[2].split(".")]; print(d)' "$1" "$2"; }
 
-# Prints the directory holding an engine build, fetching/building it on a cache miss.
-# $1 name, $2 lock, $3 fetch script; remaining args: the fetch command, to which the output path is appended.
-cached_engine() {
-  local name=$1 lock=$2 script=$3; shift 3
-  local key dir
-  key=$(cat "$lock" "$script" "$debs_lock" | sha256sum | cut -c1-16)
-  dir="$cache/engines/$name-$key"
-  if [ ! -d "$dir" ]; then
-    mkdir -p "$cache/engines/.scratch"
-    local tmp="$cache/engines/.tmp-$name-$$"
-    rm -rf "$tmp"
-    # The fetch scripts publish with os.replace, which cannot cross filesystems (the cache is a mount).
-    TMPDIR="$cache/engines/.scratch" "$@" "$tmp" >&2
-    mv "$tmp" "$dir"
-  else
-    echo "using cached $name ($dir)" >&2
-  fi
-  echo "$dir"
-}
-
-# `--archive <file>` for a source archive already in $ENTROPY_CACHE_DIR/downloads (the fetch scripts
-# still verify its SHA-256 against the lock); nothing when it is absent, so they download it.
-seeded_archive() {
-  local archive="$cache/downloads/$(json_get "$1" name)"
-  if [ -f "$archive" ]; then echo "--archive $archive"; fi
+# Use an optional locally seeded archive; the fetcher still verifies its locked SHA-256.
+fetch_source_engine() {
+  local name=$1 prefix=$2 jobs=$3
+  local lock_file="$repo/packaging/engines/$name.lock.json" archive
+  archive="$cache/downloads/$(json_get "$lock_file" name)"
+  local archive_args=()
+  if [ -f "$archive" ]; then archive_args=(--archive "$archive"); fi
+  python3 "$repo/scripts/fetch-$name.py" --lock "$lock_file" --build-prefix "$prefix" \
+    --jobs "$jobs" "${archive_args[@]}"
 }
 
 build_engines() {
   step "Fetching pinned engines"
+  # Never reuse an extracted or built tree. Keep TMPDIR on the same filesystem as the
+  # destinations so the fetchers can publish with os.replace.
+  local build_dir
+  build_dir=$(mktemp -d "$work/engines.XXXXXX")
+  local TMPDIR="$build_dir"
+  export TMPDIR
   local fetch="$repo/scripts" lock="$repo/packaging/engines"
-  ffmpeg_dir=$(cached_engine ffmpeg "$lock/ffmpeg.lock.json" "$fetch/fetch-ffmpeg.py" \
-    python3 "$fetch/fetch-ffmpeg.py" --lock "$lock/ffmpeg.lock.json" --dest-dir)
-  pdfium_dir=$(cached_engine pdfium "$lock/pdfium.lock.json" "$fetch/fetch-pdfium.py" \
-    python3 "$fetch/fetch-pdfium.py" --lock "$lock/pdfium.lock.json" --dest-dir)
+  ffmpeg_dir="$build_dir/ffmpeg"
+  pdfium_dir="$build_dir/pdfium"
+  python3 "$fetch/fetch-ffmpeg.py" --lock "$lock/ffmpeg.lock.json" --dest-dir "$ffmpeg_dir"
+  python3 "$fetch/fetch-pdfium.py" --lock "$lock/pdfium.lock.json" --dest-dir "$pdfium_dir"
   step "Building QPDF and Ghostscript from pinned sources"
-  qpdf_dir=$(cached_engine qpdf "$lock/qpdf.lock.json" "$fetch/fetch-qpdf.py" \
-    python3 "$fetch/fetch-qpdf.py" --lock "$lock/qpdf.lock.json" --jobs "$(nproc)" $(seeded_archive "$lock/qpdf.lock.json") --build-prefix)
-  gs_dir=$(cached_engine ghostscript "$lock/ghostscript.lock.json" "$fetch/fetch-ghostscript.py" \
-    python3 "$fetch/fetch-ghostscript.py" --lock "$lock/ghostscript.lock.json" --jobs "$(nproc)" $(seeded_archive "$lock/ghostscript.lock.json") --build-prefix)
+  local jobs
+  jobs=$(nproc)
+  qpdf_dir="$build_dir/qpdf"
+  gs_dir="$build_dir/ghostscript"
+  fetch_source_engine qpdf "$qpdf_dir" "$jobs"
+  fetch_source_engine ghostscript "$gs_dir" "$jobs"
 }
 
 stage_engines() {
