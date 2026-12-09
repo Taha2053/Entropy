@@ -12,9 +12,12 @@
 
 use std::path::PathBuf;
 
+use entropy_desktop::desktop_trigger::paths::MAX_DROPPED_PATHS;
 use tauri::{AppHandle, WebviewWindow};
 use windows::Win32::Foundation::{HWND, LPARAM, POINTL, S_OK};
-use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
+use windows::Win32::System::Com::{
+    DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, TYMED_HGLOBAL,
+};
 use windows::Win32::System::Ole::{
     CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl,
     OleInitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
@@ -23,6 +26,17 @@ use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::EnumChildWindows;
 use windows::core::{BOOL, Ref, implement};
+
+const MAX_PATH_UNITS: usize = 32_767;
+const MAX_PATH_BYTES: usize = 1024 * 1024;
+
+struct DropMedium(STGMEDIUM);
+
+impl Drop for DropMedium {
+    fn drop(&mut self) {
+        unsafe { ReleaseStgMedium(&mut self.0) };
+    }
+}
 
 fn hdrop_format() -> FORMATETC {
     FORMATETC {
@@ -41,18 +55,37 @@ fn has_files(data: &IDataObject) -> bool {
 /// Exact UTF-16 names from the payload's `CF_HDROP`.
 fn file_paths(data: &IDataObject) -> Option<Vec<PathBuf>> {
     use std::os::windows::ffi::OsStringExt as _;
-    let mut medium = unsafe { data.GetData(&hdrop_format()) }.ok()?;
-    let hdrop = HDROP(unsafe { medium.u.hGlobal }.0);
+    let medium = DropMedium(unsafe { data.GetData(&hdrop_format()) }.ok()?);
+    if medium.0.tymed != TYMED_HGLOBAL.0 as u32 {
+        return None;
+    }
+    let hdrop = HDROP(unsafe { medium.0.u.hGlobal }.0);
+    if hdrop.is_invalid() {
+        return None;
+    }
     let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+    if count == 0 || count as usize > MAX_DROPPED_PATHS {
+        return None;
+    }
     let mut paths = Vec::with_capacity(count as usize);
+    let mut total_bytes = 0;
+    let mut buffer = Vec::new();
     for index in 0..count {
         let len = unsafe { DragQueryFileW(hdrop, index, None) } as usize;
-        let mut buffer = vec![0u16; len + 1];
+        if len == 0 || len > MAX_PATH_UNITS {
+            return None;
+        }
+        total_bytes += (len + 1) * size_of::<u16>();
+        if total_bytes > MAX_PATH_BYTES {
+            return None;
+        }
+        buffer.resize(len + 1, 0);
         let written = unsafe { DragQueryFileW(hdrop, index, Some(&mut buffer)) } as usize;
-        buffer.truncate(written);
-        paths.push(PathBuf::from(std::ffi::OsString::from_wide(&buffer)));
+        if written != len {
+            return None;
+        }
+        paths.push(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len])));
     }
-    unsafe { ReleaseStgMedium(&mut medium) };
     Some(paths)
 }
 
@@ -70,14 +103,10 @@ impl IDropTarget_Impl for WheelDropTarget_Impl {
         _point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        let accepted = data.as_ref().is_some_and(has_files);
-        unsafe {
-            *effect = if accepted {
-                DROPEFFECT_COPY
-            } else {
-                DROPEFFECT_NONE
-            }
-        };
+        unsafe { *effect &= DROPEFFECT_COPY };
+        if unsafe { *effect } != DROPEFFECT_NONE && !data.as_ref().is_some_and(has_files) {
+            unsafe { *effect = DROPEFFECT_NONE };
+        }
         Ok(())
     }
 
@@ -103,15 +132,15 @@ impl IDropTarget_Impl for WheelDropTarget_Impl {
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
+        unsafe { *effect &= DROPEFFECT_COPY };
+        if unsafe { *effect } == DROPEFFECT_NONE {
+            crate::wheel::cancel_pending_drag(&self.app);
+            return Ok(());
+        }
         let paths = data.as_ref().and_then(file_paths).unwrap_or_default();
-        let accepted = crate::wheel::handle_windows_drop(&self.app, point.x, point.y, &paths);
-        unsafe {
-            *effect = if accepted {
-                DROPEFFECT_COPY
-            } else {
-                DROPEFFECT_NONE
-            }
-        };
+        if !crate::wheel::handle_windows_drop(&self.app, point.x, point.y, &paths) {
+            unsafe { *effect = DROPEFFECT_NONE };
+        }
         Ok(())
     }
 }

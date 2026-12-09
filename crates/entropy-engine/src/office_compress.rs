@@ -10,7 +10,7 @@
 //! nothing is published.
 
 use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -23,6 +23,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::EngineError;
+use crate::archive::{ArchiveError, ArchiveLimits, preflight_zip};
 use crate::output::{OutputTransaction, ShrinkValidator};
 use crate::scheduler::{Backend, JobContext};
 
@@ -146,7 +147,16 @@ fn compress_one(
     quality: Option<u8>,
     cancellation: &tokio_util::sync::CancellationToken,
 ) -> Result<PathBuf, JobError> {
-    let file = fs::File::open(input).map_err(|e| invalid(input, e))?;
+    let mut file = fs::File::open(input).map_err(|e| invalid(input, e))?;
+    let limits = ArchiveLimits {
+        max_files: MAX_ENTRIES as u64,
+        ..ArchiveLimits::default()
+    };
+    preflight_zip(&mut file, &limits, Some(cancellation)).map_err(|e| match e {
+        ArchiveError::Cancelled => JobError::Cancelled,
+        e => invalid(input, e),
+    })?;
+    file.rewind().map_err(|e| invalid(input, e))?;
     let mut archive = ZipArchive::new(file).map_err(|e| invalid(input, e))?;
     if archive.len() > MAX_ENTRIES {
         return Err(invalid(input, "too many entries"));
@@ -164,12 +174,12 @@ fn compress_one(
     {
         let staged = fs::File::create(tx.staging_path()).map_err(EngineError::Io)?;
         let mut writer = ZipWriter::new(staged);
-        let mut total = 0_u64;
+        let mut remaining = MAX_TOTAL_BYTES;
         for i in 0..archive.len() {
             if cancellation.is_cancelled() {
                 return Err(JobError::Cancelled);
             }
-            let mut entry = archive.by_index(i).map_err(|e| invalid(input, e))?;
+            let entry = archive.by_index(i).map_err(|e| invalid(input, e))?;
             if entry.encrypted() {
                 return Err(invalid(input, "encrypted entries are not supported"));
             }
@@ -184,17 +194,20 @@ fn compress_one(
             if entry.size() > MAX_ENTRY_BYTES {
                 return Err(invalid(input, format!("entry {name} is too large")));
             }
-            total += entry.size();
-            if total > MAX_TOTAL_BYTES {
-                return Err(invalid(input, "expanded size exceeds the safety limit"));
-            }
-            let mut data = Vec::with_capacity(entry.size() as usize);
+            let limit = MAX_ENTRY_BYTES.min(remaining);
+            let mut data = Vec::with_capacity(entry.size().min(limit) as usize);
             entry
-                .by_ref()
-                .take(MAX_ENTRY_BYTES + 1)
+                .take(limit + 1)
                 .read_to_end(&mut data)
                 .map_err(|e| invalid(input, e))?;
-            drop(entry);
+            let expanded = data.len() as u64;
+            if expanded > remaining {
+                return Err(invalid(input, "expanded size exceeds the safety limit"));
+            }
+            if expanded > MAX_ENTRY_BYTES {
+                return Err(invalid(input, format!("entry {name} is too large")));
+            }
+            remaining -= expanded;
 
             // ODF/EPUB require `mimetype` to stay uncompressed.
             let options = if name == "mimetype" {
@@ -215,10 +228,17 @@ fn compress_one(
     }
 
     let validator = move |path: &Path| -> Result<(), EngineError> {
-        let reopened =
-            ZipArchive::new(fs::File::open(path)?).map_err(|e| EngineError::ValidationFailed {
+        let mut file = fs::File::open(path)?;
+        preflight_zip(&mut file, &limits, Some(cancellation)).map_err(|e| match e {
+            ArchiveError::Cancelled => EngineError::ProcessCancelled,
+            e => EngineError::ValidationFailed {
                 message: format!("rewritten document does not reopen: {e}"),
-            })?;
+            },
+        })?;
+        file.rewind()?;
+        let reopened = ZipArchive::new(file).map_err(|e| EngineError::ValidationFailed {
+            message: format!("rewritten document does not reopen: {e}"),
+        })?;
         let rewritten: Vec<String> = reopened
             .file_names()
             .map(|n| n.map(|n| n.into_owned()))

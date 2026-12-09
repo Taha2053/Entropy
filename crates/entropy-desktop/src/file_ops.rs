@@ -232,10 +232,17 @@ fn copy_entry_new(
                 ));
             }
             output.flush()?;
+            let permissions = metadata.permissions();
+            #[cfg(unix)]
+            let permissions = {
+                use std::os::unix::fs::PermissionsExt as _;
+                // A new inode must not inherit privilege bits from the source.
+                std::fs::Permissions::from_mode(permissions.mode() & 0o777)
+            };
+            output.set_permissions(permissions)?;
             output.sync_all()?;
             drop(output);
             rename_noreplace(&staging, destination)?;
-            std::fs::set_permissions(destination, metadata.permissions())?;
             Ok(())
         })();
         if result.is_err() {
@@ -250,7 +257,7 @@ fn copy_entry_new(
         ));
     }
 
-    let staging = create_staging_directory(destination)?;
+    let (staging, directory) = create_staging_directory(destination)?;
     let copy_result = (|| {
         for entry in std::fs::read_dir(source)? {
             let entry = entry?;
@@ -261,10 +268,16 @@ fn copy_entry_new(
                 budget,
             )?;
         }
-        rename_noreplace(&staging, destination)?;
-        std::fs::set_permissions(destination, metadata.permissions())?;
+        let original_permissions = directory.metadata()?.permissions();
+        directory.set_permissions(metadata.permissions())?;
+        if let Err(error) = rename_noreplace(&staging, destination) {
+            // Keep the staged tree traversable for cleanup if publication fails.
+            let _ = directory.set_permissions(original_permissions);
+            return Err(error);
+        }
         Ok(())
     })();
+    drop(directory);
     if copy_result.is_err() {
         let _ = std::fs::remove_dir_all(&staging);
     }
@@ -306,7 +319,7 @@ fn create_staging_file(destination: &Path) -> io::Result<(PathBuf, std::fs::File
     ))
 }
 
-fn create_staging_directory(destination: &Path) -> io::Result<PathBuf> {
+fn create_staging_directory(destination: &Path) -> io::Result<(PathBuf, std::fs::File)> {
     for _ in 0..100 {
         let staging = staging_path(destination)?;
         #[cfg_attr(windows, allow(unused_mut))]
@@ -319,7 +332,13 @@ fn create_staging_directory(destination: &Path) -> io::Result<PathBuf> {
         #[cfg(windows)]
         entropy_engine::secure_fs::verify_parent(&staging)?;
         match builder.create(&staging) {
-            Ok(()) => return Ok(staging),
+            Ok(()) => match open_staging_directory(&staging) {
+                Ok(directory) => return Ok((staging, directory)),
+                Err(error) => {
+                    let _ = std::fs::remove_dir(&staging);
+                    return Err(error);
+                }
+            },
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
@@ -328,6 +347,38 @@ fn create_staging_directory(destination: &Path) -> io::Result<PathBuf> {
         io::ErrorKind::AlreadyExists,
         "could not allocate a private staging directory",
     ))
+}
+
+#[cfg(unix)]
+fn open_staging_directory(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn open_staging_directory(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    entropy_engine::secure_fs::verify_parent(path)?;
+    let directory = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = directory.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other("expected a plain staging directory"));
+    }
+    Ok(directory)
 }
 
 fn move_with_unique_name(source: &Path, destination: &Path) -> io::Result<PathBuf> {
@@ -400,6 +451,28 @@ mod tests {
         );
         assert_eq!(std::fs::read(&dup).unwrap(), b"Entropy Duplicate Test");
         assert_eq!(std::fs::read(&src).unwrap(), b"Entropy Duplicate Test");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn duplicate_clears_setuid_bit_from_file_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("document.txt");
+        std::fs::write(&source, b"inert data").unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o4755)).unwrap();
+
+        perform_file_action(
+            FileManagementAction::Duplicate,
+            std::slice::from_ref(&source),
+            "",
+        )
+        .unwrap();
+
+        let mode = |path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&source), 0o4755);
+        assert_eq!(mode(&dir.path().join("document_duplicated.txt")), 0o755);
     }
 
     #[test]

@@ -51,6 +51,7 @@ mod limits;
 mod namespace;
 
 pub use create::{ArchiveOutputValidator, DEFAULT_COMPRESSION_LEVEL, FIXED_ARCHIVE_TIMESTAMP_UNIX};
+pub(crate) use extract_zip::preflight_zip;
 pub use inspect::{
     ArchiveEntryInfo, ArchiveInspection, ArchiveInspectionFormat, is_archive_candidate,
 };

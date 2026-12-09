@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -20,6 +20,7 @@ use lopdf::Document;
 use roxmltree::{Document as Xml, Node};
 use zip::write::{SimpleFileOptions, ZipWriter};
 
+use crate::archive::{ArchiveError, ArchiveLimits, preflight_zip};
 use crate::output::{NonEmptyValidator, OutputTransaction, OutputValidator};
 use crate::scheduler::{Backend, JobContext};
 
@@ -146,25 +147,22 @@ impl Control<'_> {
 struct Budget<'a> {
     control: Control<'a>,
     cells: usize,
-    text: usize,
+    remaining_text: usize,
 }
 impl<'a> Budget<'a> {
     fn new(control: Control<'a>) -> Self {
         Self {
             control,
             cells: 0,
-            text: 0,
+            remaining_text: MAX_TEXT,
         }
     }
     fn text(&mut self, size: usize) -> Result<(), JobError> {
         self.control.check()?;
-        self.text = self
-            .text
-            .checked_add(size)
-            .ok_or_else(|| failed("workbook text overflow"))?;
-        if self.text > MAX_TEXT {
-            return Err(failed("workbook exceeds text budget"));
-        }
+        self.remaining_text = self
+            .remaining_text
+            .checked_sub(size)
+            .ok_or_else(|| failed("workbook exceeds text budget"))?;
         Ok(())
     }
     fn cell(&mut self, value: &CellValue) -> Result<(), JobError> {
@@ -337,9 +335,23 @@ fn zip_parts(bytes: &[u8], control: Control<'_>) -> Result<BTreeMap<String, Stri
     if bytes.len() > MAX_INPUT {
         return Err(failed("workbook exceeds input budget"));
     }
-    let mut zip = zip::ZipArchive::new(Cursor::new(bytes))
-        .map_err(|e| failed(format!("invalid workbook ZIP: {e}")))?;
-    if zip.len() > 4096 {
+    let mut reader = Cursor::new(bytes);
+    let limits = ArchiveLimits {
+        max_files: 4096,
+        ..ArchiveLimits::default()
+    };
+    preflight_zip(&mut reader, &limits, control.0.map(|ctx| &ctx.cancellation)).map_err(
+        |e| match e {
+            ArchiveError::Cancelled => JobError::Cancelled,
+            e => failed(format!("invalid workbook ZIP: {e}")),
+        },
+    )?;
+    reader
+        .rewind()
+        .map_err(|e| failed(format!("reading workbook ZIP: {e}")))?;
+    let mut zip =
+        zip::ZipArchive::new(reader).map_err(|e| failed(format!("invalid workbook ZIP: {e}")))?;
+    if zip.len() as u64 > limits.max_files {
         return Err(failed("workbook has too many ZIP members"));
     }
     let mut names = BTreeSet::new();
@@ -571,6 +583,11 @@ pub fn parse_xlsx(bytes: &[u8]) -> Result<SpreadsheetData, JobError> {
     parse_xlsx_with(bytes, Control(None))
 }
 fn parse_xlsx_with(bytes: &[u8], control: Control<'_>) -> Result<SpreadsheetData, JobError> {
+    parse_xlsx_budgeted(bytes, Budget::new(control))
+}
+
+fn parse_xlsx_budgeted(bytes: &[u8], mut budget: Budget<'_>) -> Result<SpreadsheetData, JobError> {
+    let control = budget.control;
     let parts = zip_parts(bytes, control)?;
     let root_rels = relationships(&parts, "")?;
     let roots: Vec<_> = root_rels
@@ -586,7 +603,6 @@ fn parse_xlsx_with(bytes: &[u8], control: Control<'_>) -> Result<SpreadsheetData
         return Err(failed("invalid XLSX workbook root/namespace"));
     }
     let rels = relationships(&parts, workbook)?;
-    let mut budget = Budget::new(control);
     let mut strings = Vec::new();
     let shared_rels: Vec<_> = rels
         .values()
@@ -639,12 +655,11 @@ fn parse_xlsx_with(bytes: &[u8], control: Control<'_>) -> Result<SpreadsheetData
                 .ok_or_else(|| failed("number format missing ID"))?
                 .parse::<u32>()
                 .map_err(|_| failed("invalid number format ID"))?;
-            custom.insert(
-                id,
-                n.attribute("formatCode")
-                    .ok_or_else(|| failed("number format missing code"))?
-                    .to_string(),
-            );
+            let code = n
+                .attribute("formatCode")
+                .ok_or_else(|| failed("number format missing code"))?;
+            budget.text(code.len())?;
+            custom.insert(id, code.to_owned());
         }
         for parent in styles.descendants().filter(|n| is_main(*n, "cellXfs")) {
             for n in parent.children().filter(|n| is_main(*n, "xf")) {
@@ -653,7 +668,9 @@ fn parse_xlsx_with(bytes: &[u8], control: Control<'_>) -> Result<SpreadsheetData
                     .unwrap_or("0")
                     .parse::<u32>()
                     .map_err(|_| failed("invalid style number format"))?;
-                formats.push((id, custom.get(&id).cloned().unwrap_or_default()));
+                let code = custom.get(&id).map_or("", String::as_str);
+                budget.text(code.len())?;
+                formats.push((id, code.to_owned()));
             }
         }
     }
@@ -765,6 +782,9 @@ fn parse_xlsx_with(bytes: &[u8], control: Control<'_>) -> Result<SpreadsheetData
                                 .map_err(|_| failed("invalid numeric cell"))?;
                             if !number.is_finite() {
                                 return Err(failed("non-finite numeric cell"));
+                            }
+                            if let Some((_, code)) = format {
+                                budget.text(code.len())?;
                             }
                             let display = format_number(number, raw, format, date1904)?;
                             CellValue::Number {
@@ -2204,6 +2224,31 @@ mod tests {
         let csv = String::from_utf8(export_to_csv(&data).unwrap()).unwrap();
         assert_eq!(csv.lines().count(), 100);
         assert!(csv.ends_with(",&lt;é,2024-01-01\r\n"));
+    }
+    #[test]
+    fn xlsx_format_codes_share_the_text_budget() {
+        let code = "#,##0.0";
+        let styles = format!(
+            "<styleSheet xmlns='{MAIN_NS}'><numFmts count='1'><numFmt numFmtId='164' formatCode='{code}'/></numFmts><cellXfs count='2'><xf numFmtId='164'/><xf numFmtId='164'/></cellXfs></styleSheet>"
+        );
+        let sheet =
+            sheet_xml("<x:row><x:c s='0'><x:v>1</x:v></x:c><x:c s='1'><x:v>2</x:v></x:c></x:row>");
+        let bytes = workbook_xml(&sheet, &[("xl/styles.xml", &styles)]);
+        // One definition, two styles, and two numeric cells each retain a code.
+        let other_text = ["A &lt;", "&lt;é", "1", "2", "1.0", "2.0"];
+        let text_bytes = 5 * code.len() + other_text.iter().map(|s| s.len()).sum::<usize>();
+        let mut budget = Budget::new(Control(None));
+        budget.remaining_text = text_bytes;
+        let data = parse_xlsx_budgeted(&bytes, budget).unwrap();
+        assert_eq!(data.sheets[0].cells[&(0, 0)].text(), "1.0");
+        assert_eq!(data.sheets[0].cells[&(0, 1)].text(), "2.0");
+
+        let mut budget = Budget::new(Control(None));
+        budget.remaining_text = text_bytes - 1;
+        assert_eq!(
+            parse_xlsx_budgeted(&bytes, budget).unwrap_err(),
+            failed("workbook exceeds text budget")
+        );
     }
     #[test]
     fn xlsx_rejects_missing_parts_bad_indexes_coordinates_and_xml() {

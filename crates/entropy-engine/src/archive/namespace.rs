@@ -75,20 +75,24 @@ pub fn validate_entry_path(raw: &str) -> Result<PathBuf, ArchiveError> {
     Ok(clean)
 }
 
-/// Checks if a filename (or stem) matches a Windows reserved device name.
+/// DOS device names are reserved with or without an extension.
 fn is_windows_reserved_device(name: &str) -> bool {
-    let stem = if let Some(idx) = name.find('.') {
-        &name[..idx]
-    } else {
-        name
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+    {
+        return true;
+    }
+
+    let Some((prefix, digit)) = stem.split_at_checked(3) else {
+        return false;
     };
-
-    let reserved = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    ];
-
-    reserved.iter().any(|&r| stem.eq_ignore_ascii_case(r))
+    (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+        && matches!(
+            digit,
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{b9}" | "\u{b2}" | "\u{b3}"
+        )
 }
 
 /// Verifies that no directory ancestor between `staging_root` and `rel_path` is a symlink
@@ -230,5 +234,36 @@ impl Namespace {
         }
         self.paths.insert(path.to_path_buf(), (directory, explicit));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ArchiveError, validate_entry_path};
+
+    #[test]
+    fn rejects_windows_device_aliases_in_any_component() {
+        for raw in [
+            "nul .txt",
+            "CON.",
+            "AUX ",
+            "com¹.txt",
+            "COM²",
+            "CoM³ .txt",
+            "lpt¹",
+            "LPT².txt",
+            "dir/LpT³./file.txt",
+            "conin$.txt",
+            "dir/CONOUT$ /file.txt",
+        ] {
+            assert!(
+                matches!(validate_entry_path(raw), Err(ArchiveError::Security(_))),
+                "accepted reserved device path {raw:?}"
+            );
+        }
+
+        for raw in ["com0.txt", "lpt10.txt", "com¹x.txt", "conout$backup.txt"] {
+            assert!(validate_entry_path(raw).is_ok(), "rejected {raw:?}");
+        }
     }
 }

@@ -449,42 +449,49 @@ pub fn export_to_txt(doc: &SubtitleDocument) -> Result<Vec<u8>, JobError> {
 ///
 /// Recognised tag names: `b`, `i`, `u`, `s`, `font`, `v`, `c`, `ruby`, `rt`, `lang`.
 fn strip_subtitle_tags(s: &str) -> String {
-    const KNOWN_TAGS: &[&str] = &["b", "i", "u", "s", "font", "v", "c", "ruby", "rt", "lang"];
+    const KNOWN_TAGS: &[&[u8]] = &[
+        b"b", b"i", b"u", b"s", b"font", b"v", b"c", b"ruby", b"rt", b"lang",
+    ];
+    const MAX_TAG_NAME_LEN: usize = 4;
 
     let mut out = String::with_capacity(s.len());
-    let mut rest = s;
+    let mut kept = 0;
+    let mut scan = 0;
+    let mut close = 0;
 
-    while let Some(open) = rest.find('<') {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open + 1..]; // safe: '<' is 1 byte
+    while let Some(open) = s[scan..].find('<') {
+        let open = scan + open;
+        let after_open = open + 1;
+        // An unrecognised opener does not consume its closer: any nested
+        // opener before that closer uses the same position.
+        if close < after_open {
+            let Some(next_close) = s[after_open..].find('>') else {
+                break;
+            };
+            close = after_open + next_close;
+        }
 
-        if let Some(close) = after_open.find('>') {
-            let tag_content = &after_open[..close];
-            // Determine the tag name: strip leading '/' for closing tags,
-            // then take the first whitespace-delimited token.
-            let name_part = tag_content.trim_start_matches('/');
-            let tag_name = name_part
-                .split(|c: char| c.is_ascii_whitespace() || c == '.')
-                .next()
-                .unwrap_or("");
+        // Leading slashes cannot overlap another opener. Look at at most
+        // one byte beyond the longest name to distinguish it from a prefix.
+        let name = s[after_open..close].trim_start_matches('/').as_bytes();
+        let name_end = name
+            .iter()
+            .take(MAX_TAG_NAME_LEN + 1)
+            .position(|&b| b.is_ascii_whitespace() || b == b'.')
+            .unwrap_or(name.len());
 
-            if KNOWN_TAGS.iter().any(|&k| k.eq_ignore_ascii_case(tag_name)) {
-                // Recognised tag – skip the entire <…> span.
-                rest = &after_open[close + 1..]; // safe: '>' is 1 byte
-            } else {
-                // Not a known tag – keep the '<' literal and continue scanning
-                // from just past it.
-                out.push('<');
-                rest = after_open;
-            }
+        if KNOWN_TAGS
+            .iter()
+            .any(|tag| tag.eq_ignore_ascii_case(&name[..name_end]))
+        {
+            out.push_str(&s[kept..open]);
+            scan = close + 1;
+            kept = scan;
         } else {
-            // No closing '>' – keep everything from '<' onward.
-            out.push_str(&rest[open..]);
-            rest = "";
-            break;
+            scan = after_open;
         }
     }
-    out.push_str(rest);
+    out.push_str(&s[kept..]);
     out.trim().to_string()
 }
 
@@ -1058,6 +1065,20 @@ mod tests {
             strip_subtitle_tags("<b>bold</b> and x < 5"),
             "bold and x < 5",
         );
+    }
+
+    #[test]
+    fn test_strip_tags_many_openers_share_a_closer() {
+        let tail = "<C.caption>Hi<//c> <fonts>é</fonts> < b > <";
+        let expected_tail = "Hi <fonts>é</fonts> < b > <";
+
+        for count in [3, 200_000] {
+            let literal = "<".repeat(count);
+            assert_eq!(
+                strip_subtitle_tags(&format!("  {literal}{tail}  ")),
+                format!("{literal}{expected_tail}")
+            );
+        }
     }
 
     // -----------------------------------------------------------------------

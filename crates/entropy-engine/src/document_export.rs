@@ -9,6 +9,7 @@ use zip::write::{SimpleFileOptions, ZipWriter};
 const MAX_DOCUMENT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_XML_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DOCUMENT_PAGES: usize = 4000;
 const MAX_XML_NODES: u32 = 250_000;
 const MAX_NESTING: usize = 256;
 
@@ -26,7 +27,7 @@ fn validate_xml_text(text: &str) -> Result<(), JobError> {
 }
 
 fn validate_pages(pages: &[String]) -> Result<(), JobError> {
-    if pages.is_empty() || pages.len() > 4000 {
+    if pages.is_empty() || pages.len() > MAX_DOCUMENT_PAGES {
         return Err(document_error("document page count exceeds limits"));
     }
     let mut size = 0usize;
@@ -57,6 +58,10 @@ fn read_bounded(reader: impl Read, limit: usize) -> Result<Vec<u8>, JobError> {
 fn read_document(path: &std::path::Path) -> Result<Vec<u8>, JobError> {
     let file = std::fs::File::open(path)
         .map_err(|e| document_error(format!("failed opening {}: {e}", path.display())))?;
+    read_bounded_document_file(file)
+}
+
+fn read_bounded_document_file(file: std::fs::File) -> Result<Vec<u8>, JobError> {
     let metadata = file
         .metadata()
         .map_err(|e| document_error(format!("failed inspecting document: {e}")))?;
@@ -864,28 +869,36 @@ pub fn extract_text_from_rtf(bytes: &[u8]) -> Result<String, JobError> {
 
 /// Extract text content from an RTFD directory.
 pub fn extract_text_from_rtfd(dir_path: &std::path::Path) -> Result<String, JobError> {
+    let read_member = |path: &std::path::Path| {
+        let file = crate::secure_fs::open_regular(path)
+            .map_err(|e| document_error(format!("failed opening {}: {e}", path.display())))?;
+        extract_text_from_rtf(&read_bounded_document_file(file)?)
+    };
     let rtf_file = dir_path.join("TXT.rtf");
-    if rtf_file.is_file() {
-        extract_text_from_rtf(&read_document(&rtf_file)?)
-    } else {
-        for entry in std::fs::read_dir(dir_path).map_err(|e| JobError::EngineFailed {
-            message: format!("failed reading directory {}: {e}", dir_path.display()),
-        })? {
-            let entry = entry.map_err(|e| JobError::EngineFailed {
-                message: format!("failed reading entry in {}: {e}", dir_path.display()),
-            })?;
-            if entry
-                .path()
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("rtf"))
-            {
-                return extract_text_from_rtf(&read_document(&entry.path())?);
-            }
-        }
-        Err(JobError::EngineFailed {
-            message: format!("no TXT.rtf found in RTFD bundle {}", dir_path.display()),
-        })
+    if rtf_file
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file() || metadata.is_symlink())
+    {
+        return read_member(&rtf_file);
     }
+
+    for entry in std::fs::read_dir(dir_path).map_err(|e| JobError::EngineFailed {
+        message: format!("failed reading directory {}: {e}", dir_path.display()),
+    })? {
+        let entry = entry.map_err(|e| JobError::EngineFailed {
+            message: format!("failed reading entry in {}: {e}", dir_path.display()),
+        })?;
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("rtf"))
+        {
+            return read_member(&path);
+        }
+    }
+    Err(JobError::EngineFailed {
+        message: format!("no TXT.rtf found in RTFD bundle {}", dir_path.display()),
+    })
 }
 
 const APPLE_PLIST_DOCTYPE: &str = r#"<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">"#;
@@ -1034,11 +1047,16 @@ fn document_zip(bytes: &[u8]) -> Result<zip::ZipArchive<Cursor<&[u8]>>, JobError
     if bytes.len() > MAX_DOCUMENT_BYTES {
         return Err(document_error("document input limit exceeded"));
     }
-    let mut zip = zip::ZipArchive::new(Cursor::new(bytes))
+    let mut reader = Cursor::new(bytes);
+    let limits = crate::archive::ArchiveLimits {
+        max_files: 4096,
+        ..Default::default()
+    };
+    crate::archive::preflight_zip(&mut reader, &limits, None)
         .map_err(|e| document_error(format!("invalid document ZIP: {e}")))?;
-    if zip.len() > 4096 {
-        return Err(document_error("document ZIP entry limit exceeded"));
-    }
+    reader.set_position(0);
+    let mut zip = zip::ZipArchive::new(reader)
+        .map_err(|e| document_error(format!("invalid document ZIP: {e}")))?;
     let mut names = std::collections::BTreeSet::new();
     let mut expanded = 0u64;
     for index in 0..zip.len() {
@@ -1133,33 +1151,44 @@ fn epub_text(bytes: &[u8]) -> Result<Vec<String>, JobError> {
     let opf = parse_xml(&opf)?;
     const OPF: &str = "http://www.idpf.org/2007/opf";
     let base = package.rsplit_once('/').map_or("", |(base, _)| base);
-    let mut pages = Vec::new();
-    for reference in opf
+    let spine = opf
         .descendants()
-        .filter(|n| n.has_tag_name((OPF, "itemref")))
-    {
+        .filter(|n| n.has_tag_name((OPF, "itemref")));
+    let page_count = spine.clone().take(MAX_DOCUMENT_PAGES + 1).count();
+    if page_count == 0 {
+        return Err(document_error("EPUB has an empty spine"));
+    }
+    if page_count > MAX_DOCUMENT_PAGES {
+        return Err(document_error("document page count exceeds limits"));
+    }
+
+    let mut manifest = std::collections::HashMap::new();
+    for item in opf.descendants().filter(|n| n.has_tag_name((OPF, "item"))) {
+        if let Some(id) = item.attribute("id") {
+            manifest.entry(id).or_insert_with(|| item.attribute("href"));
+        }
+    }
+
+    let mut pages = Vec::with_capacity(page_count);
+    for reference in spine {
         let id = reference
             .attribute("idref")
             .ok_or_else(|| document_error("EPUB missing spine idref"))?;
-        let item = opf
-            .descendants()
-            .find(|n| n.has_tag_name((OPF, "item")) && n.attribute("id") == Some(id))
-            .ok_or_else(|| document_error("EPUB unresolved spine item"))?;
-        let href = item
-            .attribute("href")
+        let href = manifest
+            .get(id)
+            .ok_or_else(|| document_error("EPUB unresolved spine item"))?
             .ok_or_else(|| document_error("EPUB missing item href"))?;
         if href.contains(':') || href.starts_with('/') || href.split('/').any(|c| c == "..") {
             return Err(document_error("EPUB external or escaping spine reference"));
         }
+        let resolved;
         let member = if base.is_empty() {
-            href.to_owned()
+            href
         } else {
-            format!("{base}/{href}")
+            resolved = format!("{base}/{href}");
+            &resolved
         };
-        pages.push(html_text(&zip_member(&mut zip, &member, &mut budget)?)?);
-    }
-    if pages.is_empty() {
-        return Err(document_error("EPUB has an empty spine"));
+        pages.push(html_text(&zip_member(&mut zip, member, &mut budget)?)?);
     }
     validate_pages(&pages)?;
     Ok(pages)
@@ -1307,5 +1336,51 @@ mod textclipping_tests {
         let result = extract_text_from_textclipping(&path);
         let _ = std::fs::remove_file(&path);
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod document_reader_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rtfd_refuses_symlinked_members() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let bundle = root.join("document.rtfd");
+        std::fs::create_dir(&bundle).unwrap();
+        let target = root.join("outside.rtf");
+        std::fs::write(&target, br"{\rtf1 outside the bundle}").unwrap();
+
+        let preferred = bundle.join("TXT.rtf");
+        std::os::unix::fs::symlink(&target, &preferred).unwrap();
+        assert!(extract_text_from_rtfd(&bundle).is_err());
+
+        std::fs::rename(&preferred, bundle.join("fallback.rtf")).unwrap();
+        assert!(extract_text_from_rtfd(&bundle).is_err());
+    }
+
+    #[test]
+    fn epub_rejects_oversized_spine_before_reading_chapters() {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("META-INF/container.xml", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(br#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"#)
+            .unwrap();
+        zip.start_file("content.opf", SimpleFileOptions::default())
+            .unwrap();
+        write!(
+            zip,
+            r#"<package xmlns="http://www.idpf.org/2007/opf"><manifest><item id="chapter" href="missing.xhtml"/></manifest><spine>{}</spine></package>"#,
+            r#"<itemref idref="chapter"/>"#.repeat(MAX_DOCUMENT_PAGES + 1),
+        )
+        .unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+
+        assert!(matches!(
+            epub_text(&bytes),
+            Err(JobError::EngineFailed { message }) if message == "document page count exceeds limits"
+        ));
     }
 }

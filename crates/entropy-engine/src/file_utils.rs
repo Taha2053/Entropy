@@ -692,7 +692,14 @@ impl FileUtilitiesBackend {
             if !unchanged(&file_state(&source)?) {
                 return Err(io::Error::other("source changed during rename"));
             }
-            destination.set_permissions(metadata.permissions())?;
+            let permissions = metadata.permissions();
+            #[cfg(unix)]
+            let permissions = {
+                use std::os::unix::fs::PermissionsExt as _;
+                // Unlike a same-device rename, this creates a new inode.
+                fs::Permissions::from_mode(permissions.mode() & 0o777)
+            };
+            destination.set_permissions(permissions)?;
             // A rename must not present the moved file as newly modified.
             destination.set_times(
                 fs::FileTimes::new()
@@ -1980,6 +1987,11 @@ mod tests {
             .unwrap()
             .set_modified(modified)
             .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o7755)).unwrap();
+        }
         // Exercise the real cross-device copy implementation independently of
         // the test machine's mount topology.
         FileUtilitiesBackend::copy_then_remove(&source, &target, &CancellationToken::new())
@@ -1988,6 +2000,14 @@ mod tests {
         assert!(!source.exists());
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
         assert_eq!(fs::metadata(&target).unwrap().modified().unwrap(), modified);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o7777,
+                0o755
+            );
+        }
     }
 
     #[test]

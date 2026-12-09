@@ -134,12 +134,16 @@ impl ArchiveBackend {
 }
 
 /// Preflight central-directory allocation before ZipArchive constructs its index.
-fn preflight_zip(
-    file: &mut File,
+///
+/// Every reader of untrusted ZIP containers must call this before
+/// `ZipArchive::new`, which allocates its index from the directory it finds.
+/// The reader is left at an unspecified position.
+pub(crate) fn preflight_zip<R: Read + Seek>(
+    file: &mut R,
     limits: &ArchiveLimits,
     token: Option<&CancellationToken>,
 ) -> Result<(), ArchiveError> {
-    let length = file.metadata()?.len();
+    let length = file.seek(SeekFrom::End(0))?;
     let suffix_len = length.min(65_557) as usize;
     file.seek(SeekFrom::End(-(suffix_len as i64)))?;
     let mut suffix = vec![0; suffix_len];

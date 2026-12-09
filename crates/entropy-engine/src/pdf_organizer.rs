@@ -17,6 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use lopdf::{Document, Object, ObjectId};
@@ -861,16 +862,18 @@ impl OrganizerDocument {
         let parent = dest.parent().unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent)?;
 
-        let tmp = tempfile::NamedTempFile::new_in(parent)?;
-        let tmp_path = tmp.path().to_path_buf();
-        doc.save(&tmp_path)
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        let mut writer = BufWriter::new(tmp.as_file_mut());
+        doc.save_to(&mut writer)
+            .and_then(|()| writer.flush())
             .map_err(|e| OrganizerError::MalformedPdf {
                 path: dest.to_path_buf(),
                 detail: format!("failed to save staged PDF: {e}"),
             })?;
+        drop(writer);
 
         // 1. Validate the staged file BEFORE publication
-        self.validate_export(&tmp_path, expected_pages)?;
+        self.validate_export(tmp.path(), expected_pages)?;
 
         // 2. Atomically publish with no-clobber
         tmp.persist_noclobber(dest)
