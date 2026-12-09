@@ -118,6 +118,18 @@ impl Backend for MediaBackend {
                     continue;
                 }
             };
+            if input_probe.uses_reference_demuxer() {
+                errors.push(
+                    EngineError::ValidationFailed {
+                        message: format!(
+                            "{} is a playlist or reference list, not a media file",
+                            input_path.display()
+                        ),
+                    }
+                    .into(),
+                );
+                continue;
+            }
 
             // Re-encoding lossy audio that is already at a typical bitrate only
             // stacks generation loss for a few percent; keep the original.

@@ -32,4 +32,4 @@ pub use frames::{DEFAULT_EXTRACTED_FRAMES, MAX_EXTRACTED_BYTES, MAX_EXTRACTED_FR
 pub use probe::{FfprobeOutput, FormatInfo, StreamDisposition, StreamInfo, parse_probe_json};
 pub use validation::{ValidationExpectation, validate_probe};
 
-const LOCAL_MEDIA_PROTOCOLS: &str = "file,pipe,fd,concat,crypto,data";
+const LOCAL_MEDIA_PROTOCOLS: &str = "file,pipe,fd";

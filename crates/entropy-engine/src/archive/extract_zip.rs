@@ -23,6 +23,11 @@ impl ArchiveBackend {
     ) -> Result<(ArchiveInspection, u64), ArchiveError> {
         preflight_zip(file, &self.limits, token)?;
         let mut archive = ZipArchive::new(BufReader::new(file))?;
+        if archive.len() as u64 > self.limits.max_files {
+            return Err(ArchiveError::QuotaExceeded(
+                "ZIP directory exceeds bounds".into(),
+            ));
+        }
         if archive.has_duplicate_names() {
             return Err(ArchiveError::Security("ZIP duplicate names".into()));
         }
@@ -147,6 +152,14 @@ fn preflight_zip(
                     == suffix.len()
         })
         .ok_or_else(|| ArchiveError::Validation("ZIP end directory missing".into()))?;
+    // ZipArchive scans backwards with a looser rule and prefers a later
+    // signature, so an end record hidden in the comment would make it index a
+    // directory this preflight never bounded. Accept exactly one end record.
+    if suffix[index + 4..].windows(4).any(|w| w == b"PK\x05\x06") {
+        return Err(ArchiveError::Security(
+            "ZIP comment contains an end-of-directory record".into(),
+        ));
+    }
     let end = length - suffix_len as u64 + index as u64;
     let eocd = &suffix[index..];
     let u16_at = |i| u16::from_le_bytes([eocd[i], eocd[i + 1]]);

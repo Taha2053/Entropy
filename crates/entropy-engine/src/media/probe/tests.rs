@@ -31,3 +31,17 @@ fn test_parse_probe_json() {
     assert_eq!(probe.duration_seconds(), Some(10.5));
     assert_eq!(probe.container_format(), Some("mov,mp4,m4a,3gp,3g2,mj2"));
 }
+
+#[test]
+fn reference_demuxers_are_flagged() {
+    let probe = |name: &str| {
+        parse_probe_json(
+            format!(r#"{{"streams":[],"format":{{"format_name":"{name}"}}}}"#).as_bytes(),
+        )
+        .unwrap()
+    };
+    assert!(probe("concat").uses_reference_demuxer());
+    assert!(probe("hls").uses_reference_demuxer());
+    assert!(!probe("mov,mp4,m4a,3gp,3g2,mj2").uses_reference_demuxer());
+    assert!(!probe("matroska,webm").uses_reference_demuxer());
+}

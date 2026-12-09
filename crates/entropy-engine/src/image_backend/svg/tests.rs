@@ -69,3 +69,39 @@ async fn test_convert_svg_input_to_raster_formats() {
         assert_eq!(reader.format(), Some(expected_fmt));
     }
 }
+
+fn gzip(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[test]
+fn svgz_within_limit_renders() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("small.svg");
+    fs::write(
+        &path,
+        gzip(br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"/>"#),
+    )
+    .unwrap();
+    let image = super::load_svg_image(&path).expect("small svgz loads");
+    assert_eq!((image.width(), image.height()), (4, 3));
+}
+
+#[test]
+fn svgz_expanding_past_limit_is_rejected() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("bomb.svg");
+    let mut text = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1">"#.to_vec();
+    text.resize(text.len() + (super::MAX_SVG_TEXT_BYTES as usize) + 1, b' ');
+    text.extend_from_slice(b"</svg>");
+    fs::write(&path, gzip(&text)).unwrap();
+    drop(text);
+    let error = super::load_svg_image(&path).expect_err("bomb rejected");
+    assert!(
+        matches!(error, entropy_core::jobs::JobError::ValidationFailed { .. }),
+        "{error:?}"
+    );
+}

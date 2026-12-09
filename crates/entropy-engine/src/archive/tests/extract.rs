@@ -564,3 +564,43 @@ async fn extraction_never_replaces_existing_empty_directory() {
     );
     assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
 }
+
+#[tokio::test]
+async fn zip_with_end_record_hidden_in_comment_is_rejected() {
+    let temp = tempdir().unwrap();
+    let zip_path = temp.path().join("stray_eocd.zip");
+    let mut bytes = {
+        let mut zip = ZipWriter::new(io::Cursor::new(Vec::new()));
+        zip.start_file("a.txt", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"a").unwrap();
+        zip.finish().unwrap().into_inner()
+    };
+    // Stray end record claiming a huge directory, plus one pad byte so only the
+    // zip crate's looser scan (not an exact-EOF match) would pick it.
+    let mut stray = b"PK\x05\x06".to_vec();
+    stray.extend_from_slice(&[0, 0, 0, 0]);
+    stray.extend_from_slice(&0xfff0u16.to_le_bytes());
+    stray.extend_from_slice(&0xfff0u16.to_le_bytes());
+    stray.extend_from_slice(&[0; 10]);
+    stray.push(0);
+    let comment_len = bytes.len() - 2;
+    bytes[comment_len..].copy_from_slice(&(stray.len() as u16).to_le_bytes());
+    bytes.extend_from_slice(&stray);
+    fs::write(&zip_path, bytes).unwrap();
+
+    let dest = temp.path().join("out");
+    let (ctx, _) = test_context();
+    let req = JobRequest {
+        id: JobId::new(),
+        operation: OperationId::ExtractArchive,
+        inputs: vec![zip_path],
+        output: sample_spec(&dest),
+        options: OperationOptions::ExtractArchive(ExtractArchiveOptions {
+            destination: dest.clone(),
+        }),
+    };
+    let res = ArchiveBackend::new().execute(req, ctx).await;
+    assert_eq!(res.status, JobStatus::Failed);
+    assert!(!dest.exists());
+}

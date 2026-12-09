@@ -26,6 +26,27 @@ pub(super) fn is_svg_file(path: &Path) -> bool {
     false
 }
 
+/// Largest decompressed SVGZ document accepted.
+const MAX_SVG_TEXT_BYTES: u64 = 64 * 1024 * 1024;
+
+fn gunzip_svg_text(compressed: &[u8]) -> Result<String, JobError> {
+    let mut text = Vec::new();
+    flate2::read::GzDecoder::new(compressed)
+        .take(MAX_SVG_TEXT_BYTES + 1)
+        .read_to_end(&mut text)
+        .map_err(|error| JobError::EngineFailed {
+            message: format!("SVG decompress: {error}"),
+        })?;
+    if text.len() as u64 > MAX_SVG_TEXT_BYTES {
+        return Err(JobError::ValidationFailed {
+            message: "compressed SVG expands beyond the size limit".into(),
+        });
+    }
+    String::from_utf8(text).map_err(|error| JobError::EngineFailed {
+        message: format!("SVG parse: {error}"),
+    })
+}
+
 pub(super) fn load_svg_image(path: &Path) -> Result<DynamicImage, JobError> {
     let bytes = fs::read(path).map_err(|error| JobError::EngineFailed {
         message: error.to_string(),
@@ -45,10 +66,17 @@ pub(super) fn load_svg_image(path: &Path) -> Result<DynamicImage, JobError> {
         }
         default_data(mime, data, options)
     });
-    let tree =
-        resvg::usvg::Tree::from_data(&bytes, &options).map_err(|error| JobError::EngineFailed {
-            message: format!("SVG parse: {error}"),
-        })?;
+    let tree = if bytes.starts_with(&[0x1f, 0x8b]) {
+        // usvg would gunzip without any output bound; decompress here under
+        // a cap and parse the text directly so it is never gunzipped twice.
+        let text = gunzip_svg_text(&bytes)?;
+        resvg::usvg::Tree::from_str(&text, &options)
+    } else {
+        resvg::usvg::Tree::from_data(&bytes, &options)
+    }
+    .map_err(|error| JobError::EngineFailed {
+        message: format!("SVG parse: {error}"),
+    })?;
     let size = tree.size().to_int_size();
     checked_image_bytes(size.width(), size.height(), 4)?;
     let mut pixmap =

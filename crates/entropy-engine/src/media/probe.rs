@@ -125,6 +125,20 @@ impl FfprobeOutput {
     pub fn container_format(&self) -> Option<&str> {
         self.format.as_ref().and_then(|f| f.format_name.as_deref())
     }
+
+    /// True when FFmpeg chose a demuxer that opens other files or URLs named
+    /// inside the input (concat lists, HLS/DASH playlists, IMF, SDP). Such an
+    /// input is not a single media file; converting it would read whatever it
+    /// references.
+    pub fn uses_reference_demuxer(&self) -> bool {
+        const REFERENCE_DEMUXERS: [&str; 6] =
+            ["concat", "hls", "dash", "imf", "sdp", "webm_dash_manifest"];
+        self.container_format().is_some_and(|names| {
+            names
+                .split(',')
+                .any(|name| REFERENCE_DEMUXERS.contains(&name.trim()))
+        })
+    }
 }
 
 /// Parse raw probe output bytes into typed [`FfprobeOutput`].
