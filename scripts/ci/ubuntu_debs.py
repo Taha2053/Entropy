@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import re
 import subprocess
@@ -136,23 +137,50 @@ def fetch(urls: list[str], target: Path, expected: str) -> None:
     raise LockError(f"{urls[0]}: {last}")
 
 
+def from_release_mirror(filename: str, target: Path, expected: str) -> bool:
+    """Copy a verified .deb from $ENTROPY_ENGINE_MIRROR (the `engine-mirror` release download).
+
+    Ubuntu's snapshot service is intermittently unavailable and the main archive drops superseded
+    versions, so the release mirror is the durable source. Only a regular, non-symlink file whose
+    SHA-256 equals the lock is used.
+    """
+    root = os.environ.get("ENTROPY_ENGINE_MIRROR")
+    if not root:
+        return False
+    candidate = Path(root) / Path(filename).name
+    if candidate.is_symlink() or not candidate.is_file() or file_sha256(candidate) != expected:
+        return False
+    partial = target.with_name(target.name + f".part{os.getpid()}")
+    shutil.copyfile(candidate, partial)
+    if file_sha256(partial) != expected:
+        partial.unlink()
+        return False
+    os.replace(partial, target)
+    return True
+
+
 def download(lock: dict, archives: Path, workers: int) -> None:
     archives.mkdir(parents=True, exist_ok=True)
     base = f"{lock['mirror'].rstrip('/')}/{lock['snapshot']}/"
     jobs = []
+    mirrored = 0
     for name, entry in sorted(lock["packages"].items()):
         target = archives / archive_name(name, entry)
         if target.is_file() and file_sha256(target) == entry["sha256"]:
             continue
         target.unlink(missing_ok=True)
         filename = entry["filename"]
+        if from_release_mirror(filename, target, entry["sha256"]):
+            mirrored += 1
+            continue
         urls = [base + filename] + [mirror + filename for mirror in FALLBACK_MIRRORS]
         jobs.append((urls, target, entry["sha256"]))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for future in [pool.submit(fetch, *job) for job in jobs]:
             future.result()
     print(f"{len(lock['packages'])} locked packages in {archives} "
-          f"({len(jobs)} downloaded, {len(lock['packages']) - len(jobs)} cached), SHA-256 verified")
+          f"({mirrored} from the release mirror, {len(jobs)} downloaded, "
+          f"{len(lock['packages']) - len(jobs) - mirrored} cached), SHA-256 verified")
 
 
 def installed_versions() -> dict[str, str]:
