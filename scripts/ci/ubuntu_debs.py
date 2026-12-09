@@ -101,18 +101,22 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-ATTEMPTS = 10
+ATTEMPTS = 15
 RETRY_DELAY = 2.0
+# Mirrors tried after the snapshot service when it fails. They serve the same pool paths; the
+# locked SHA-256 decides acceptance, so a mirror can only supply the exact locked bytes.
+FALLBACK_MIRRORS = ("https://archive.ubuntu.com/ubuntu/", "https://security.ubuntu.com/ubuntu/")
 
 
-def fetch(url: str, target: Path, expected: str) -> None:
-    """Download url to target, retrying transfers that fail or arrive truncated/corrupted.
+def fetch(urls: list[str], target: Path, expected: str) -> None:
+    """Download to target, rotating through urls and retrying failed or truncated transfers.
 
     http.client does not report a connection that closes early on a sized read, so the SHA-256 is
     the integrity check; a file that never matches is refused after the last attempt.
     """
     last: Exception | None = None
     for attempt in range(ATTEMPTS):
+        url = urls[attempt % len(urls)]
         partial = target.with_name(target.name + f".part{os.getpid()}")
         try:
             request = urllib.request.Request(url, headers={"User-Agent": "entropy-ci/1"})
@@ -127,8 +131,9 @@ def fetch(url: str, target: Path, expected: str) -> None:
         except Exception as error:
             last = error
             partial.unlink(missing_ok=True)
-            time.sleep(min(RETRY_DELAY * 2 ** attempt, 60))
-    raise LockError(f"{url}: {last}")
+            if attempt % len(urls) == len(urls) - 1:
+                time.sleep(min(RETRY_DELAY * 2 ** (attempt // len(urls)), 60))
+    raise LockError(f"{urls[0]}: {last}")
 
 
 def download(lock: dict, archives: Path, workers: int) -> None:
@@ -140,7 +145,9 @@ def download(lock: dict, archives: Path, workers: int) -> None:
         if target.is_file() and file_sha256(target) == entry["sha256"]:
             continue
         target.unlink(missing_ok=True)
-        jobs.append((base + entry["filename"], target, entry["sha256"]))
+        filename = entry["filename"]
+        urls = [base + filename] + [mirror + filename for mirror in FALLBACK_MIRRORS]
+        jobs.append((urls, target, entry["sha256"]))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for future in [pool.submit(fetch, *job) for job in jobs]:
             future.result()
