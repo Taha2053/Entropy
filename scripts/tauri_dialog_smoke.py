@@ -3,7 +3,6 @@
 from collections import deque
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -28,7 +27,13 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
         return hashlib.sha256(path.read_bytes()).digest()
 
     def control(label, editable=False, roles=None):
-        queue = deque([Atspi.get_desktop(0)])
+        # Search only Entropy's accessible tree: Dolphin has controls with the same names
+        # (its toolbar "Split" button toggles split view).
+        desktop = Atspi.get_desktop(0)
+        queue = deque(
+            app for index in range(desktop.get_child_count())
+            if (app := desktop.get_child_at_index(index)) is not None and app.get_process_id() == app_pid
+        )
         visited = 0
         while queue and visited < 1024:
             node = queue.popleft()
@@ -99,24 +104,6 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
             raise
         return dialog
 
-    def open_tool(index, count=6):
-        xdo("windowactivate", "--sync", source_window)
-        xdo("key", "Escape")
-        xdo("key", "ctrl+a")
-        xdo("mousemove", "400", "300")
-        xdo("keydown", "Control_L")
-        shown = wait_for(lambda: xdo("search", "--onlyvisible", "--name", "^Entropy Wheel$"), "PNG tools wheel", 5).splitlines()
-        assert shown == [wheel], "dialog trigger recreated the wheel"
-        geometry = dict(line.split("=", 1) for line in xdo("getwindowgeometry", "--shell", wheel).splitlines() if "=" in line)
-        center_x = int(geometry["X"]) + int(geometry["WIDTH"]) // 2
-        center_y = int(geometry["Y"]) + 62 + int(geometry["WIDTH"]) // 2
-        # Single and batch PNG selections both expose all six implemented tools.
-        angle = (index + 0.5) * math.tau / count
-        xdo("mousemove", str(center_x + round(80 * math.sin(angle))), str(center_y - round(80 * math.cos(angle))))
-        time.sleep(0.08)
-        xdo("keyup", "Control_L")
-        return await_dialog()
-
     def open_wedge(label):
         """Open a Ctrl-wheel tool by its accessible wedge name for the focused selection."""
         from wheel_accessibility_smoke import action_points
@@ -153,7 +140,7 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
     Image.new("RGB", (64, 64), "#3157D5").save(source, exif=exif)
     original = digest(source)
     navigate(metadata_dir)
-    dialog = open_tool(5)
+    dialog = open_wedge("Edit Metadata")
     assert text("Description") == "Original description"
     assert text("Author") == "Original author"
     fill("Description", "Must be discarded")
@@ -161,7 +148,7 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
     closed(dialog)
     assert set(metadata_dir.iterdir()) == {source}
     assert digest(source) == original
-    dialog = open_tool(5)
+    dialog = open_wedge("Edit Metadata")
     assert text("Description") == "Original description"
     fill("Description", "Local edited description")
     activate("Save")
@@ -179,7 +166,7 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
     clearing_source.write_bytes(edited.read_bytes())
     before_clear = digest(clearing_source)
     navigate(clearing_dir)
-    dialog = open_tool(5)
+    dialog = open_wedge("Edit Metadata")
     assert text("Author") == "Original author"
     fill("Author", "")
     activate("Save")
@@ -199,16 +186,16 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
         Image.new("RGB", (64, 64), "#3157D5").save(path)
         sources[path] = digest(path)
     navigate(resize_dir)
-    dialog = open_tool(1)
+    dialog = open_wedge("Resize")
     fill("Width (0 = auto)", "32")
     fill("Height (0 = auto)", "32")
     activate("Cancel")
     closed(dialog)
     assert set(resize_dir.iterdir()) == set(sources)
-    dialog = open_tool(1)
+    dialog = open_wedge("Resize")
     fill("Width (0 = auto)", "32")
     fill("Height (0 = auto)", "32")
-    activate("Run")
+    activate("Resize")
     closed(dialog)
     outputs = wait_for(lambda: paths if len(paths := set(resize_dir.glob("*.png")) - set(sources)) == 2 else None, "batch resize outputs", 20)
     for path in outputs:
@@ -223,7 +210,7 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
     # Create/Extract Archive, Convert wedges) intentionally have no dialog;
     # Convert/Compress/Media-preset/Extract-Pages/Find-Duplicates forms have no
     # wheel entry point and are not exercised here.
-    engines = Path("/opt/entropy/usr/engines")
+    engines = Path(environment["ENTROPY_INSTALL_ROOT"]) / "engines"
     video_encode_timeout = 90
 
     def tool(name, *arguments):
@@ -312,9 +299,12 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
     def choose(label, presses):
         node = wait_for(lambda: control(label, roles=("combo box",)), f"{label} selector", 8)
         assert node.get_component_iface().grab_focus(), label
-        for _ in range(presses):
+        # The listbox opens on the current choice, moves with Down and commits with Return.
+        for _ in range(presses + 1):
             xdo("key", "Down")
             time.sleep(0.05)
+        xdo("key", "Return")
+        time.sleep(0.05)
 
     def switch(label):
         node = wait_for(lambda: control(label, roles=("check box", "toggle button", "switch")), f"{label} switch", 8)
@@ -337,10 +327,10 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
     fill("Y", "8")
     fill("Width", "0")
     fill("Height", "24")
-    activate("Run")
+    activate("Crop")
     stays_open(dialog, crop_dir, crop_sources)
     fill("Width", "32")
-    activate("Run")
+    activate("Crop")
     closed(dialog)
     for output in produced(crop_dir, crop_sources, 2, "batch crop outputs"):
         with Image.open(output) as image, Image.open(crop_dir / output.name.replace("_cropped", "")) as original_image:
@@ -358,7 +348,7 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
     dialog = open_wedge("Resize")
     switch("Preserve aspect ratio")
     fill("Width (0 = auto)", "32")
-    activate("Run")
+    activate("Resize")
     closed(dialog)
     for output in produced(aspect_dir, aspect_sources, 2, "aspect resize outputs"):
         with Image.open(output) as image:
@@ -374,7 +364,7 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
     rotate_dir, rotate_sources = workspace("rotate-inputs", rotate_inputs)
     dialog = open_wedge("Rotate")
     choose("Angle", 2)
-    activate("Run")
+    activate("Rotate")
     closed(dialog)
     for output in produced(rotate_dir, rotate_sources, 2, "batch rotate outputs"):
         with Image.open(output) as image, Image.open(rotate_dir / output.name.replace("_rotated", "")) as original_image:
@@ -396,7 +386,7 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
     assert_untouched(pdf_dir, pdf_sources)
     dialog = open_wedge("Rotate Pages")
     choose("Angle", 1)
-    activate("Run")
+    activate("Rotate")
     closed(dialog)
     (rotated,) = produced(pdf_dir, pdf_sources, 1, "PDF rotate output")
     assert pdf_structure(rotated) == (3, [180, 180, 180], [1, 2, 3]), pdf_structure(rotated)
@@ -411,10 +401,10 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
     assert_untouched(split_dir, split_sources)
     dialog = open_wedge("Split")
     fill("Pages", "")
-    activate("Run")
+    activate("Split")
     stays_open(dialog, split_dir, split_sources)
     fill("Pages", "1-2, 3")
-    activate("Run")
+    activate("Split")
     closed(dialog)
     parts = produced(split_dir, split_sources, 2, "PDF split outputs")
     structures = sorted(pdf_structure(part) for part in parts)
@@ -441,19 +431,19 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
         shutil.copy2(audio_fixture, directory / "tone.mp3")
     trim_dir, trim_sources = workspace("audio-trim-inputs", audio_inputs)
     dialog = open_wedge("Trim")
-    fill("Start (seconds)", "1")
-    fill("End (seconds)", "3")
+    fill("Start", "1")
+    fill("End", "3")
     activate("Cancel")
     closed(dialog)
     assert_untouched(trim_dir, trim_sources)
     dialog = open_wedge("Trim")
-    fill("Start (seconds)", "3")
-    fill("End (seconds)", "2")
-    activate("Run")
+    fill("Start", "3")
+    fill("End", "2")
+    activate("Trim")
     stays_open(dialog, trim_dir, trim_sources)
-    fill("Start (seconds)", "1")
-    fill("End (seconds)", "3")
-    activate("Run")
+    fill("Start", "1")
+    fill("End", "3")
+    activate("Trim")
     closed(dialog)
     (trimmed,) = produced(trim_dir, trim_sources, 1, "audio trim output")
     trimmed_info = probe(trimmed)
@@ -464,16 +454,16 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
 
     bitrate_dir, bitrate_sources = workspace("audio-bitrate-inputs", audio_inputs)
     dialog = open_wedge("Bitrate")
-    fill("Bitrate (kbps)", "32")
+    fill("Bitrate", "32")
     activate("Cancel")
     closed(dialog)
     assert_untouched(bitrate_dir, bitrate_sources)
     dialog = open_wedge("Bitrate")
-    fill("Bitrate (kbps)", "0")
-    activate("Run")
+    fill("Bitrate", "0")
+    activate("Change Bitrate")
     stays_open(dialog, bitrate_dir, bitrate_sources)
-    fill("Bitrate (kbps)", "64")
-    activate("Run")
+    fill("Bitrate", "64")
+    activate("Change Bitrate")
     closed(dialog)
     (reencoded,) = produced(bitrate_dir, bitrate_sources, 1, "audio bitrate output")
     reencoded_info = probe(reencoded)
@@ -492,10 +482,10 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
     closed(dialog)
     assert_untouched(frames_dir, frames_sources)
     dialog = open_wedge("Extract Frames")
-    fill("Interval (ms)", "1000")
+    fill("Interval", "1000")
     fill("Maximum (0 = all)", "2")
     choose("Format", 1)
-    activate("Run")
+    activate("Extract Frames")
     closed(dialog)
     frames = produced(frames_dir, frames_sources, 2, "video frame outputs")
     for frame in frames:
@@ -508,9 +498,9 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
     # Video Trim uses the video re-mux path rather than the audio-only one.
     vtrim_dir, vtrim_sources = workspace("video-trim-inputs", video_inputs)
     dialog = open_wedge("Trim")
-    fill("Start (seconds)", "1")
-    fill("End (seconds)", "3")
-    activate("Run")
+    fill("Start", "1")
+    fill("End", "3")
+    activate("Trim")
     closed(dialog)
     (vtrimmed,) = produced(vtrim_dir, vtrim_sources, 1, "video trim output")
     vtrim_info = probe(vtrimmed)
@@ -542,7 +532,9 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
         for _ in range(policy_presses):
             xdo("key", "Down")
             time.sleep(0.05)
-        activate("Run")
+        xdo("key", "Return")  # Home opens the listbox on the first option; Return commits.
+        time.sleep(0.05)
+        activate("Resize")
         closed(dialog)
         return directory, sources, sentinels
 
@@ -593,7 +585,7 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
     closed(dialog)
     assert_untouched(inspect_dir, inspect_sources)
     dialog = open_wedge("Inspect")
-    activate("Run")
+    activate("Inspect")
     closed(dialog)
     (report_path,) = produced(inspect_dir, inspect_sources, 1, "archive inspection report")
     report = json.loads(report_path.read_text())

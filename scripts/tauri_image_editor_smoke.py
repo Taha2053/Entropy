@@ -2,7 +2,6 @@
 """Nonvisual native editor interaction, verified with independently decoded outputs."""
 from collections import deque
 import hashlib
-import math
 from pathlib import Path
 import time
 
@@ -57,7 +56,7 @@ def check_image_editor(xdo, wait_for, environment, source_window, wheel, app_pid
         windows = [identifier for identifier in windows if identifier != wheel]
         return windows[0] if len(windows) == 1 else None
 
-    def open_editor(directory, index):
+    def open_editor(directory, label):
         xdo("windowactivate", "--sync", source_window)
         xdo("key", "ctrl+l")
         xdo("type", "--clearmodifiers", "--delay", "0", str(directory))
@@ -70,11 +69,8 @@ def check_image_editor(xdo, wait_for, environment, source_window, wheel, app_pid
         xdo("keydown", "Control_L")
         shown = wait_for(lambda: xdo("search", "--onlyvisible", "--name", "^Entropy Wheel$"), "image tools wheel", 5)
         assert shown.splitlines() == [wheel]
-        geometry = dict(line.split("=", 1) for line in xdo("getwindowgeometry", "--shell", wheel).splitlines() if "=" in line)
-        cx = int(geometry["X"]) + int(geometry["WIDTH"]) // 2
-        cy = int(geometry["Y"]) + 62 + int(geometry["WIDTH"]) // 2
-        angle = (index + 0.5) * math.tau / 6
-        xdo("mousemove", str(cx + round(80 * math.sin(angle))), str(cy - round(80 * math.cos(angle))))
+        from wheel_accessibility_smoke import action_points
+        xdo("mousemove", *wait_for(lambda: action_points().get(label), f"accessible {label} wedge", 5))
         time.sleep(0.08)
         xdo("keyup", "Control_L")
         editor = wait_for(visible_editor, "ready native image editor", 15)
@@ -98,15 +94,15 @@ def check_image_editor(xdo, wait_for, environment, source_window, wheel, app_pid
     exif[274] = 6
     Image.new("RGB", (48, 96), "#3157d5").save(resize_source, exif=exif)
     original = hashlib.sha256(resize_source.read_bytes()).digest()
-    open_editor(resize_dir, 1)
+    open_editor(resize_dir, "Resize")
     assert (text("Width"), text("Height")) == ("96", "48"), "EXIF orientation not reflected in dimensions"
     xdo("key", "Escape")
     closed()
     assert list(resize_dir.iterdir()) == [resize_source]
-    open_editor(resize_dir, 1)
+    open_editor(resize_dir, "Resize")
     fill("Width", 48)
     wait_for(lambda: text("Height") == "24", "locked resize ratio", 5)
-    activate("Apply")
+    activate("Resize")
     closed()
     assert output(resize_dir, resize_source).size == (48, 24)
     assert hashlib.sha256(resize_source.read_bytes()).digest() == original
@@ -118,7 +114,7 @@ def check_image_editor(xdo, wait_for, environment, source_window, wheel, app_pid
     crop_source = crop_dir / "source.png"
     pixels.save(crop_source)
     original = hashlib.sha256(crop_source.read_bytes()).digest()
-    open_editor(crop_dir, 2)
+    open_editor(crop_dir, "Crop")
     canvas = wait_for(lambda: control("Image preview", ("image",)), "preview canvas", 5)
     bounds = canvas.get_component_iface().get_extents(Atspi.CoordType.SCREEN)
     print("Crop input geometry:", bounds.x, bounds.y, bounds.width, bounds.height, flush=True)
@@ -142,7 +138,7 @@ def check_image_editor(xdo, wait_for, environment, source_window, wheel, app_pid
     fill("Height", 32)
     fill("X", 16)
     fill("Y", 8)
-    activate("Apply")
+    activate("Crop")
     closed()
     cropped = output(crop_dir, crop_source)
     assert cropped.size == (64, 32)
@@ -154,12 +150,12 @@ def check_image_editor(xdo, wait_for, environment, source_window, wheel, app_pid
     rotate_source = rotate_dir / "source.png"
     pixels.save(rotate_source)
     original = hashlib.sha256(rotate_source.read_bytes()).digest()
-    open_editor(rotate_dir, 3)
+    open_editor(rotate_dir, "Rotate")
     activate("Rotate left")  # Default clockwise turn returns to zero.
-    wait_for(lambda: not button("Apply").get_state_set().contains(Atspi.StateType.ENABLED), "no-op rotation disabled", 5)
+    wait_for(lambda: not button("Rotate").get_state_set().contains(Atspi.StateType.ENABLED), "no-op rotation disabled", 5)
     activate("Rotate right")
     activate("Rotate right")
-    activate("Apply")
+    activate("Rotate")
     closed()
     rotated = output(rotate_dir, rotate_source)
     assert rotated.size == pixels.size

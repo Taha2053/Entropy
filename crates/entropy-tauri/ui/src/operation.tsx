@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { installChromeGuards } from "@/lib/platform";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { Crop, FileText, Maximize2, Pencil, RotateCw } from "lucide-react";
+import { Crop, FileText, Film, Gauge, Maximize2, Minimize2, Pencil, RotateCw, Scissors } from "lucide-react";
 import { Button, PageScroll, SettingsGroup, SettingsRow, TitleBar, WindowFrame } from "@/components/ui";
 import { ChoiceField, OperationFields, initialDraft, validateOperation, type Draft } from "./operation-form";
 import { useAppearance } from "./hooks/useTheme";
@@ -45,8 +45,11 @@ function OperationDialog({ payload, settings }: { payload: OperationPayload; set
   const { options, errors } = validateOperation(payload.form, draft);
   const form = payload.form.form;
   const ToolIcon = form === "resize" ? Maximize2 : form === "crop" ? Crop
-    : form === "rotate" ? RotateCw : form === "rename" ? Pencil : FileText;
-  const action = form === "rename" ? "Rename" : form === "resize" || form === "crop" || form === "rotate" ? "Apply" : "Run";
+    : form === "rotate" ? RotateCw : form === "rename" ? Pencil : form === "trim" ? Scissors
+    : form === "extract_frames" ? Film : form === "change_bitrate" ? Gauge
+    : form === "compress" || form === "compress_media" ? Minimize2 : FileText;
+  // The primary button names the action itself (Resize, Trim, Extract Frames), as native dialogs do.
+  const action = payload.label;
 
   // The themed form is committed; hidden WebViews may suspend RAF callbacks.
   useEffect(() => {

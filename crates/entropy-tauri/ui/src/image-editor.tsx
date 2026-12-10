@@ -462,7 +462,7 @@ function Editor({ payload, bitmap, previewError }: EditorProps) {
         <div className="tool-actions">
           <Button onClick={cancel} disabled={busy}>Cancel</Button>
           <Button variant="primary" type="submit" disabled={!edit || !bitmap || Boolean(invalidEdit) || busy}>
-            {mode === "crop" ? "Apply crop" : "Apply"}
+            {mode === "crop" ? "Crop" : mode === "resize" ? "Resize" : "Rotate"}
           </Button>
         </div>
       </footer>

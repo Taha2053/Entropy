@@ -17,6 +17,7 @@ Not exercised: M4A (pre-existing detection bug, infer reports audio/m4a which mi
 drops, so no wedge is offered) and images the editor rejects by design (BMP is probed to
 confirm the wedge is absent).
 """
+import os
 from collections import deque
 import hashlib
 import json
@@ -31,7 +32,7 @@ gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, GLib
 from PIL import Image, TiffImagePlugin
 
-ENGINES = Path("/opt/entropy/usr/engines")
+ENGINES = Path(os.environ.get("ENTROPY_INSTALL_ROOT", "/opt/entropy-tauri")) / "engines"
 EXIF_DESCRIPTION, EXIF_SOFTWARE, EXIF_ARTIST, EXIF_COPYRIGHT = 270, 305, 315, 33432
 EXIF_IFD, EXIF_DATE_ORIGINAL = 0x8769, 36867
 ENTRY_ROLES = ("entry", "text", "spin button")

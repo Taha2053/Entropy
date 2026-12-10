@@ -45,8 +45,16 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="entropy-private-display-") as temporary:
         environment = os.environ.copy()
-        for key in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "SESSION_MANAGER"):
-            environment.pop(key, None)
+        # Host session hints (a Wayland/Hyprland login, input-method modules, toolkit backends)
+        # would make the app and Dolphin treat the private X server as a Wayland session.
+        for key in list(environment):
+            if key.startswith(("HYPRLAND_", "SWAYSOCK", "NIRI_", "QT_", "CLUTTER_", "SDL_")) or key in (
+                "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "SESSION_MANAGER",
+                "XDG_SESSION_TYPE", "XDG_SESSION_DESKTOP", "XDG_CURRENT_DESKTOP", "DESKTOP_SESSION",
+                "XDG_BACKEND", "XMODIFIERS", "GTK_IM_MODULE", "MOZ_ENABLE_WAYLAND", "XDG_CONFIG_DIRS",
+            ):
+                environment.pop(key)
+        environment.update(XDG_SESSION_TYPE="x11", XDG_CURRENT_DESKTOP="KDE", QT_QPA_PLATFORM="xcb")
         for key, directory in (
             ("XDG_RUNTIME_DIR", "runtime"),
             ("XDG_CONFIG_HOME", "config"),

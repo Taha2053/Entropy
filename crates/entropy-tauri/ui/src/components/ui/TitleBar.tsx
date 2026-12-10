@@ -70,7 +70,7 @@ export function TitleBar({ left, title, icon, actions, maximizable = true, minim
     {left != null && <div className="ctl-titlebar-left" data-tauri-drag-region>{left}</div>}
     <div className="ctl-titlebar-title" data-tauri-drag-region>
       {icon && <span className="ctl-icon" data-tauri-drag-region aria-hidden="true">{icon}</span>}
-      {title != null && <span className="ctl-ellipsis" data-tauri-drag-region>{title}</span>}
+      {title != null && <h1 className="ctl-ellipsis" data-tauri-drag-region>{title}</h1>}
     </div>
     {actions && <div className="ctl-titlebar-actions" data-no-drag>{actions}</div>}
     <div className="ctl-titlebar-buttons" data-no-drag>
