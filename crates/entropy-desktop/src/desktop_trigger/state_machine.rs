@@ -225,6 +225,11 @@ pub enum TriggerCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
     Idle,
+    /// A modifier is still down after it was used for something else: a Ctrl/Shift-click
+    /// selection, a modifier drag, a cancel key, a second modifier or an interrupted hold.
+    /// No hold arms again until every modifier is released, so selecting files with
+    /// Ctrl or Shift never pops the wheel.
+    Suppressed,
     Armed {
         initial_pointer: Point,
         armed_category: WheelCategory,
@@ -306,6 +311,16 @@ impl HoldStateMachine {
     pub fn poll(&mut self, input: PollInput, now: Duration) -> Option<TriggerCommand> {
         match &self.state {
             State::Idle => {
+                // A modifier combined with a pointer button, cancel key or second modifier is
+                // a selection or a shortcut, not a hold: ignore it until all modifiers are up.
+                if input.modifiers.count() > 0
+                    && (input.buttons_and_keys.has_cancel_or_button()
+                        || input.modifiers.count() > 1)
+                {
+                    self.state = State::Suppressed;
+                    return None;
+                }
+
                 // Rule: Arm only when active file manager, exactly one mapped+enabled bare modifier,
                 // no button/cancel key.
                 if !input.is_file_manager_active {
@@ -332,6 +347,12 @@ impl HoldStateMachine {
                 }
                 None
             }
+            State::Suppressed => {
+                if input.modifiers.count() == 0 {
+                    self.state = State::Idle;
+                }
+                None
+            }
             State::Armed {
                 initial_pointer,
                 armed_category,
@@ -352,24 +373,17 @@ impl HoldStateMachine {
                     } else {
                         CancelReason::CancelKeyPressed
                     };
-                    self.state = State::Idle;
-                    return Some(TriggerCommand::Dismiss { reason });
+                    return self.interrupt(reason);
                 }
 
                 // Active-window loss cancels.
                 if !input.is_file_manager_active {
-                    self.state = State::Idle;
-                    return Some(TriggerCommand::Dismiss {
-                        reason: CancelReason::ActiveWindowLost,
-                    });
+                    return self.interrupt(CancelReason::ActiveWindowLost);
                 }
 
                 // Modifier check.
                 if input.modifiers.count() > 1 {
-                    self.state = State::Idle;
-                    return Some(TriggerCommand::Dismiss {
-                        reason: CancelReason::ModifierChanged,
-                    });
+                    return self.interrupt(CancelReason::ModifierChanged);
                 }
                 match input
                     .modifiers
@@ -384,10 +398,7 @@ impl HoldStateMachine {
                     }
                     Some(cat) => {
                         if cat != armed_category || !self.policy.is_enabled(cat) {
-                            self.state = State::Idle;
-                            return Some(TriggerCommand::Dismiss {
-                                reason: CancelReason::ModifierChanged,
-                            });
+                            return self.interrupt(CancelReason::ModifierChanged);
                         }
                     }
                 }
@@ -423,24 +434,17 @@ impl HoldStateMachine {
                     } else {
                         CancelReason::CancelKeyPressed
                     };
-                    self.state = State::Idle;
-                    return Some(TriggerCommand::Dismiss { reason });
+                    return self.interrupt(reason);
                 }
 
                 // Active window loss cancels.
                 if !input.is_file_manager_active {
-                    self.state = State::Idle;
-                    return Some(TriggerCommand::Dismiss {
-                        reason: CancelReason::ActiveWindowLost,
-                    });
+                    return self.interrupt(CancelReason::ActiveWindowLost);
                 }
 
                 // Check modifier state: multiple modifiers cancels while zero modifiers executes.
                 if input.modifiers.count() > 1 {
-                    self.state = State::Idle;
-                    return Some(TriggerCommand::Dismiss {
-                        reason: CancelReason::ModifierChanged,
-                    });
+                    return self.interrupt(CancelReason::ModifierChanged);
                 }
 
                 if input.modifiers.count() == 0 {
@@ -461,19 +465,11 @@ impl HoldStateMachine {
                     .modifiers
                     .resolve_category(&self.config.modifier_bindings)
                 {
-                    None => {
-                        self.state = State::Idle;
-                        return Some(TriggerCommand::Dismiss {
-                            reason: CancelReason::ModifierChanged,
-                        });
-                    }
+                    None => self.interrupt(CancelReason::ModifierChanged),
                     Some(new_cat) => {
                         if !self.policy.is_enabled(new_cat) {
                             // Switched to a disabled category: dismiss.
-                            self.state = State::Idle;
-                            return Some(TriggerCommand::Dismiss {
-                                reason: CancelReason::ModifierChanged,
-                            });
+                            self.interrupt(CancelReason::ModifierChanged)
                         } else if new_cat != current_cat {
                             // Shown modifier switch changes enabled category without cloning paths.
                             if let State::Shown {
@@ -483,19 +479,26 @@ impl HoldStateMachine {
                             {
                                 *cat_ref = new_cat;
                             }
-                            return Some(TriggerCommand::ChangeCategory { category: new_cat });
+                            Some(TriggerCommand::ChangeCategory { category: new_cat })
                         } else {
-                            return None;
+                            None
                         }
                     }
                 }
             }
         }
     }
+
+    /// Cancel an Armed or Shown hold that was interrupted while a modifier may still be down.
+    fn interrupt(&mut self, reason: CancelReason) -> Option<TriggerCommand> {
+        self.state = State::Suppressed;
+        Some(TriggerCommand::Dismiss { reason })
+    }
+
     /// Callback when asynchronous resolution resolves.
     ///
     /// Must be generation-safe. If generation matches and state is Armed:
-    /// - If paths are empty, returns to Idle with Dismiss command.
+    /// - If paths are empty, dismisses and waits for the modifier to be released.
     /// - If paths are non-empty, transitions to Shown and emits Show command.
     /// Stale resolutions (mismatched generation) are discarded with no state change.
     pub fn handle_resolution(
@@ -519,11 +522,9 @@ impl HoldStateMachine {
                 let anchor = *initial_pointer;
 
                 if paths.is_empty() {
-                    // Empty resolution returns Idle without showing.
-                    self.state = State::Idle;
-                    Some(TriggerCommand::Dismiss {
-                        reason: CancelReason::EmptyOrStaleResolution,
-                    })
+                    // Nothing resolvable under this hold: dismiss and wait for release
+                    // instead of re-arming and querying the file manager again.
+                    self.interrupt(CancelReason::EmptyOrStaleResolution)
                 } else {
                     // Successful current resolution enters Shown and emits Show.
                     self.state = State::Shown {
@@ -539,7 +540,7 @@ impl HoldStateMachine {
                     })
                 }
             }
-            State::Idle | State::Shown { .. } => {
+            State::Idle | State::Suppressed | State::Shown { .. } => {
                 // Resolution returned while not in Armed state for this generation.
                 None
             }
@@ -587,6 +588,8 @@ mod tests {
         input.modifiers.shift = true;
         input.modifiers.ctrl = true;
         assert_eq!(sm.poll(input, Duration::from_millis(0)), None);
+        assert_eq!(*sm.state(), State::Suppressed);
+        assert_eq!(sm.poll(base_input(), Duration::from_millis(5)), None);
         assert_eq!(*sm.state(), State::Idle);
 
         // Disabled category
@@ -618,23 +621,79 @@ mod tests {
 
         let mut input = base_input();
         input.modifiers.shift = true;
+        for press in [
+            |keys: &mut ButtonCancelSnapshot| keys.any_pointer_button = true,
+            |keys: &mut ButtonCancelSnapshot| keys.key_c = true,
+            |keys: &mut ButtonCancelSnapshot| keys.key_tab = true,
+            |keys: &mut ButtonCancelSnapshot| keys.key_escape = true,
+        ] {
+            input.buttons_and_keys = ButtonCancelSnapshot::CLEAN;
+            press(&mut input.buttons_and_keys);
+            assert_eq!(sm.poll(input, Duration::from_millis(0)), None);
+            assert_eq!(*sm.state(), State::Suppressed);
+            assert_eq!(sm.poll(base_input(), Duration::from_millis(0)), None);
+            assert_eq!(*sm.state(), State::Idle);
+        }
+    }
+
+    #[test]
+    fn test_modifier_click_selection_never_opens_the_wheel() {
+        let mut sm =
+            HoldStateMachine::new(StateMachineConfig::default(), CategoryPolicy::default());
+
+        // Ctrl down, then click files one after another while Ctrl stays held, pausing
+        // longer than the hold threshold between clicks.
+        let mut input = base_input();
+        input.modifiers.ctrl = true;
+        sm.poll(input, Duration::from_millis(0));
         input.buttons_and_keys.any_pointer_button = true;
-        assert_eq!(sm.poll(input, Duration::from_millis(0)), None);
-        assert_eq!(*sm.state(), State::Idle);
+        assert_eq!(
+            sm.poll(input, Duration::from_millis(100)),
+            Some(TriggerCommand::Dismiss {
+                reason: CancelReason::ButtonPressed
+            })
+        );
+        for step in 1..20u64 {
+            input.buttons_and_keys.any_pointer_button = step % 4 == 0;
+            assert_eq!(
+                sm.poll(input, Duration::from_millis(100 + step * 100)),
+                None
+            );
+            assert_eq!(*sm.state(), State::Suppressed);
+        }
 
+        // Ctrl+Shift range selection, then Shift released while Ctrl stays down.
+        input.buttons_and_keys = ButtonCancelSnapshot::CLEAN;
+        input.modifiers.shift = true;
+        sm.poll(input, Duration::from_millis(3_000));
+        input.modifiers.shift = false;
+        assert_eq!(sm.poll(input, Duration::from_millis(4_000)), None);
+        assert_eq!(*sm.state(), State::Suppressed);
+
+        // Releasing every modifier, then a fresh deliberate hold, works again.
+        assert_eq!(sm.poll(base_input(), Duration::from_millis(4_100)), None);
+        sm.poll(input, Duration::from_millis(4_200));
+        assert!(matches!(
+            sm.poll(input, Duration::from_millis(4_600)),
+            Some(TriggerCommand::RequestResolution { .. })
+        ));
+    }
+
+    #[test]
+    fn test_modifier_drag_does_not_open_the_wheel_after_drop() {
+        let mut sm =
+            HoldStateMachine::new(StateMachineConfig::default(), CategoryPolicy::default());
+
+        // Drag started with the button, Ctrl pressed mid-drag to copy, button released (drop).
+        let mut input = base_input();
+        input.buttons_and_keys.any_pointer_button = true;
+        sm.poll(input, Duration::from_millis(0));
+        input.modifiers.ctrl = true;
+        sm.poll(input, Duration::from_millis(100));
         input.buttons_and_keys.any_pointer_button = false;
-        input.buttons_and_keys.key_c = true;
-        assert_eq!(sm.poll(input, Duration::from_millis(0)), None);
-        assert_eq!(*sm.state(), State::Idle);
-        input.buttons_and_keys.key_c = false;
-        input.buttons_and_keys.key_tab = true;
-        assert_eq!(sm.poll(input, Duration::from_millis(0)), None);
-        assert_eq!(*sm.state(), State::Idle);
-
-        input.buttons_and_keys.key_tab = false;
-        input.buttons_and_keys.key_escape = true;
-        assert_eq!(sm.poll(input, Duration::from_millis(0)), None);
-        assert_eq!(*sm.state(), State::Idle);
+        assert_eq!(sm.poll(input, Duration::from_millis(200)), None);
+        assert_eq!(sm.poll(input, Duration::from_millis(1_000)), None);
+        assert_eq!(*sm.state(), State::Suppressed);
     }
     #[test]
     fn test_release_before_threshold_cancels() {
@@ -675,10 +734,11 @@ mod tests {
                 reason: CancelReason::ButtonPressed
             })
         );
-        assert_eq!(*sm.state(), State::Idle);
+        assert_eq!(*sm.state(), State::Suppressed);
 
         // Cancel on key_escape
         input.buttons_and_keys.any_pointer_button = false;
+        sm.poll(base_input(), Duration::from_millis(90));
         sm.poll(input, Duration::from_millis(100));
         input.buttons_and_keys.key_escape = true;
         let cmd = sm.poll(input, Duration::from_millis(150));
@@ -691,6 +751,7 @@ mod tests {
 
         // Cancel on active window lost
         input.buttons_and_keys.key_escape = false;
+        sm.poll(base_input(), Duration::from_millis(190));
         sm.poll(input, Duration::from_millis(200));
         input.is_file_manager_active = false;
         let cmd = sm.poll(input, Duration::from_millis(250));
@@ -703,6 +764,7 @@ mod tests {
 
         // Cancel on extra/switching modifier during Armed
         input.is_file_manager_active = true;
+        sm.poll(base_input(), Duration::from_millis(290));
         sm.poll(input, Duration::from_millis(300));
         input.modifiers.ctrl = true; // Added Ctrl
         let cmd = sm.poll(input, Duration::from_millis(350));
@@ -783,7 +845,7 @@ mod tests {
                 reason: CancelReason::EmptyOrStaleResolution
             })
         );
-        assert_eq!(*sm.state(), State::Idle);
+        assert_eq!(*sm.state(), State::Suppressed);
     }
 
     #[test]
@@ -870,7 +932,7 @@ mod tests {
                 reason: CancelReason::CancelKeyPressed
             })
         );
-        assert_eq!(*sm.state(), State::Idle);
+        assert_eq!(*sm.state(), State::Suppressed);
     }
 
     #[test]
@@ -936,6 +998,6 @@ mod tests {
                 reason: CancelReason::ModifierChanged
             })
         );
-        assert_eq!(*sm.state(), State::Idle);
+        assert_eq!(*sm.state(), State::Suppressed);
     }
 }

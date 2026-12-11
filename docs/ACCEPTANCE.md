@@ -8,6 +8,7 @@
 - File dialog and URI-list drop both create the same content-detected selection.
 - The wheel appears only for a selection of one detected format (multiple files of the same format are allowed); mixed formats, such as PNG + JPEG, get no wheel in any category.
 - Pointer and keyboard tests cover dead zone, eight wedge boundaries, hold release, toggle confirmation, and cancellation.
+- Modifier selection never opens the wheel: once a held modifier is combined with a click, a drag, a cancel key or a second modifier (Ctrl-click, Shift-click, Ctrl+Shift range, Ctrl-drag copy), no hold arms until every modifier is released. Only a fresh, uninterrupted hold opens the wheel.
 - Light, dark, system, accent, text, shortcuts, output policy, concurrency, and motion settings survive a restart.
 - A headless widget/controller smoke scenario exercises open, selection, action dispatch, and Escape.
 
