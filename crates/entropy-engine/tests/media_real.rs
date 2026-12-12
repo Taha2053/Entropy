@@ -691,3 +691,83 @@ async fn real_ffmpeg_video_compression_keeps_avc_and_hdr_hevc() {
         result.duration_ms
     );
 }
+
+#[test]
+#[ignore = "requires ENTROPY_MEDIA_TEST_BUNDLE pointing to a verified pinned bundle"]
+fn real_ffmpeg_preview_reports_duration_and_decodes_bounded_frames() {
+    let root = PathBuf::from(
+        std::env::var_os("ENTROPY_MEDIA_TEST_BUNDLE")
+            .expect("set ENTROPY_MEDIA_TEST_BUNDLE to the absolute bundle root"),
+    );
+    let bundle = Arc::new(EngineBundle::open(&root).expect("open verified engine bundle"));
+    let ffmpeg = bundle.path(EngineKind::Ffmpeg).unwrap().to_path_buf();
+    let runner = entropy_engine::ProcessRunner::new(Arc::clone(&bundle));
+    let temp = tempdir().unwrap();
+    let video = temp.path().join("wide.mp4");
+    let audio = temp.path().join("tone.mp3");
+    for (args, path) in [
+        (
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=1920x1080:rate=10:duration=4",
+                "-c:v",
+                "mpeg4",
+            ][..],
+            &video,
+        ),
+        (
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=3",
+                "-c:a",
+                "libmp3lame",
+            ][..],
+            &audio,
+        ),
+    ] {
+        let status = Command::new(&ffmpeg)
+            .env_clear()
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(args)
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let source = std::fs::read(&video).unwrap();
+    let cancel = CancellationToken::new();
+
+    let info = entropy_engine::media::probe_preview(&runner, &video, &cancel).unwrap();
+    assert!(info.has_video);
+    assert!((3_800..=4_200).contains(&info.duration_ms), "{info:?}");
+    let sound = entropy_engine::media::probe_preview(&runner, &audio, &cancel).unwrap();
+    assert!(!sound.has_video);
+    assert!((2_800..=3_200).contains(&sound.duration_ms), "{sound:?}");
+
+    for time_ms in [0, 1_500, info.duration_ms - 100] {
+        let jpeg = entropy_engine::media::preview_frame(&runner, &video, time_ms, &cancel).unwrap();
+        let frame = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!(
+            (frame.width(), frame.height()),
+            (
+                entropy_engine::media::PREVIEW_FRAME_MAX_EDGE,
+                entropy_engine::media::PREVIEW_FRAME_MAX_EDGE * 9 / 16
+            )
+        );
+    }
+    assert!(entropy_engine::media::preview_frame(&runner, &audio, 0, &cancel).is_err());
+    assert_eq!(
+        std::fs::read(&video).unwrap(),
+        source,
+        "the source must be untouched"
+    );
+    assert_eq!(
+        std::fs::read_dir(temp.path()).unwrap().count(),
+        2,
+        "a preview writes no files"
+    );
+}

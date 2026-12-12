@@ -16,6 +16,7 @@ mod destination;
 mod encoding;
 mod formats;
 mod frames;
+mod preview;
 mod probe;
 #[cfg(test)]
 mod test_support;
@@ -29,6 +30,9 @@ pub use formats::{
     matches_container,
 };
 pub use frames::{DEFAULT_EXTRACTED_FRAMES, MAX_EXTRACTED_BYTES, MAX_EXTRACTED_FRAMES};
+pub use preview::{
+    MediaPreviewInfo, PREVIEW_FRAME_MAX_BYTES, PREVIEW_FRAME_MAX_EDGE, preview_frame, probe_preview,
+};
 pub use probe::{FfprobeOutput, FormatInfo, StreamDisposition, StreamInfo, parse_probe_json};
 pub use validation::{ValidationExpectation, validate_probe};
 

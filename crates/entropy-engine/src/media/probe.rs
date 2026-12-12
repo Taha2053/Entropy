@@ -148,6 +148,35 @@ pub fn parse_probe_json(data: &[u8]) -> Result<FfprobeOutput, EngineError> {
     })
 }
 
+/// The one FFprobe invocation used for every media inspection.
+pub(super) fn probe_spec(path: &Path) -> ProcessSpec {
+    ProcessSpec::new(
+        EngineKind::Ffprobe,
+        [
+            OsString::from("-v"),
+            OsString::from("quiet"),
+            OsString::from("-protocol_whitelist"),
+            OsString::from(LOCAL_MEDIA_PROTOCOLS),
+            OsString::from("-print_format"),
+            OsString::from("json"),
+            OsString::from("-show_format"),
+            OsString::from("-show_streams"),
+            path.as_os_str().to_os_string(),
+        ],
+    )
+}
+
+/// Turn a finished FFprobe run into typed output.
+pub(super) fn probe_result(output: crate::ProcessOutput) -> Result<FfprobeOutput, EngineError> {
+    if !output.status.success() {
+        return Err(EngineError::ProcessFailed {
+            status: output.status,
+            stderr: output.stderr_string_lossy(),
+        });
+    }
+    parse_probe_json(&output.stdout)
+}
+
 impl MediaBackend {
     /// Run FFprobe on a media file to inspect its streams and container metadata.
     pub async fn probe(
@@ -155,30 +184,11 @@ impl MediaBackend {
         path: &Path,
         cancellation: &CancellationToken,
     ) -> Result<FfprobeOutput, EngineError> {
-        let spec = ProcessSpec::new(
-            EngineKind::Ffprobe,
-            [
-                OsString::from("-v"),
-                OsString::from("quiet"),
-                OsString::from("-protocol_whitelist"),
-                OsString::from(LOCAL_MEDIA_PROTOCOLS),
-                OsString::from("-print_format"),
-                OsString::from("json"),
-                OsString::from("-show_format"),
-                OsString::from("-show_streams"),
-                path.as_os_str().to_os_string(),
-            ],
-        );
-
-        let output = self.runner().run(spec, cancellation.clone(), None).await?;
-        if !output.status.success() {
-            return Err(EngineError::ProcessFailed {
-                status: output.status,
-                stderr: output.stderr_string_lossy(),
-            });
-        }
-
-        parse_probe_json(&output.stdout)
+        let output = self
+            .runner()
+            .run(probe_spec(path), cancellation.clone(), None)
+            .await?;
+        probe_result(output)
     }
 }
 
