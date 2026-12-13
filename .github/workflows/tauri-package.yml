@@ -48,6 +48,9 @@ jobs:
     timeout-minutes: 120
     env:
       ENTROPY_CACHE_DIR: ${{ github.workspace }}/.ci-cache
+      # Current Ubuntu 24.04 package versions instead of the pinned snapshot, whose server is
+      # unreliable. Versions are recorded in the package's component metadata.
+      ENTROPY_UBUNTU_PACKAGES: latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Cache Linux archives (SHA-256 rechecked before use)

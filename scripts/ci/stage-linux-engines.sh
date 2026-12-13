@@ -38,6 +38,9 @@ host_main() {
   mkdir -p "$work"
   local mounts=(-v "$repo:$repo:ro" -v "$cache:$cache" -v "$out:$out" -v "$work:$work")
   local passthrough=()
+  # ENTROPY_UBUNTU_PACKAGES=latest installs the current Ubuntu 24.04 versions of the locked roots
+  # instead of the pinned snapshot set (see resolve_latest_packages).
+  [ -z "${ENTROPY_UBUNTU_PACKAGES:-}" ] || passthrough+=(-e "ENTROPY_UBUNTU_PACKAGES=$ENTROPY_UBUNTU_PACKAGES")
   if [ -n "${ENTROPY_ENGINE_MIRROR:-}" ]; then
     local mirror
     mirror=$(realpath -m "$ENTROPY_ENGINE_MIRROR")
@@ -92,6 +95,17 @@ install_locked_packages() {
 }
 
 json_get() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); [d := d[k] for k in sys.argv[2].split(".")]; print(d)' "$1" "$2"; }
+
+# Resolve the lock's roots against the current, signed Ubuntu 24.04 archive and use that
+# build-local lock from here on: downloads, installed-version checks and license metadata all
+# follow it. The repository lock is untouched.
+resolve_latest_packages() {
+  step "Resolving current Ubuntu packages (not the pinned snapshot)"
+  local live_lock="$work/ubuntu-debs.lock.json"
+  python3 "$repo/scripts/ci/ubuntu_debs.py" refresh --live --lock "$debs_lock" --out "$live_lock" \
+    --pristine /tmp/pristine-packages.txt
+  debs_lock=$live_lock
+}
 
 # Use an optional locally seeded archive; the fetcher still verifies its locked SHA-256.
 fetch_source_engine() {
@@ -201,6 +215,7 @@ inner_main() {
   trap fix_ownership EXIT
   mkdir -p "$cache" "$work"
   bootstrap_apt
+  if [ "${ENTROPY_UBUNTU_PACKAGES:-pinned}" = latest ]; then resolve_latest_packages; fi
   install_locked_packages
   build_engines
   stage_engines

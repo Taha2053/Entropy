@@ -17,7 +17,10 @@ Subcommands (all take --lock):
                   per request), verifying SHA-256; apt then installs from that cache
   verify-installed check dpkg reports every locked package at its locked version
   refresh         maintainer tool: resolve the lock's roots against the snapshot (apt simulation,
-                  nothing is installed) and rewrite `base` and `packages`
+                  nothing is installed) and rewrite `base` and `packages`. With --live the roots
+                  resolve against the current, signed Ubuntu archive instead, and --out receives a
+                  lock for this build only (snapshot "live"); its SHA-256 values come from the
+                  archive's signed indices, so download and verify-installed work unchanged.
 """
 
 from __future__ import annotations
@@ -39,6 +42,8 @@ KEYRING = "/usr/share/keyrings/ubuntu-archive-keyring.gpg"
 SOURCES_FILE = Path("/etc/apt/sources.list.d/ubuntu.sources")
 APT_CONF_FILE = Path("/etc/apt/apt.conf.d/99entropy-snapshot")
 SNAPSHOT_RE = re.compile(r"\d{8}T\d{6}Z")
+LIVE = "live"
+LIVE_MIRROR = "https://archive.ubuntu.com/ubuntu"
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 APT_ENV = {**os.environ, "DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C"}
 
@@ -49,7 +54,7 @@ class LockError(Exception):
 
 def load_lock(path: Path) -> dict:
     lock = json.loads(path.read_text(encoding="utf-8"))
-    if not SNAPSHOT_RE.fullmatch(lock.get("snapshot", "")):
+    if lock.get("snapshot") != LIVE and not SNAPSHOT_RE.fullmatch(lock.get("snapshot", "")):
         raise LockError("lock has no valid snapshot timestamp")
     packages = lock.get("packages")
     if not isinstance(packages, dict):
@@ -67,8 +72,15 @@ def run(command: list[str], **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(command, check=True, env=APT_ENV, text=True, **kwargs)
 
 
+def pool_base(lock: dict) -> str:
+    """Archive root the lock's pool paths are relative to."""
+    if lock["snapshot"] == LIVE:
+        return f"{lock['mirror'].rstrip('/')}/"
+    return f"{lock['mirror'].rstrip('/')}/{lock['snapshot']}/"
+
+
 def configure_apt(lock: dict) -> None:
-    base = f"{lock['mirror'].rstrip('/')}/{lock['snapshot']}/"
+    base = pool_base(lock)
     SOURCES_FILE.write_text(
         "Types: deb\n"
         f"URIs: {base}\n"
@@ -78,10 +90,12 @@ def configure_apt(lock: dict) -> None:
         encoding="utf-8",
     )
     Path("/etc/apt/sources.list").unlink(missing_ok=True)
-    # Snapshot Release files are signed at publication time, so their Valid-Until has long passed.
+    # Snapshot Release files are signed at publication time, so their Valid-Until has long passed;
+    # the live archive's are current and keep the freshness check.
+    stale_ok = 'Acquire::Check-Valid-Until "false";\n' if lock["snapshot"] != LIVE else ""
     APT_CONF_FILE.write_text(
-        'Acquire::Check-Valid-Until "false";\n'
-        'Acquire::Retries "5";\n'
+        stale_ok
+        + 'Acquire::Retries "5";\n'
         'APT::Install-Recommends "false";\n'
         'APT::Install-Suggests "false";\n',
         encoding="utf-8",
@@ -161,7 +175,7 @@ def from_release_mirror(filename: str, target: Path, expected: str) -> bool:
 
 def download(lock: dict, archives: Path, workers: int) -> None:
     archives.mkdir(parents=True, exist_ok=True)
-    base = f"{lock['mirror'].rstrip('/')}/{lock['snapshot']}/"
+    base = pool_base(lock)
     jobs = []
     mirrored = 0
     for name, entry in sorted(lock["packages"].items()):
@@ -262,6 +276,8 @@ def main() -> int:
     parser.add_argument("--archives", type=Path, help="apt archive cache directory (download)")
     parser.add_argument("--workers", type=int, default=24, help="parallel downloads")
     parser.add_argument("--pristine", type=Path, help="'name version' lines of the image before bootstrap (refresh)")
+    parser.add_argument("--live", action="store_true", help="refresh against the current Ubuntu archive, not the snapshot")
+    parser.add_argument("--out", type=Path, help="where refresh writes the lock (default: --lock)")
     args = parser.parse_args()
     try:
         lock = json.loads(args.lock.read_text(encoding="utf-8")) if args.command == "refresh" else load_lock(args.lock)
@@ -275,10 +291,12 @@ def main() -> int:
         elif args.command == "verify-installed":
             verify_installed(lock)
         else:
+            if args.live:
+                lock.update(mirror=LIVE_MIRROR, snapshot=LIVE)
             configure_apt(lock)
             if not args.pristine:
                 raise LockError("--pristine is required")
-            refresh(args.lock, lock, args.pristine)
+            refresh(args.out or args.lock, lock, args.pristine)
     except (LockError, subprocess.CalledProcessError, OSError, ValueError) as error:
         print(f"ubuntu-debs: {error}", file=sys.stderr)
         return 1
