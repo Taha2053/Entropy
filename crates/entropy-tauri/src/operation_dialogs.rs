@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{
     AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::actions;
 
@@ -1098,6 +1099,14 @@ struct Session {
     submitting: bool,
     /// Dropping this sender wakes the readiness watchdog immediately.
     ready_cancel: Option<mpsc::Sender<()>>,
+    /// Stops preview decodes when the dialog closes.
+    preview_cancel: CancellationToken,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.preview_cancel.cancel();
+    }
 }
 
 /// Native managed state: at most one pending operation dialog.
@@ -1171,6 +1180,7 @@ pub fn open(
             ready: false,
             ready_cancel: None,
             submitting: false,
+            preview_cancel: CancellationToken::new(),
         });
     }
 
@@ -1196,9 +1206,23 @@ pub fn open(
 }
 
 fn build_window(app: &AppHandle, id: &str, op: OperationId) -> Result<(), String> {
+    // Operations with a visual preview get room for thumbnails or a timeline.
+    let previewed = matches!(
+        op,
+        OperationId::Resize
+            | OperationId::Crop
+            | OperationId::Rotate
+            | OperationId::Trim
+            | OperationId::ExtractFrames
+    );
+    let (width, height) = if previewed {
+        (600.0, 760.0)
+    } else {
+        (480.0, 620.0)
+    };
     let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(URL.into()))
         .title(operation_label(op))
-        .inner_size(480.0, 620.0)
+        .inner_size(width, height)
         .min_inner_size(400.0, 420.0)
         .decorations(false)
         .transparent(true)
@@ -1298,6 +1322,23 @@ fn with_session<R>(
         Some(session) if session.id == id => f(session),
         _ => Err("This operation dialog is no longer active".into()),
     }
+}
+
+/// The pending session's operation, its `index`-th file and the preview
+/// cancellation, for read-only previews. The path never reaches the renderer.
+pub(crate) fn preview_source(
+    state: &OperationDialogState,
+    window: &WebviewWindow,
+    id: &str,
+    index: usize,
+) -> Result<(OperationId, DetectedFile, CancellationToken), String> {
+    with_session(state, window, id, |session| {
+        let file = session
+            .files
+            .get(index)
+            .ok_or("No file to preview at this position")?;
+        Ok((session.op, file.clone(), session.preview_cancel.clone()))
+    })
 }
 
 // ---------------------------------------------------------------------------

@@ -17,6 +17,7 @@ mod native_share;
 mod native_window;
 mod notifications;
 mod operation_dialogs;
+mod operation_preview;
 mod pdf_organizer;
 mod settings_commands;
 mod shortcuts;
@@ -165,6 +166,9 @@ pub fn run() {
             operation_dialogs::operation_ready,
             operation_dialogs::operation_cancel,
             operation_dialogs::operation_submit,
+            operation_preview::operation_image_preview,
+            operation_preview::operation_media_info,
+            operation_preview::operation_media_frame,
             image_editor::image_editor_payload,
             image_editor::image_editor_preview,
             image_editor::image_editor_ready,

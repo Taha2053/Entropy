@@ -6,6 +6,7 @@ import { listen } from "@tauri-apps/api/event";
 import { Crop, FileText, Film, Gauge, Maximize2, Minimize2, Pencil, RotateCw, Scissors } from "lucide-react";
 import { Button, PageScroll, SettingsGroup, SettingsRow, TitleBar, WindowFrame } from "@/components/ui";
 import { ChoiceField, OperationFields, initialDraft, validateOperation, type Draft } from "./operation-form";
+import { OperationPreview } from "./operation-preview";
 import { useAppearance } from "./hooks/useTheme";
 import { api, errorMessage } from "./lib/api";
 import type { Settings } from "./lib/types";
@@ -88,14 +89,17 @@ function OperationDialog({ payload, settings }: { payload: OperationPayload; set
     }
   };
 
+  const setField = (key: string, value: string | boolean) => setDraft((current) => ({ ...current, [key]: value }));
+
   return (
     <form className="tool-form" onSubmit={submit} noValidate>
       <TitleBar title={payload.label} icon={<ToolIcon strokeWidth={1.5} />} maximizable={false} minimizable={false} />
       <PageScroll className="tool-body">
         <p className="tool-note selectable">{summary(payload)}</p>
+        <OperationPreview payload={payload} draft={draft} set={setField} busy={busy} />
         <SettingsGroup title="Options">
           <OperationFields spec={payload.form} draft={draft} errors={errors}
-            set={(key, value) => setDraft((current) => ({ ...current, [key]: value }))}
+            set={setField}
             busy={busy} label={payload.label} count={payload.file_count} />
           <SettingsRow label="Save to" control={
             <span className="op-static selectable" title={payload.output_folder ?? undefined}>

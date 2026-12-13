@@ -119,6 +119,13 @@
   --ie-guide: rgba(255, 255, 255, 0.35);
   --ie-handle-fill: rgba(255, 255, 255, 1);
   --ie-stage-min: 240px;
+  /* Operation dialog previews reuse the editor's crop paint and stage. */
+  --opp-tile-min: 112px;
+  --opp-still-ratio: 16 / 9;
+  --opp-track-height: 48px;
+  --opp-handle-width: 10px;
+  --opp-handle-radius: 3px;
+  --opp-range-border: 2px;
   /* Compact application controls, retained from app.css. */
   --app-control-leading: 1.2;
   --kbd-shadow: inset 0 -1px 0 var(--line);

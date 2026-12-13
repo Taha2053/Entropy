@@ -26,7 +26,7 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
     def digest(path):
         return hashlib.sha256(path.read_bytes()).digest()
 
-    def control(label, editable=False, roles=None):
+    def find(matches, limit=2048):
         # Search only Entropy's accessible tree: Dolphin has controls with the same names
         # (its toolbar "Split" button toggles split view).
         desktop = Atspi.get_desktop(0)
@@ -35,19 +35,12 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
             if (app := desktop.get_child_at_index(index)) is not None and app.get_process_id() == app_pid
         )
         visited = 0
-        while queue and visited < 1024:
+        while queue and visited < limit:
             node = queue.popleft()
             visited += 1
             try:
-                if node.get_name() == label:
-                    role = node.get_role_name()
-                    if roles is not None:
-                        if role in roles:
-                            return node
-                    elif editable and role in ("entry", "text", "spin button"):
-                        return node
-                    elif not editable and role == "push button":
-                        return node
+                if matches(node):
+                    return node
                 for index in range(min(node.get_child_count(), 128)):
                     child = node.get_child_at_index(index)
                     if child is not None:
@@ -55,6 +48,21 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
             except GLib.Error:
                 continue
         return None
+
+    def control(label, editable=False, roles=None):
+        def matches(node):
+            if node.get_name() != label:
+                return False
+            role = node.get_role_name()
+            if roles is not None:
+                return role in roles
+            return role in ("entry", "text", "spin button") if editable else role == "push button"
+        return find(matches, 1024)
+
+    def preview(name, description):
+        """A loaded preview still or thumbnail: its accessible name carries no loading/failed suffix."""
+        return wait_for(lambda: find(lambda node: node.get_role_name() == "image" and node.get_name() == name),
+                        description, 20)
 
     def entry(label):
         return wait_for(lambda: control(label, True), f"{label} input", 8)
@@ -195,6 +203,9 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
     dialog = open_wedge("Resize")
     fill("Width (0 = auto)", "32")
     fill("Height (0 = auto)", "32")
+    # Every selected image gets a decoded thumbnail carrying its true size.
+    preview("Image 1, 64×64", "first batch thumbnail")
+    preview("Image 2, 64×64", "second batch thumbnail")
     activate("Resize")
     closed(dialog)
     outputs = wait_for(lambda: paths if len(paths := set(resize_dir.glob("*.png")) - set(sources)) == 2 else None, "batch resize outputs", 20)
@@ -484,6 +495,11 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
     dialog = open_wedge("Extract Frames")
     fill("Interval", "1000")
     fill("Maximum (0 = all)", "2")
+    # The preview decodes exactly the stills the job will extract.
+    preview("Frame at 0:00", "first extracted-frame preview")
+    preview("Frame at 0:01", "second extracted-frame preview")
+    wait_for(lambda: find(lambda node: (node.get_name() or "").startswith("Frame at 0:02")) is None,
+             "preview settles on the two frames the maximum allows", 5)
     choose("Format", 1)
     activate("Extract Frames")
     closed(dialog)
@@ -498,6 +514,13 @@ def check_dialogs(xdo, wait_for, environment, source_window, wheel, app_pid, scr
     # Video Trim uses the video re-mux path rather than the audio-only one.
     vtrim_dir, vtrim_sources = workspace("video-trim-inputs", video_inputs)
     dialog = open_wedge("Trim")
+    # The timeline selects the whole 5 s clip; its end handle is a keyboard slider bound to the End field.
+    end_handle = wait_for(lambda: find(lambda node: node.get_role_name() == "slider" and node.get_name() == "Trim end"), "trim end handle", 10)
+    wait_for(lambda: text("End") == "5", "timeline seeded with the clip duration", 10)
+    assert end_handle.get_component_iface().grab_focus(), "Trim end"
+    xdo("key", "Left")
+    wait_for(lambda: text("End") == "4", "end handle moved the End field", 5)
+    preview("Frame at 0:04", "frame preview at the end handle")
     fill("Start", "1")
     fill("End", "3")
     activate("Trim")
