@@ -1,6 +1,6 @@
 {
   "$meta": {
-    "source": "../entropy-website/src/styles/tokens.css",
+    "source": "../website/src/styles/tokens.css",
     "sha256": "f7f6edfb7e7fa927db60100eb13b55e24ad017bd37df5cfca3b6185f0e0c528b",
     "precedence": "Current CSS declarations override the supplied historical reference. Dark values override light tokens. Component behavior is documented in DESIGN.md."
   },
