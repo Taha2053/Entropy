@@ -361,11 +361,43 @@ pub fn status_info(app: &AppHandle, message: &str) {
 }
 
 pub fn status_error(app: &AppHandle, message: &str) {
-    eprintln!("Entropy error: {message:?}");
-    let _ = app.emit("status:error", message.to_string());
-    // A windowless daemon must report action failures even when optional
-    // job-result notifications are disabled, matching the retained frontend.
-    if let Err(error) = crate::notifications::notify_error(app, message) {
+    let _ = app.emit("status:error", message);
+    report_error(
+        message,
+        |title, text| crate::show_error_dialog(app, title, text),
+        |text| crate::notifications::notify_error(app, text),
+    );
+}
+
+// The main WebView is deferred and its listener may not exist. Even a
+// successful notification request doesn't mean the OS displayed the toast.
+fn report_error(
+    message: &str,
+    present: impl FnOnce(&'static str, &str),
+    notify: impl FnOnce(&str) -> Result<(), String>,
+) {
+    present("Entropy action failed", message);
+    if let Err(error) = notify(message) {
         eprintln!("Entropy action notification error: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_error_requests_a_visible_dialog_even_if_toasts_are_suppressed() {
+        for delivery in [Ok(()), Err("Notifications unavailable".to_string())] {
+            let mut visible = None;
+            report_error(
+                "Split is still running.",
+                |title, text| visible = Some((title, text.to_owned())),
+                |_| delivery,
+            );
+            let (title, text) = visible.expect("visible error dialog");
+            assert!(title.contains("Entropy"));
+            assert_eq!(text, "Split is still running.");
+        }
     }
 }

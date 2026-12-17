@@ -9,10 +9,61 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(unix, test))]
 use std::time::Instant;
+use std::{sync::mpsc::Sender, time::Duration};
 
+use super::daemon::DaemonUiMessage;
 #[cfg(unix)]
-use crate::desktop_trigger::state_machine::ModifierSnapshot;
-use crate::desktop_trigger::state_machine::Point;
+use super::state_machine::ModifierSnapshot;
+use super::state_machine::{HoldStateMachine, Point, PollInput, TriggerCommand};
+
+/// Keep sampling through a pause so clicks, shortcuts and short holds stay
+/// silent. The detector issues just one resolution request per uninterrupted
+/// hold; while paused we consume it without querying the user's selection.
+pub(super) fn poll_hold(
+    sm: &mut HoldStateMachine,
+    input: PollInput,
+    now: Duration,
+    paused: bool,
+    ui: &Sender<DaemonUiMessage>,
+) -> Option<TriggerCommand> {
+    let command = sm.poll(input, now)?;
+    if !paused {
+        return Some(command);
+    }
+    if matches!(command, TriggerCommand::RequestResolution { .. }) {
+        let _ = ui.send(DaemonUiMessage::PausedGesture);
+    }
+    None
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum DragDecision {
+    Wait,
+    NotifyPaused,
+    Start,
+}
+
+/// Both native drag adapters must cross the same distance and dwell gates
+/// before reporting a pause, and neither may acquire a drop while paused.
+pub(super) fn drag_decision(
+    origin: Point,
+    pointer: Point,
+    threshold_px: u32,
+    elapsed: Duration,
+    delay: Duration,
+    paused: bool,
+) -> DragDecision {
+    let dx = i64::from(pointer.x) - i64::from(origin.x);
+    let dy = i64::from(pointer.y) - i64::from(origin.y);
+    let threshold = i64::from(threshold_px);
+    if elapsed < delay || dx * dx + dy * dy < threshold * threshold {
+        DragDecision::Wait
+    } else if paused {
+        DragDecision::NotifyPaused
+    } else {
+        DragDecision::Start
+    }
+}
 
 #[cfg(unix)]
 /// Why an active trigger ended without committing an action.
@@ -62,6 +113,8 @@ impl DropPermit {
 /// Platform-neutral events consumed by the daemon coordinator.
 #[derive(Debug, Clone)]
 pub enum TriggerEvent {
+    /// A qualifying drag was observed without mapping a destination.
+    PausedGesture,
     /// A destination has been mapped under the pointer for an active gesture.
     Started { anchor: Point },
     /// The trigger obtained and validated the current selection.
@@ -132,7 +185,64 @@ pub fn root_to_widget_local(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use crate::desktop_trigger::state_machine::{
+        ButtonCancelSnapshot, CategoryPolicy, ModifierSnapshot, StateMachineConfig,
+    };
+
+    #[test]
+    fn paused_hold_notifies_once_at_threshold_without_resolving_selection() {
+        let config = StateMachineConfig::default();
+        let mut sm = HoldStateMachine::new(config, CategoryPolicy::default());
+        let (ui, notices) = std::sync::mpsc::channel();
+        let mut input = PollInput {
+            is_file_manager_active: true,
+            pointer: Point::default(),
+            modifiers: ModifierSnapshot {
+                shift: true,
+                ..ModifierSnapshot::NONE
+            },
+            buttons_and_keys: ButtonCancelSnapshot::CLEAN,
+        };
+        let delay = config.hold_threshold;
+        let mut tick = |input, now| assert!(poll_hold(&mut sm, input, now, true, &ui).is_none());
+        tick(input, Duration::ZERO);
+        tick(input, delay - Duration::from_millis(1));
+        input.buttons_and_keys.any_pointer_button = true;
+        tick(input, delay);
+        input.buttons_and_keys.any_pointer_button = false;
+        tick(input, delay * 2);
+        tick(
+            PollInput {
+                modifiers: ModifierSnapshot::NONE,
+                ..input
+            },
+            delay * 3,
+        );
+        tick(input, delay * 4);
+        assert!(notices.try_recv().is_err());
+        tick(input, delay * 5);
+        assert!(matches!(
+            notices.try_recv(),
+            Ok(DaemonUiMessage::PausedGesture)
+        ));
+        tick(input, delay * 6);
+        assert!(notices.try_recv().is_err());
+    }
+
+    #[test]
+    fn paused_drag_waits_for_distance_and_dwell_instead_of_starting() {
+        let origin = Point::new(100, 100);
+        let delay = Duration::from_millis(200);
+        let decide = |x, y, elapsed, paused| {
+            drag_decision(origin, Point::new(x, y), 8, elapsed, delay, paused)
+        };
+        assert_eq!(decide(100, 100, delay, true), DragDecision::Wait);
+        assert_eq!(decide(105, 105, delay, true), DragDecision::Wait);
+        assert_eq!(decide(108, 100, Duration::ZERO, true), DragDecision::Wait);
+        assert_eq!(decide(108, 100, delay, true), DragDecision::NotifyPaused);
+        assert_eq!(decide(94, 94, delay, true), DragDecision::NotifyPaused);
+        assert_eq!(decide(100, 92, delay, false), DragDecision::Start);
+    }
 
     #[test]
     fn drop_dispatch_is_single_use_revocable_and_deadline_bound() {

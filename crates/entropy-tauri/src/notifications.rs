@@ -21,7 +21,7 @@ pub fn notify_error<R: Runtime>(app: &AppHandle<R>, message: &str) -> Result<(),
     show(app, "Entropy action failed", message)
 }
 
-fn show<R: Runtime>(app: &AppHandle<R>, title: &str, body: &str) -> Result<(), String> {
+pub(crate) fn show<R: Runtime>(app: &AppHandle<R>, title: &str, body: &str) -> Result<(), String> {
     app.notification()
         .builder()
         .title(title)

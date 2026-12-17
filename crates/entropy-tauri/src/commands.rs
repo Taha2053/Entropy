@@ -123,18 +123,17 @@ pub fn change_wheel_category(
 }
 
 #[tauri::command]
-pub fn set_triggers_paused(app: AppHandle, paused: bool) {
-    {
-        let state = app.state::<AppState>();
-        state
-            .triggers_paused
-            .store(paused, std::sync::atomic::Ordering::Relaxed);
-        let mut settings = state.settings();
-        settings.triggers_paused = paused;
-        let _ = state.config.save(&settings);
-        *state.settings.lock().expect("settings lock") = settings;
-    }
-    let _ = app.emit("triggers:paused", paused);
+pub fn set_triggers_paused(app: AppHandle, paused: bool) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let mut settings = state.settings();
+    settings.triggers_paused = paused;
+    state
+        .config
+        .save(&settings)
+        .map_err(|error| error.to_string())?;
+    *state.settings.lock().expect("settings lock") = settings;
+    state.set_paused(&app, paused);
+    Ok(())
 }
 
 #[tauri::command]

@@ -4,11 +4,29 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use entropy_core::config::{ConfigStore, Settings};
 use entropy_desktop::ProcessingService;
 use tauri::{AppHandle, Emitter, Manager};
+
+const PAUSE_NOTICE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Default)]
+struct PauseNotices {
+    last: Mutex<Option<Instant>>,
+}
+
+impl PauseNotices {
+    fn due(&self, now: Instant) -> bool {
+        let mut last = self.last.lock().expect("pause notice lock");
+        if last.is_some_and(|at| now.saturating_duration_since(at) < PAUSE_NOTICE_INTERVAL) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+}
 
 /// Application-wide state shared by commands and the trigger daemon.
 pub struct AppState {
@@ -23,7 +41,8 @@ pub struct AppState {
     /// Radial wheel session (items, pointer, placement).
     pub wheel: Mutex<super::wheel::WheelState>,
     /// Cooperative pause read by the trigger daemon thread.
-    pub triggers_paused: AtomicBool,
+    triggers_paused: AtomicBool,
+    pause_notices: PauseNotices,
     /// Running trigger daemon, if any.
     pub trigger: Mutex<Option<entropy_desktop::desktop_trigger::daemon::TriggerDaemonHandle>>,
     /// Nonblocking single-flight guard for deferred main WebView creation.
@@ -54,6 +73,7 @@ impl AppState {
             engine_error: Mutex::new(None),
             wheel: Mutex::new(super::wheel::WheelState::default()),
             triggers_paused: AtomicBool::new(paused),
+            pause_notices: PauseNotices::default(),
             trigger: Mutex::new(None),
             main_opening: AtomicBool::new(false),
             first_run,
@@ -68,6 +88,42 @@ impl AppState {
     pub fn is_paused(&self) -> bool {
         self.triggers_paused.load(Ordering::Relaxed)
     }
+
+    pub fn set_paused(&self, app: &AppHandle, paused: bool) {
+        if self.triggers_paused.swap(paused, Ordering::Relaxed) == paused {
+            return;
+        }
+        if let Err(error) = crate::update_tray(app, paused) {
+            eprintln!("Entropy tray update failed: {error}");
+        }
+        let _ = app.emit("triggers:paused", paused);
+    }
+
+    /// Called only after a native gesture has passed its activation threshold.
+    /// The limit survives daemon restarts and is shared by holds and drags.
+    pub fn blocks_gesture(&self, app: &AppHandle) -> bool {
+        if !self.is_paused() {
+            return false;
+        }
+        if self.pause_notices.due(Instant::now())
+            && let Err(error) =
+                crate::notifications::show(app, "Entropy is paused", "Resume from the tray")
+        {
+            eprintln!("Entropy pause notification error: {error}");
+        }
+        true
+    }
+}
+
+#[test]
+fn pause_notices_are_limited_from_the_last_delivery_not_the_last_attempt() {
+    let notices = PauseNotices::default();
+    let first = Instant::now();
+    assert!(notices.due(first));
+    assert!(!notices.due(first));
+    assert!(!notices.due(first + PAUSE_NOTICE_INTERVAL - Duration::from_millis(1)));
+    assert!(notices.due(first + PAUSE_NOTICE_INTERVAL));
+    assert!(!notices.due(first + PAUSE_NOTICE_INTERVAL + Duration::from_secs(1)));
 }
 
 /// Open the private engine bundle and start forwarding job events to the UI.

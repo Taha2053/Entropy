@@ -31,6 +31,7 @@ use crate::desktop_trigger::state_machine::{
     ButtonCancelSnapshot, CategoryPolicy, HoldStateMachine, ModifierBindings, ModifierSnapshot,
     Point, PollInput, State, StateMachineConfig, TriggerCommand,
 };
+use crate::desktop_trigger::trigger::{DragDecision, drag_decision, poll_hold};
 use crate::desktop_trigger::win_explorer as explorer;
 use explorer::{ExplorerWorker, PressOutcome, PressProbe, ShellSurface};
 
@@ -51,6 +52,7 @@ const MAX_DRAG_THRESHOLD_PX: u32 = 64;
 /// Messages sent from the background trigger thread to the host event loop.
 #[derive(Debug, Clone)]
 pub enum DaemonUiMessage {
+    PausedGesture,
     ShowOverlay {
         root_x: i32,
         root_y: i32,
@@ -209,14 +211,6 @@ fn cursor_position() -> Option<Point> {
     Some(Point::new(point.x, point.y))
 }
 
-/// True once the pointer has moved at least `threshold_px` from `origin`.
-fn threshold_crossed(origin: Point, current: Point, threshold_px: u32) -> bool {
-    let dx = i64::from(current.x) - i64::from(origin.x);
-    let dy = i64::from(current.y) - i64::from(origin.y);
-    let threshold = i64::from(threshold_px);
-    dx * dx + dy * dy >= threshold * threshold
-}
-
 enum DragPhase {
     Idle,
     /// Button held for a gesture that must not start a drag; wait for release.
@@ -277,6 +271,7 @@ impl DragTracker {
         now: Duration,
         pointer: Point,
         primary_down: bool,
+        paused: bool,
         worker: &ExplorerWorker,
         ui: &Sender<DaemonUiMessage>,
     ) -> DragTick {
@@ -348,11 +343,26 @@ impl DragTracker {
                         }
                     }
                 }
-                let ready = paths.is_some()
-                    && threshold_crossed(*origin, pointer, self.threshold_px)
-                    && now.saturating_sub(*since) >= self.hover_delay;
-                if !ready {
+                if paths.is_none() {
                     return tick;
+                }
+                match drag_decision(
+                    *origin,
+                    pointer,
+                    self.threshold_px,
+                    now.saturating_sub(*since),
+                    self.hover_delay,
+                    paused,
+                ) {
+                    DragDecision::Wait => return tick,
+                    DragDecision::NotifyPaused => {
+                        if first_enabled_category(&self.policy).is_some() {
+                            let _ = ui.send(DaemonUiMessage::PausedGesture);
+                        }
+                        self.phase = DragPhase::Ignored;
+                        return tick;
+                    }
+                    DragDecision::Start => {}
                 }
                 let modifiers = sample_modifiers();
                 let category = modifiers
@@ -470,16 +480,20 @@ fn run_daemon_loop(
     while !stop_flag.load(Ordering::Relaxed) {
         let now = start.elapsed();
 
-        // A global pause disables every trigger.
-        if paused() {
-            if was_shown {
-                let _ = ui.send(DaemonUiMessage::CancelOverlay);
-                was_shown = false;
-            }
-            drag.reset(&ui);
+        let paused = paused();
+        if paused && was_shown {
+            let _ = ui.send(DaemonUiMessage::CancelOverlay);
+            was_shown = false;
             sm.reset_to_idle();
-            thread::sleep(Duration::from_millis(50));
-            continue;
+        }
+        if paused
+            && matches!(
+                drag.phase,
+                DragPhase::Active { .. } | DragPhase::Releasing { .. }
+            )
+        {
+            drag.reset(&ui);
+            drag.phase = DragPhase::Ignored;
         }
 
         let Some(pointer) = cursor_position() else {
@@ -488,7 +502,7 @@ fn run_daemon_loop(
         };
 
         if settings.drag_trigger_enabled {
-            let tick = drag.tick(now, pointer, primary_button_down(), &worker, &ui);
+            let tick = drag.tick(now, pointer, primary_button_down(), paused, &worker, &ui);
             if tick.began {
                 if was_shown {
                     let _ = ui.send(DaemonUiMessage::CancelOverlay);
@@ -543,7 +557,7 @@ fn run_daemon_loop(
             },
         };
 
-        if let Some(command) = sm.poll(input, now) {
+        if let Some(command) = poll_hold(&mut sm, input, now, paused, &ui) {
             match command {
                 TriggerCommand::RequestResolution { generation, .. } => {
                     let mut resolved = worker
@@ -630,16 +644,6 @@ fn send_show(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn drag_threshold_is_euclidean_and_inclusive() {
-        let origin = Point::new(100, 100);
-        assert!(!threshold_crossed(origin, Point::new(100, 100), 8));
-        assert!(!threshold_crossed(origin, Point::new(105, 105), 8));
-        assert!(threshold_crossed(origin, Point::new(108, 100), 8));
-        assert!(threshold_crossed(origin, Point::new(94, 94), 8));
-        assert!(threshold_crossed(origin, Point::new(100, 92), 8));
-    }
 
     #[test]
     fn modifier_bindings_follow_settings_and_fail_closed() {

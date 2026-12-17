@@ -176,10 +176,17 @@ kbd {
 .main-nav-item:hover { background: var(--track); }
 .main-nav-item[aria-current="page"] { background: var(--accent); color: var(--on-accent); }
 .main-scroll { padding: var(--content-padding-top) var(--content-padding-x) var(--sp-8); }
-.main-form, .main-preview-layout, .main-reset-error {
+.main-form, .main-preview-layout, .main-reset-error, .main-pause-banner {
   min-inline-size: 0;
   max-inline-size: var(--settings-max-width);
   margin-inline: auto;
+}
+.main-pause-banner {
+  margin-block-end: var(--group-gap);
+  padding-inline: var(--group-padding);
+  border-radius: var(--group-radius);
+  background: var(--accent-soft);
+  font-weight: var(--weight-medium);
 }
 .main-preview-layout { display: grid; gap: var(--group-gap); }
 .main-preview-layout > .main-form { inline-size: 100%; }

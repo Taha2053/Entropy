@@ -112,6 +112,8 @@ pub fn publish(app: &AppHandle, event: Event) {
         Event::Queued(id) => DisplayedEvent::Queued(id),
         Event::Progress(id, progress) => DisplayedEvent::Progress(id, progress),
         Event::Finished(result) => {
+            // Completed, failed and cancelled jobs all arrive here.
+            crate::tool_window::job_finished(app, result.id);
             let limit = history_limit(app);
             let state = app.state::<HistoryState>();
             let mut outputs = state.outputs.lock().expect("history outputs lock");

@@ -34,6 +34,7 @@ use tauri::{
 use tokio_util::sync::CancellationToken;
 
 use crate::actions;
+use crate::tool_window::{SubmittedJob, WindowGate};
 
 /// Window label; the renderer-facing commands only work from this window.
 pub const LABEL: &str = "operation";
@@ -1113,6 +1114,8 @@ impl Drop for Session {
 #[derive(Default)]
 pub struct OperationDialogState {
     session: Mutex<Option<Session>>,
+    window: WindowGate,
+    pub(crate) job: SubmittedJob,
 }
 
 impl OperationDialogState {
@@ -1144,9 +1147,8 @@ pub struct OperationPayload {
 /// Open the dialog for a complete, verified selection.
 ///
 /// Returns an error when the operation has its own surface (`EditMetadata`,
-/// `OrganizePdf`), the selection is empty, or a dialog is already pending
-/// (the existing one is focused and its files are never replaced). Window
-/// construction failures are reported through the status channel.
+/// `OrganizePdf`), the selection is empty, or a submission is in progress.
+/// A new dialog replaces the previous unsubmitted form and its previews.
 pub fn open(
     app: &AppHandle,
     op: OperationId,
@@ -1159,19 +1161,12 @@ pub fn open(
     let form = form_for(op, files)?;
     let state = app.state::<OperationDialogState>();
     let id = JobId::new().as_uuid().to_string();
-    {
-        let mut session = state.session.lock().expect("operation session lock");
-        if session.is_some() {
-            drop(session);
-            if let Some(window) = app.get_webview_window(LABEL) {
-                let _ = window.set_focus();
-            }
-            return Err("Finish or cancel the open operation dialog first".into());
-        }
-        if app.get_webview_window(LABEL).is_some() {
-            return Err("The operation dialog is still closing; try again".into());
-        }
-        *session = Some(Session {
+    state.job.replace(
+        app,
+        LABEL,
+        &state.session,
+        |current| current.submitting.then(|| operation_label(current.op)),
+        || Session {
             id: id.clone(),
             op,
             files: files.to_vec(),
@@ -1181,8 +1176,8 @@ pub fn open(
             ready_cancel: None,
             submitting: false,
             preview_cancel: CancellationToken::new(),
-        });
-    }
+        },
+    )?;
 
     // WebView2 creation inside an event callback can deadlock; build on a worker.
     let handle = app.clone();
@@ -1190,8 +1185,15 @@ pub fn open(
     let started = std::thread::Builder::new()
         .name("entropy-operation-window".into())
         .spawn(move || {
-            if let Err(error) = build_window(&handle, &worker_id, op) {
-                handle.state::<OperationDialogState>().revoke(&worker_id);
+            let state = handle.state::<OperationDialogState>();
+            if let Err(error) = state.window.build(
+                &handle,
+                LABEL,
+                &worker_id,
+                || is_pending(&handle, &worker_id),
+                || build_window(&handle, &worker_id, op),
+            ) {
+                state.revoke(&worker_id);
                 actions::status_error(
                     &handle,
                     &format!("Could not open the {} dialog: {error}", operation_label(op)),
@@ -1354,7 +1356,10 @@ pub fn operation_payload(
 ) -> Result<OperationPayload, String> {
     require_window(&window)?;
     let session = state.session.lock().expect("operation session lock");
-    let session = session.as_ref().ok_or("No operation dialog is active")?;
+    let session = session
+        .as_ref()
+        .filter(|s| state.window.owns(&s.id))
+        .ok_or("No operation dialog is active")?;
     let defaults = actions::output_spec(
         &session.settings,
         &OperationOptions::Inspect,
@@ -1448,7 +1453,7 @@ pub fn operation_submit(
         if !current.as_ref().is_some_and(|s| s.id == session) {
             return Err("This operation dialog is no longer active".to_string());
         }
-        actions::submit_request(&app, request)?;
+        state.job.submit(&app, request, operation_label(op))?;
         *current = None;
         Ok(())
     })();

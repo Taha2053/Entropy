@@ -332,7 +332,9 @@ fn begin(id: u64, start: Instant) {
         cancel_drag(drag, "new gesture");
     }
     let overlays = current(id, |state| {
-        if !state.pointer || state.overlays.is_empty() || state.app.state::<AppState>().is_paused()
+        if !state.pointer
+            || state.overlays.is_empty()
+            || state.app.state::<AppState>().blocks_gesture(&state.app)
         {
             return None;
         }

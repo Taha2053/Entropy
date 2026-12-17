@@ -905,6 +905,15 @@ mod tests {
             })
         );
         assert_eq!(*sm.state(), State::Idle);
+
+        // Release may have opened More. Focus loss and the next click or
+        // Escape belong to that page, not to the completed hold.
+        input.is_file_manager_active = false;
+        input.buttons_and_keys.any_pointer_button = true;
+        assert_eq!(sm.poll(input, Duration::from_millis(420)), None);
+        input.buttons_and_keys.any_pointer_button = false;
+        input.buttons_and_keys.key_escape = true;
+        assert_eq!(sm.poll(input, Duration::from_millis(440)), None);
     }
 
     #[test]

@@ -799,9 +799,6 @@ impl XdndWorker {
     }
 
     fn handle_owner_change(&mut self, owner: Window) -> Result<(), XdndError> {
-        if !self.enabled {
-            return Ok(());
-        }
         if owner == x11rb::NONE {
             if self.is_tracking_drag() {
                 self.cancel_active(CancelReason::SourceCancelled);
@@ -898,24 +895,36 @@ impl XdndWorker {
                 .as_ref()
                 .map(|candidate| (candidate.origin, candidate.owner_seen))
                 .expect("candidate checked");
-            let dx = i64::from(point.x - origin.x);
-            let dy = i64::from(point.y - origin.y);
-            let threshold = i64::from(self.config.motion_threshold_px);
-            if dx * dx + dy * dy >= threshold * threshold
-                && owner_seen.elapsed() >= self.config.hover_delay
-            {
-                let threshold_crossed = Instant::now();
-                self.map_target(point)?;
-                let owner_to_map = owner_seen.elapsed();
-                let threshold_to_map = threshold_crossed.elapsed();
-                eprintln!(
-                    "[drag] target-mapped owner_to_map_ms={:.3} threshold_to_map_ms={:.3} anchor={},{}",
-                    owner_to_map.as_secs_f64() * 1000.0,
-                    threshold_to_map.as_secs_f64() * 1000.0,
-                    point.x,
-                    point.y
-                );
-                self.emit(TriggerEvent::Started { anchor: point });
+            use super::trigger::{DragDecision, drag_decision};
+            match drag_decision(
+                origin,
+                point,
+                self.config.motion_threshold_px,
+                owner_seen.elapsed(),
+                self.config.hover_delay,
+                !self.enabled,
+            ) {
+                DragDecision::Wait => return Ok(()),
+                DragDecision::NotifyPaused => {
+                    self.candidate = None;
+                    self.identity.reset();
+                    self.emit(TriggerEvent::PausedGesture);
+                    return Ok(());
+                }
+                DragDecision::Start => {
+                    let threshold_crossed = Instant::now();
+                    self.map_target(point)?;
+                    let owner_to_map = owner_seen.elapsed();
+                    let threshold_to_map = threshold_crossed.elapsed();
+                    eprintln!(
+                        "[drag] target-mapped owner_to_map_ms={:.3} threshold_to_map_ms={:.3} anchor={},{}",
+                        owner_to_map.as_secs_f64() * 1000.0,
+                        threshold_to_map.as_secs_f64() * 1000.0,
+                        point.x,
+                        point.y
+                    );
+                    self.emit(TriggerEvent::Started { anchor: point });
+                }
             }
         }
 

@@ -23,7 +23,7 @@ use crate::desktop_trigger::state_machine::{
     CategoryPolicy, HoldStateMachine, ModifierBindings, PollInput, State, StateMachineConfig,
     TriggerCommand,
 };
-use crate::desktop_trigger::trigger::{DropPermit, Trigger, TriggerEvent};
+use crate::desktop_trigger::trigger::{DropPermit, Trigger, TriggerEvent, poll_hold};
 use crate::desktop_trigger::x11::{DesktopSessionType, X11Client, detect_session_type};
 use crate::desktop_trigger::xdnd::{XdndConfig, XdndController};
 
@@ -39,6 +39,7 @@ pub enum DaemonUiResponse {
 /// Messages sent from the background desktop trigger thread to the UI thread.
 #[derive(Debug, Clone)]
 pub enum DaemonUiMessage {
+    PausedGesture,
     ShowOverlay {
         root_x: i32,
         root_y: i32,
@@ -241,17 +242,13 @@ fn run_daemon_loop(
             previous_pause = Some(paused);
         }
 
-        // A global pause disables every trigger, including owner-change detection.
-        if paused {
-            if was_shown || drag_active {
-                let _ = ui_sender.send(DaemonUiMessage::CancelOverlay);
-                was_shown = false;
-                drag_active = false;
-                pending_drop_id = None;
-            }
+        // Cancel an existing overlay, but keep detecting fresh gestures.
+        if paused && (was_shown || drag_active) {
+            let _ = ui_sender.send(DaemonUiMessage::CancelOverlay);
+            was_shown = false;
+            drag_active = false;
+            pending_drop_id = None;
             sm.reset_to_idle();
-            thread::sleep(Duration::from_millis(50));
-            continue;
         }
 
         if let Some(xdnd) = xdnd_controller.as_ref() {
@@ -274,6 +271,12 @@ fn run_daemon_loop(
             }
             while let Some(event) = xdnd.try_recv_event() {
                 match event {
+                    TriggerEvent::PausedGesture | TriggerEvent::Started { .. } if paused => {
+                        if first_enabled_category(&policy).is_some() {
+                            let _ = ui_sender.send(DaemonUiMessage::PausedGesture);
+                        }
+                    }
+                    TriggerEvent::PausedGesture => {}
                     TriggerEvent::Started { anchor, .. } => {
                         pending_drop_id = None;
                         if was_shown {
@@ -433,7 +436,7 @@ fn run_daemon_loop(
             buttons_and_keys: snapshot.button_cancel_snapshot(),
         };
 
-        let cmd = sm.poll(poll_input, now);
+        let cmd = poll_hold(&mut sm, poll_input, now, paused, &ui_sender);
 
         if let Some(command) = cmd {
             match command {

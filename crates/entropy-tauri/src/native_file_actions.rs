@@ -31,6 +31,7 @@ const QUEUE_CAPACITY: usize = 16;
 
 /// True while the Move folder picker is open.
 static PICKER_ACTIVE: AtomicBool = AtomicBool::new(false);
+const MOVE_TITLE: &str = "Choose move destination";
 
 struct FileActionTask {
     app: AppHandle,
@@ -96,7 +97,7 @@ pub fn duplicate(app: &AppHandle, paths: &[PathBuf]) -> Result<(), String> {
 /// arrives as a status event.
 pub fn start_move(app: &AppHandle, paths: &[PathBuf]) -> Result<(), String> {
     let paths = validated(paths)?;
-    let guard = PickerGuard::acquire()?;
+    let guard = PickerGuard::acquire().inspect_err(|_| present_move_picker(app))?;
     let initial_directory = paths
         .first()
         .and_then(|path| path.parent())
@@ -107,7 +108,7 @@ pub fn start_move(app: &AppHandle, paths: &[PathBuf]) -> Result<(), String> {
         completed: false,
         _guard: guard,
     };
-    status_info(app, "Choose move destination");
+    status_info(app, MOVE_TITLE);
     pick_move_folder(app, initial_directory, completion)
 }
 
@@ -120,7 +121,7 @@ fn pick_move_folder(
     let mut dialog = app
         .dialog()
         .file()
-        .set_title("Choose move destination")
+        .set_title(MOVE_TITLE)
         .set_can_create_directories(true);
     if let Some(directory) = initial_directory {
         dialog = dialog.set_directory(directory);
@@ -145,7 +146,7 @@ fn pick_move_folder(
         // Holding a modifier does not give GDK an activation timestamp; present
         // this exact dialog using the same explicit-user activation as settings.
         let dialog = gtk::FileChooserDialog::with_buttons(
-            Some("Choose move destination"),
+            Some(MOVE_TITLE),
             None::<&gtk::Window>,
             gtk::FileChooserAction::SelectFolder,
             &[
@@ -186,6 +187,50 @@ fn pick_move_folder(
     .map_err(|error| error.to_string())
 }
 
+#[cfg(target_os = "linux")]
+fn present_move_picker(app: &AppHandle) {
+    let _ = app.run_on_main_thread(|| {
+        use gtk::prelude::*;
+        if let Some(dialog) = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<gtk::FileChooserDialog>().ok())
+            .find(|dialog| dialog.title().as_deref() == Some(MOVE_TITLE))
+        {
+            let _ = crate::native_window::present_native(dialog.upcast_ref());
+        }
+    });
+}
+
+#[cfg(windows)]
+fn present_move_picker(_: &AppHandle) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GetWindowThreadProcessId, IsIconic, SW_RESTORE, SetForegroundWindow,
+        ShowWindowAsync,
+    };
+    use windows::core::{HSTRING, w};
+
+    // The plugin owns the IFileDialog, not a Tauri label. Only activate our
+    // own common dialog, never an unrelated window with the same caption.
+    let title = HSTRING::from(MOVE_TITLE);
+    let mut after = None;
+    // SAFETY: FindWindowExW returns borrowed HWNDs. No handle is retained;
+    // the title and PID storage remain live for their respective calls.
+    unsafe {
+        while let Ok(hwnd) = FindWindowExW(None, after, w!("#32770"), &title) {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == std::process::id() {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+                break;
+            }
+            after = Some(hwnd);
+        }
+    }
+}
+
 /// Holds the single-flight picker slot; released on every exit path.
 struct PickerGuard;
 
@@ -194,7 +239,7 @@ impl PickerGuard {
         PICKER_ACTIVE
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map(|_| Self)
-            .map_err(|_| "A move destination is already being chosen".to_string())
+            .map_err(|_| "Move is waiting for a destination. Choose a folder or cancel the open picker first.".to_string())
     }
 }
 

@@ -227,7 +227,7 @@ fn overlay_worker(app: AppHandle, receiver: Receiver<QueuedOverlay>) {
         if let Err(error) = prepare_overlay(&app, request)
             && !app.state::<LaunchState>().stopping.load(Ordering::Acquire)
         {
-            crate::main_window_error(&app, &error);
+            crate::show_error_dialog(&app, "Could not open the Entropy wheel", &error);
         }
     }
 }
@@ -277,7 +277,7 @@ fn prepare_overlay(app: &AppHandle, request: PendingOverlay) -> Result<(), Strin
             )
         });
         if let Err(error) = result {
-            crate::main_window_error(&handle, &error);
+            crate::show_error_dialog(&handle, "Could not open the Entropy wheel", &error);
         }
     })
     .map_err(|error| error.to_string())

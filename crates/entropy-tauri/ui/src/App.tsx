@@ -1,11 +1,11 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { ChartPie, House, Keyboard, ListTodo, Settings as SettingsIcon, SlidersHorizontal, SunMoon } from "lucide-react";
+import { ChartPie, CirclePause, House, Keyboard, ListTodo, Settings as SettingsIcon, SlidersHorizontal, SunMoon } from "lucide-react";
 import { HistoryView, JobActions } from "@/components/app/HistoryView";
 import { AppearancePage, GeneralPage, JobSettings, PAGE_FIELDS, ProcessingPage, WheelPage } from "@/components/app/PreferencesPages";
 import { ShortcutsPage, useShortcutEditor } from "@/components/app/ShortcutsPage";
 import { WelcomeView } from "@/components/app/WelcomeView";
-import { Button, ConfirmPopover, PageScroll, TitleBar, Toast, ToastStack, WindowFrame } from "@/components/ui";
+import { Button, ConfirmPopover, PageScroll, SettingsRow, TitleBar, Toast, ToastStack, WindowFrame } from "@/components/ui";
 import { useEntropy, type Job } from "@/hooks/useEntropy";
 import { useLocalShortcuts } from "@/hooks/useLocalShortcuts";
 import { useInstantSettings } from "@/hooks/useSettingsDraft";
@@ -152,6 +152,11 @@ function Shell({ wordmark, info, backend, jobs, clearJobs, push }: {
       </nav>
       <PageScroll key={page} className="main-scroll">
         <main aria-label={label} key={page === "welcome" ? page : formVersion[page] ?? 0}>
+          {settings.triggers_paused && <SettingsRow className="main-pause-banner"
+            label={<span className="main-icon-label" role="status"><CirclePause aria-hidden="true" />Wheel triggers are paused</span>}
+            error={page === "general" ? undefined : errors.triggers_paused}>
+            <Button variant="primary" onClick={() => model.set("triggers_paused", false)}>Resume</Button>
+          </SettingsRow>}
           {errors[`reset-${page}`] && <p className="ctl-error main-reset-error" role="alert">{errors[`reset-${page}`]}</p>}
           {content}
         </main>

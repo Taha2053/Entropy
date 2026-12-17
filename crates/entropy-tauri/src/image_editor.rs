@@ -33,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 use crate::actions;
 use crate::operation_dialogs;
 use crate::state::AppState;
+use crate::tool_window::{SubmittedJob, WindowGate};
 
 /// Label of the dedicated editor window.
 pub const LABEL: &str = "image-editor";
@@ -148,15 +149,15 @@ impl Drop for Session {
 #[derive(Default)]
 pub struct ImageEditorState {
     session: Mutex<Option<Session>>,
+    window: WindowGate,
+    pub(crate) job: SubmittedJob,
 }
 
 impl ImageEditorState {
     /// Drop the session only if it is still `id`.
-    pub(crate) fn revoke(&self, id: &str) {
+    fn revoke(&self, id: &str) -> bool {
         let mut session = self.session.lock().expect("image editor session lock");
-        if session.as_ref().is_some_and(|s| s.id == id) {
-            *session = None;
-        }
+        session.take_if(|s| s.id == id).is_some()
     }
 
     fn is_pending(&self, id: &str) -> bool {
@@ -221,7 +222,7 @@ fn load_preview(path: &Path, cancel: &CancellationToken) -> Result<Loaded, Strin
 ///
 /// Returns an error if the selection is not exactly one decodable-format
 /// raster image (use [`supports`] to route to the numeric dialog) or an
-/// editor is already pending. Decoding and window construction run on a
+/// edit is being applied. Decoding and window construction run on a
 /// worker; if the preview cannot be decoded the numeric operation dialog
 /// opens instead (so `Ok` means "an editor surface is on its way"). Failures
 /// after this point are reported through the status channel.
@@ -242,20 +243,12 @@ pub fn open(
     let state = app.state::<ImageEditorState>();
     let id = JobId::new().as_uuid().to_string();
     let cancel = CancellationToken::new();
-    {
-        let mut session = state.session.lock().expect("image editor session lock");
-        if let Some(current) = session.as_ref() {
-            let ready = current.ready;
-            drop(session);
-            if ready && let Some(window) = app.get_webview_window(LABEL) {
-                let _ = crate::native_window::present(&window);
-            }
-            return Err("Finish or cancel the open image editor first".into());
-        }
-        if app.get_webview_window(LABEL).is_some() {
-            return Err("The image editor is still closing; try again".into());
-        }
-        *session = Some(Session {
+    state.job.replace(
+        app,
+        LABEL,
+        &state.session,
+        |current| current.submitting.then(|| current.mode.title()),
+        || Session {
             id: id.clone(),
             mode,
             file: file.clone(),
@@ -264,8 +257,8 @@ pub fn open(
             submitting: false,
             ready_cancel: None,
             cancel: cancel.clone(),
-        });
-    }
+        },
+    )?;
 
     // Decoding and WebView construction both happen on a worker: WebView2
     // creation inside an event callback can deadlock.
@@ -273,7 +266,22 @@ pub fn open(
     let worker_id = id.clone();
     let started = std::thread::Builder::new()
         .name("entropy-image-editor-window".into())
-        .spawn(move || prepare(&handle, &worker_id, mode, &file, &cancel));
+        .spawn(move || {
+            let state = handle.state::<ImageEditorState>();
+            if let Err(error) = state.window.build(
+                &handle,
+                LABEL,
+                &worker_id,
+                || state.is_pending(&worker_id),
+                || prepare(&handle, &worker_id, mode, &file, &cancel),
+            ) {
+                state.revoke(&worker_id);
+                actions::status_error(
+                    &handle,
+                    &format!("Could not open the {} editor: {error}", mode.title()),
+                );
+            }
+        });
     if let Err(error) = started {
         state.revoke(&id);
         return Err(format!("Could not open the image editor: {error}"));
@@ -282,42 +290,38 @@ pub fn open(
 }
 
 /// Worker: decode, then build the window, or fall back to the numeric dialog.
-fn prepare(app: &AppHandle, id: &str, mode: Mode, file: &DetectedFile, cancel: &CancellationToken) {
+fn prepare(
+    app: &AppHandle,
+    id: &str,
+    mode: Mode,
+    file: &DetectedFile,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
     let state = app.state::<ImageEditorState>();
     let loaded = match load_preview(&file.path, cancel) {
         Ok(loaded) => loaded,
         Err(_) => {
             // Revoked while decoding: nothing to show.
-            if !state.is_pending(id) {
-                return;
+            if !state.revoke(id) {
+                return Ok(());
             }
-            state.revoke(id);
             let settings = app.state::<AppState>().settings();
-            if let Err(error) = operation_dialogs::open(
+            return operation_dialogs::open(
                 app,
                 mode.operation(),
                 std::slice::from_ref(file),
                 &settings,
-            ) {
-                actions::status_error(app, &error);
-            }
-            return;
+            );
         }
     };
     {
         let mut session = state.session.lock().expect("image editor session lock");
         match session.as_mut() {
             Some(session) if session.id == id => session.loaded = Some(loaded),
-            _ => return,
+            _ => return Ok(()),
         }
     }
-    if let Err(error) = build_window(app, id, mode) {
-        state.revoke(id);
-        actions::status_error(
-            app,
-            &format!("Could not open the {} editor: {error}", mode.title()),
-        );
-    }
+    build_window(app, id, mode)
 }
 
 fn build_window(app: &AppHandle, id: &str, mode: Mode) -> Result<(), String> {
@@ -519,7 +523,10 @@ pub fn image_editor_payload(
 ) -> Result<ImagePayload, String> {
     require_window(&window)?;
     let session = state.session.lock().expect("image editor session lock");
-    let session = session.as_ref().ok_or("No image editor is active")?;
+    let session = session
+        .as_ref()
+        .filter(|s| state.window.owns(&s.id))
+        .ok_or("No image editor is active")?;
     let loaded = session
         .loaded
         .as_ref()
@@ -632,7 +639,7 @@ pub fn image_editor_submit(
         if !current.as_ref().is_some_and(|s| s.id == session) {
             return Err("This image editor is no longer active".to_string());
         }
-        actions::submit_request(&app, request)?;
+        state.job.submit(&app, request, mode.title())?;
         *current = None;
         Ok(())
     })();

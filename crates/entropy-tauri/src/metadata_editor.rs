@@ -21,6 +21,7 @@ use tauri::{
 
 use crate::actions;
 use crate::state::AppState;
+use crate::tool_window::{SubmittedJob, WindowGate};
 
 /// Label of the dedicated dialog window.
 pub const LABEL: &str = "metadata";
@@ -148,6 +149,8 @@ struct Session {
 #[derive(Default)]
 pub struct MetadataEditorState {
     session: Mutex<Option<Session>>,
+    window: WindowGate,
+    pub(crate) job: SubmittedJob,
 }
 
 impl MetadataEditorState {
@@ -226,7 +229,7 @@ fn collect_changes(
 }
 
 /// Open the editor for a complete, validated selection. Returns an error if
-/// the selection is unsupported or an editor is already pending; window
+/// the selection is unsupported or metadata is being saved; window
 /// construction failures are reported through the status channel.
 pub fn open(app: &AppHandle, paths: &[PathBuf], detected: &[DetectedFile]) -> Result<(), String> {
     if paths.is_empty() || detected.len() != paths.len() || !supports(detected) {
@@ -243,20 +246,13 @@ pub fn open(app: &AppHandle, paths: &[PathBuf], detected: &[DetectedFile]) -> Re
     }
     let state = app.state::<MetadataEditorState>();
     let id = JobId::new().as_uuid().to_string();
-    {
-        let mut session = state.session.lock().expect("metadata session lock");
-        if session.is_some() {
-            drop(session);
-            if let Some(window) = app.get_webview_window(LABEL) {
-                let _ = window.set_focus();
-            }
-            return Err("Finish or cancel the open metadata editor first".into());
-        }
-        if app.get_webview_window(LABEL).is_some() {
-            return Err("The metadata editor is still closing; try again".into());
-        }
-        let many = detected.len() > 1;
-        *session = Some(Session {
+    let many = detected.len() > 1;
+    state.job.replace(
+        app,
+        LABEL,
+        &state.session,
+        |current| current.submitting.then_some("Edit Metadata"),
+        || Session {
             id: id.clone(),
             paths: paths.to_vec(),
             kind: detected[0].kind,
@@ -272,20 +268,33 @@ pub fn open(app: &AppHandle, paths: &[PathBuf], detected: &[DetectedFile]) -> Re
             originals: Vec::new(),
             ready: false,
             submitting: false,
-        });
-    }
+        },
+    )?;
 
     // Reading current values and constructing the WebView both happen on a
     // worker: WebView2 creation inside an event callback can deadlock.
     let first = detected[0].clone();
-    let many = detected.len() > 1;
     let handle = app.clone();
     let worker_id = id.clone();
     let started = std::thread::Builder::new()
         .name("entropy-metadata-window".into())
         .spawn(move || {
-            if let Err(error) = build_window(&handle, &worker_id, &first, many) {
-                handle.state::<MetadataEditorState>().revoke(&worker_id);
+            let state = handle.state::<MetadataEditorState>();
+            if let Err(error) = state.window.build(
+                &handle,
+                LABEL,
+                &worker_id,
+                || {
+                    state
+                        .session
+                        .lock()
+                        .expect("metadata session lock")
+                        .as_ref()
+                        .is_some_and(|s| s.id == worker_id)
+                },
+                || build_window(&handle, &worker_id, &first, many),
+            ) {
+                state.revoke(&worker_id);
                 actions::status_error(
                     &handle,
                     &format!("Could not open the metadata editor: {error}"),
@@ -389,7 +398,7 @@ pub fn metadata_payload(
     let session = state.session.lock().expect("metadata session lock");
     let session = session
         .as_ref()
-        .filter(|session| !session.originals.is_empty())
+        .filter(|session| state.window.owns(&session.id) && !session.originals.is_empty())
         .ok_or("No metadata editor is active")?;
     Ok(MetadataPayload {
         session: session.id.clone(),
@@ -474,20 +483,21 @@ pub fn metadata_submit(
         Ok(request)
     })?;
 
-    match actions::submit_request(&app, request) {
-        Ok(()) => {
-            state.revoke(&session);
-            let _ = window.close();
-            Ok(())
-        }
-        Err(error) => {
-            let mut current = state.session.lock().expect("metadata session lock");
-            if let Some(current) = current.as_mut().filter(|s| s.id == session) {
-                current.submitting = false;
-            }
-            Err(error)
-        }
+    // As in the other editors, a cancellation before admission must not
+    // submit work after the session has been replaced.
+    let mut slot = state.session.lock().expect("metadata session lock");
+    let current = slot
+        .as_mut()
+        .filter(|s| s.id == session)
+        .ok_or("This metadata editor is no longer active")?;
+    if let Err(error) = state.job.submit(&app, request, "Edit Metadata") {
+        current.submitting = false;
+        return Err(error);
     }
+    *slot = None;
+    drop(slot);
+    let _ = window.close();
+    Ok(())
 }
 
 #[cfg(test)]

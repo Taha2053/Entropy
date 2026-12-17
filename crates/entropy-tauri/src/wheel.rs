@@ -7,7 +7,7 @@
 //!
 //! Two session kinds share the window but never each other's input. A native
 //! hold or drag is fed only by the trigger daemon's gesture messages. An
-//! explicit standalone launch (CLI file arguments) is fed only by renderer
+//! explicit launch or a More page opened on release is fed only by renderer
 //! input that carries the session's opaque token; daemon update, release,
 //! category and cancel messages are ignored while it is on screen.
 
@@ -83,7 +83,7 @@ pub enum SessionKind {
     /// Trigger-daemon hold or drag; only native gesture messages feed it.
     #[default]
     Native,
-    /// Explicit CLI launch; only token-checked renderer input feeds it.
+    /// Explicit launch or overflow page; only token-checked renderer input feeds it.
     Standalone(StandaloneToken),
 }
 
@@ -155,6 +155,7 @@ pub enum StandaloneInput {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum StandaloneEffect {
     None,
+    Present,
     Select(usize),
     /// Page or category changed: send the renderer a fresh payload.
     Redraw,
@@ -283,32 +284,25 @@ impl WheelState {
     }
 
     fn set_entries(&mut self, items: Vec<WheelItem>) {
-        let mut entries = items
-            .iter()
-            .cloned()
-            .map(WheelEntry::Item)
-            .collect::<Vec<_>>();
-        self.overflow.clear();
-        if entries.len() > MAX_WEDGES {
-            entries.truncate(MAX_WEDGES - 1);
+        self.set_page(items.into_iter().map(WheelEntry::Item).collect());
+    }
+
+    fn set_page(&mut self, mut entries: Vec<WheelEntry>) {
+        self.overflow = if entries.len() > MAX_WEDGES {
+            let remaining = entries.split_off(MAX_WEDGES - 1);
             entries.push(WheelEntry::MoreActions);
-            self.overflow = items
-                .into_iter()
-                .skip(MAX_WEDGES - 1)
-                .map(WheelEntry::Item)
-                .collect();
-        }
+            remaining
+        } else {
+            Vec::new()
+        };
         self.entries = entries;
-        self.selected = usize::from(!self.entries.is_empty());
+        self.selected = usize::from(self.entries.len() > 1);
         self.hover = -1;
     }
 
-    /// Replace the displayed page with the overflow actions (the "More" wedge).
     fn show_overflow_page(&mut self) {
         let remaining = std::mem::take(&mut self.overflow);
-        self.entries = remaining;
-        self.selected = usize::from(!self.entries.is_empty());
-        self.hover = -1;
+        self.set_page(remaining);
     }
 
     fn displayed_items(&self) -> Vec<WheelItem> {
@@ -408,8 +402,28 @@ impl WheelState {
         std::mem::take(&mut self.kind).is_standalone()
     }
 
-    fn clamp_selected(&mut self) {
-        self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+    /// Keep the selection, but detach from the gesture and wait for the normal
+    /// wheel's renderer to acknowledge its new input token before taking focus.
+    fn begin_standalone(&mut self) {
+        self.reset_session();
+        self.kind = SessionKind::Standalone(StandaloneToken::generate());
+        self.paths_ready = true;
+    }
+
+    fn release_native(&mut self, root_x: i32, root_y: i32, scale: f64) -> Option<WheelAction> {
+        let HitZone::Wedge(index) = self.zone_at(root_x, root_y, scale) else {
+            return None;
+        };
+        let action = self.action_at(index)?;
+        if action == WheelAction::More {
+            // A Wayland drag may have only the passive monitor surface ready.
+            if !self.frontend_ready {
+                return None;
+            }
+            self.begin_standalone();
+            self.show_overflow_page();
+        }
+        Some(action)
     }
 
     fn select_standalone(&mut self, index: usize) -> StandaloneEffect {
@@ -425,7 +439,6 @@ impl WheelState {
         match self.action_at(index) {
             Some(WheelAction::More) => {
                 self.show_overflow_page();
-                self.clamp_selected();
                 StandaloneEffect::Redraw
             }
             Some(action) => {
@@ -461,7 +474,6 @@ impl WheelState {
         let items = available_items(category, &self.detected, settings);
         self.category = category;
         self.set_entries(items);
-        self.clamp_selected();
         StandaloneEffect::Redraw
     }
 
@@ -473,6 +485,10 @@ impl WheelState {
         settings: &Settings,
     ) -> StandaloneEffect {
         match input {
+            StandaloneInput::Ready if !self.shown => {
+                self.shown = true;
+                StandaloneEffect::Present
+            }
             StandaloneInput::Ready => StandaloneEffect::None,
             StandaloneInput::Move { x, y } => match self.zone_at_local(x, y) {
                 HitZone::Wedge(index) => self.select_standalone(index),
@@ -1071,7 +1087,8 @@ pub fn switch_category(app: &tauri::AppHandle, category: WheelCategory) {
     }
 }
 
-/// Release over a wedge: execute its action. Center or outside cancels.
+/// A release executes an action or accepts the drop into a clickable More
+/// page. Center or outside cancels.
 pub fn release(app: &tauri::AppHandle, root_x: i32, root_y: i32) -> Option<WheelAction> {
     let app_state = app.state::<AppState>();
     let mut state = app_state.wheel.lock().expect("wheel lock");
@@ -1083,41 +1100,43 @@ pub fn release(app: &tauri::AppHandle, root_x: i32, root_y: i32) -> Option<Wheel
     if !state.shown || !state.paths_ready {
         return None;
     }
-    let index = match state.zone_at(root_x, root_y, scale) {
-        HitZone::Wedge(index) => index,
-        HitZone::Center | HitZone::Outside => {
-            state.drag_active = false;
-            state.paths_ready = false;
-            state.shown = false;
-            drop(state);
-            hide(app);
-            return None;
-        }
-    };
-    let action = state.action_at(index);
+    let action = state.release_native(root_x, root_y, scale);
     if action == Some(WheelAction::More) {
-        if state.wayland_anchor.is_some() {
-            // A Wayland drop is terminal and cannot continue an overflow page.
-            return None;
-        }
-        state.show_overflow_page();
-        let payload = payload_for(&state, true, state.drag_active);
-        emit_wheel(&window, "wheel:show", payload);
+        let payload = payload_for(&state, true, false);
+        drop(state);
+        // The Wayland monitor surface is permanently input-transparent. Retire
+        // it before the drop adapter tears down its targets, and use the same
+        // focusable toplevel as an explicit launch.
+        let target = if window.label() == WAYLAND_WINDOW {
+            hide_window(&window, false);
+            let Some(target) = app.get_webview_window("wheel") else {
+                dismiss(app);
+                return None;
+            };
+            let (width, height) = window_size(payload.size);
+            if target
+                .set_size(tauri::LogicalSize::new(width, height))
+                .is_err()
+            {
+                dismiss(app);
+                return None;
+            }
+            target
+        } else {
+            window
+        };
+        start_standalone_input(&target, payload).ok()?;
         crate::sound::play_wheel_switch_sound();
-        return Some(WheelAction::More);
+        return action;
     }
-    let paths = state.paths.clone();
-    state.drag_active = false;
-    state.paths_ready = false;
-    state.shown = false;
+    let paths = std::mem::take(&mut state.paths);
+    state.reset_session();
     drop(state);
-    hide(app);
+    hide_window(&window, false);
     if let Some(action) = action {
         crate::actions::execute(app, action, &paths);
-        Some(action)
-    } else {
-        None
     }
+    action
 }
 
 /// Hide the native hold/drag wheel without executing anything. A standalone
@@ -1154,6 +1173,19 @@ fn hide_window(window: &tauri::WebviewWindow, was_standalone: bool) {
         // Back to a passive helper: never focusable for hold or drag.
         let _ = window.set_focusable(false);
     }
+}
+
+fn start_standalone_input(
+    window: &tauri::WebviewWindow,
+    payload: WheelPayload,
+) -> Result<(), String> {
+    window
+        .set_focusable(true)
+        .and_then(|()| window.emit_to(window.label(), "wheel:show", payload))
+        .map_err(|error| {
+            dismiss(window.app_handle());
+            error.to_string()
+        })
 }
 
 /// Show an explicitly requested wheel (CLI file arguments) centered on a
@@ -1195,9 +1227,7 @@ pub fn show_standalone_at(
         if !state.frontend_ready {
             return Err("The wheel is still loading".into());
         }
-        state.reset_session();
-        state.kind = SessionKind::Standalone(StandaloneToken::generate());
-        state.paths_ready = true;
+        state.begin_standalone();
         state.category = category;
         state.size = settings.wheel_size;
         state.opacity = settings.wheel_opacity;
@@ -1206,9 +1236,6 @@ pub fn show_standalone_at(
         state.detected = detected;
         state.paths = paths;
         state.set_entries(items);
-        state.clamp_selected();
-        // Only this explicit launch may take keyboard focus.
-        let _ = window.set_focusable(true);
         let geometry = state.place_at(root_x, root_y, scale);
         if let Err(error) = window
             .set_size(PhysicalSize::new(geometry.2, geometry.3))
@@ -1217,12 +1244,9 @@ pub fn show_standalone_at(
             state.reset_session();
             return Err(error.to_string());
         }
-        // Mapping waits for the renderer's committed input listeners, not a RAF.
-        state.shown = false;
         payload_for(&state, true, false)
     };
-    emit_wheel(&window, "wheel:show", payload);
-    Ok(())
+    start_standalone_input(&window, payload)
 }
 
 /// Renderer input for the current standalone session.
@@ -1247,23 +1271,15 @@ pub fn wheel_standalone_input(
     if !live || !state.paths_ready {
         return Err("The wheel session has ended".into());
     }
-    if matches!(input, StandaloneInput::Ready) {
-        if state.shown {
-            return Ok(());
-        }
-        state.shown = true;
-        drop(state);
-        if let Err(error) = crate::native_window::present(&window) {
-            dismiss(app);
-            return Err(error);
-        }
-        return Ok(());
-    }
-    if !state.shown {
+    if !state.shown && !matches!(input, StandaloneInput::Ready) {
         return Err("The wheel input listeners are still loading".into());
     }
     match state.apply_standalone(input, &settings) {
         StandaloneEffect::None => Ok(()),
+        StandaloneEffect::Present => {
+            drop(state);
+            crate::native_window::present(&window).inspect_err(|_| dismiss(app))
+        }
         StandaloneEffect::Select(index) => {
             drop(state);
             let index = i32::try_from(index).unwrap_or(-1);
@@ -1287,7 +1303,7 @@ pub fn wheel_standalone_input(
             Ok(())
         }
         StandaloneEffect::Execute(action) => {
-            let paths = state.paths.clone();
+            let paths = std::mem::take(&mut state.paths);
             let was_standalone = state.reset_session();
             drop(state);
             hide_window(&window, was_standalone);
@@ -1666,7 +1682,7 @@ mod tests {
         }
     }
 
-    fn standalone_state(count: usize) -> WheelState {
+    fn wheel_with_items(count: usize) -> WheelState {
         let item = WheelItem {
             action: WheelAction::Tool(entropy_core::capabilities::OperationId::Compress),
             label: "Compress",
@@ -1675,13 +1691,121 @@ mod tests {
             description: "Compress",
         };
         let mut state = WheelState {
-            kind: SessionKind::Standalone(StandaloneToken::generate()),
+            frontend_ready: true,
             paths_ready: true,
             shown: true,
             ..WheelState::default()
         };
-        state.set_entries(vec![item; count]);
+        let mut items = vec![item; count];
+        if count > MAX_WEDGES {
+            items[MAX_WEDGES - 1].action =
+                WheelAction::Tool(entropy_core::capabilities::OperationId::Resize);
+        }
+        state.set_entries(items);
         state
+    }
+
+    fn standalone_state(count: usize) -> WheelState {
+        let mut state = wheel_with_items(count);
+        state.kind = SessionKind::Standalone(StandaloneToken::generate());
+        state
+    }
+
+    fn release_more(drag: bool, wayland: bool) -> WheelState {
+        use entropy_core::detection::FileKind;
+        let mut state = wheel_with_items(MAX_WEDGES + 1);
+        state.detected = vec![
+            detected_file(FileKind::Image, "first.png", "image/png"),
+            detected_file(FileKind::Image, "second.png", "image/png"),
+        ];
+        state.paths = state.detected.iter().map(|f| f.path.clone()).collect();
+        state.drag_active = drag;
+        let (x, y) = (600, 400);
+        if wayland {
+            state.origin = (300, 0);
+            state.wayland_anchor = Some(WheelAnchor { x: 300.0, y: 400.0 });
+            state.wayland_extent = (1280.0, 720.0);
+        } else {
+            state.place_at(x, y, 1.0);
+        }
+        // Last slice, one step counterclockwise from twelve o'clock.
+        assert_eq!(
+            state.release_native(x - 62, y - 85, 1.0),
+            Some(WheelAction::More)
+        );
+        assert!(!state.drag_active && state.paths_ready && !state.shown);
+        assert_eq!(state.window_label(), "wheel");
+        let payload = payload_for(&state, true, false);
+        assert!(payload.anchor.is_none());
+        assert!(payload.standalone_token.is_some());
+        assert_eq!(
+            state.apply_standalone(StandaloneInput::Ready, &Settings::default()),
+            StandaloneEffect::Present
+        );
+        state
+    }
+
+    #[test]
+    fn hold_and_drop_more_hand_off_the_selection_to_a_click() {
+        for (drag, wayland) in [(false, false), (true, false), (true, true)] {
+            let mut state = release_more(drag, wayland);
+            let settings = Settings::default();
+            let (x, y) = (DESIGN_CENTER.0, DESIGN_CENTER.1 - 105.0);
+            assert_eq!(
+                state.apply_standalone(StandaloneInput::Move { x, y }, &settings),
+                StandaloneEffect::Select(0)
+            );
+            assert_eq!(
+                state.apply_standalone(StandaloneInput::Release { x, y }, &settings),
+                StandaloneEffect::Execute(WheelAction::Tool(
+                    entropy_core::capabilities::OperationId::Resize
+                ))
+            );
+            assert_eq!(
+                state.paths,
+                [PathBuf::from("first.png"), PathBuf::from("second.png")]
+            );
+        }
+    }
+
+    #[test]
+    fn escape_or_outside_click_cancels_more_and_revokes_input() {
+        for input in [
+            StandaloneInput::Cancel,
+            StandaloneInput::Release { x: 0.0, y: 0.0 },
+        ] {
+            let mut state = release_more(true, true);
+            assert_eq!(
+                state.apply_standalone(input, &Settings::default()),
+                StandaloneEffect::Cancel
+            );
+            assert!(state.reset_session());
+            assert!(!state.shown && !state.paths_ready && state.kind.token().is_none());
+        }
+    }
+
+    #[test]
+    fn overflow_larger_than_a_ring_remains_clickable() {
+        let mut state = standalone_state(MAX_WEDGES * 2);
+        let settings = Settings::default();
+        for _ in 0..2 {
+            assert_eq!(
+                state.apply_standalone(StandaloneInput::Digit { value: 0 }, &settings),
+                StandaloneEffect::Redraw
+            );
+        }
+        assert_eq!(
+            state.apply_standalone(
+                StandaloneInput::Release {
+                    x: DESIGN_CENTER.0,
+                    y: DESIGN_CENTER.1 - 105.0
+                },
+                &settings
+            ),
+            StandaloneEffect::Execute(WheelAction::Tool(
+                entropy_core::capabilities::OperationId::Compress
+            ))
+        );
     }
 
     #[test]

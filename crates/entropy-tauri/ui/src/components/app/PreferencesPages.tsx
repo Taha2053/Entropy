@@ -68,7 +68,7 @@ export function GeneralPage({ model, info }: { model: InstantSettings; info: App
     <SettingsGroup title="Desktop triggers">
       <ToggleSetting model={model} field="select_hold_enabled" label="Open on modifier hold" hint="Hold a modifier over selected files in the file manager." />
       <ToggleSetting model={model} field="drag_trigger_enabled" label="Open while dragging" hint="Drag files and hover to open the wheel as a drop target." />
-      <ToggleSetting model={model} field="triggers_paused" label="Pause wheel triggers" disabled={!hasTriggers} hint="You can also pause or resume from the tray." />
+      <ToggleSetting model={model} field="triggers_paused" label="Pause wheel triggers" disabled={!hasTriggers} hint="Triggers stay paused after a restart. Resume here or from the tray." />
       <DesktopDiagnostics />
     </SettingsGroup>
     <SettingsGroup title="Status">

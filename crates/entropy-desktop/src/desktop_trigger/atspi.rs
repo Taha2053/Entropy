@@ -595,11 +595,13 @@ async fn extract_buttons(
         if let Ok(child_proxy) = accessible_proxy(conn, &child_bus, child_path.as_str()).await {
             let role = child_proxy.get_role_name().await.unwrap_or_default();
             if role.eq_ignore_ascii_case("push button") || role.eq_ignore_ascii_case("combo box") {
-                let qname = query_name(&child_proxy).await.unwrap_or_default();
-                let states = child_proxy.get_state().await.unwrap_or_default();
+                let (qname, states) =
+                    tokio::join!(query_name(&child_proxy), child_proxy.get_state());
+                let states = states.unwrap_or_default();
                 let is_showing = has_state(&states, ATSPI_STATE_SHOWING)
                     || has_state(&states, ATSPI_STATE_VISIBLE);
                 if is_showing || states.is_empty() {
+                    let qname = qname.unwrap_or_default();
                     let trimmed = qname.trim();
                     if !trimmed.is_empty() && trimmed.len() <= MAX_NAME_BYTES {
                         buttons.push(trimmed.to_string());
@@ -1082,9 +1084,11 @@ impl DolphinResolver {
                 Err(_) => continue,
             };
 
-            let role = proxy.get_role_name().await.unwrap_or_default();
-            let name = query_name(&proxy).await.unwrap_or_default();
-            let role_lower = role.to_lowercase();
+            // Pipeline independent reads on this node: serial D-Bus round
+            // trips across the whole frame can exhaust the selection deadline.
+            let (role, name) = tokio::join!(proxy.get_role_name(), query_name(&proxy));
+            let role_lower = role.unwrap_or_default().to_lowercase();
+            let name = name.unwrap_or_default();
             let trimmed_name = name.trim();
             if role_lower == "combo box" || role_lower == "list item" {
                 if trimmed_name.starts_with('/')

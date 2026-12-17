@@ -90,6 +90,12 @@ fn pump(app: AppHandle, receiver: Receiver<DaemonUiMessage>) {
 
 fn handle_message(app: &AppHandle, message: DaemonUiMessage) {
     match message {
+        DaemonUiMessage::PausedGesture => {
+            app.state::<AppState>().blocks_gesture(app);
+        }
+        // Pause may have changed while the daemon was resolving a selection.
+        DaemonUiMessage::ShowOverlay { .. } | DaemonUiMessage::BeginDrag { .. }
+            if app.state::<AppState>().blocks_gesture(app) => {}
         DaemonUiMessage::ShowOverlay {
             root_x,
             root_y,
@@ -156,10 +162,7 @@ pub fn apply_settings(app: &AppHandle, settings: &Settings) {
     }
     {
         let state = app.state::<AppState>();
-        state.triggers_paused.store(
-            settings.triggers_paused,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        state.set_paused(app, settings.triggers_paused);
         if let Some(service) = state.processing.lock().expect("processing lock").as_ref() {
             let _ = service.set_concurrency(settings.concurrency.clamp(1, 64) as usize);
         }

@@ -20,10 +20,13 @@
 - Representative image, audio, video, and PDF operations produce outputs that reopen in an independent validator.
 - Original hashes are unchanged. Existing destinations are never silently replaced. Success follows validation and atomic publication.
 - Progress, per-file status, duration, size difference, errors, cancellation, history, and output access are visible in the application.
+- Opening another operation dialog, image editor or metadata editor replaces the previous window of that kind, including unapplied edits, and cancels its previews. Reopening during a close requires no retry. An apply or submitted job blocks replacement until it completes, fails or is cancelled; the refusal names the running operation.
+- Action errors appear in an Entropy alert even when the main window has never opened and desktop notifications are suppressed. An existing affected tool is brought forward. Routine success messages do not take focus.
 
 ## Milestone 3 — organizer and utilities
 
 - Importing multiple PDFs displays thumbnails lazily without blocking wheel or window input.
+- Repeating Organize PDF appends PDFs to the open document without losing page edits. Other PDF actions replace their own operation dialog, not the organizer. A running export or split refuses another organizer open and identifies the write; reopening after close starts a fresh document.
 - Reorder, insert, delete, duplicate, rotate, multi-select, extract, split, undo, and redo mutate only the manifest.
 - Export preserves selectable text for a generated vector fixture and matches expected page count, order, and rotation.
 - Password-protected input prompts for a password without storing it; wrong passwords remain errors.
@@ -36,6 +39,7 @@
 - The destination negotiates Copy only, rejects unsafe/non-local payloads, preserves source hashes, and unmaps on drop, leave, Escape, source cancel, rejection, or daemon failure.
 - Desktop actions open the preselected overlay with explicit local paths on supported GNOME and KDE installations; Wayland does not advertise a global trigger.
 - File actions: Copy publishes local file references (URI list and GNOME copied-files MIME), Copy Path publishes newline-separated paths, Move requests a destination without mutating sources on cancellation, and the floating shelf supports bounded Copy-only drag-out without deleting originals.
+- A second Move brings the existing native destination picker forward and explains why the new selection was refused. It never replaces the files awaiting a destination.
 - Bluetooth sharing uses the local recipient picker and sends folders as a validated temporary ZIP. A successful transfer requires real Bluetooth hardware and a recipient; picker startup alone is not transfer proof. On Windows, Send via Bluetooth additionally needs a paired phone that accepts OBEX Object Push; `obex` unit tests cover the protocol against a scripted peer, but only a real phone proves the transfer. Terminal opens the selected directory or containing directory.
 - The shelf's X11 edge-placement control is unavailable on Wayland. Missing optional desktop applications must not appear as usable wheel actions.
 - On X11 the floating shelf appears centred on the pointer inside the monitor work area, above other windows on every desktop and without taking focus from the file manager (including under strict window-manager focus-stealing prevention), and it reopens after the user closes it. `overlay::float_shelf_tests` (Xvfb) covers the hold and drag triggers.
@@ -110,6 +114,7 @@ is requested or made by the migration.
 | Surface | Tauri state |
 |---|---|
 | Windowless daemon and tray | Wheel pre-created hidden; main WebView deferred until tray Open, with single-flight creation and reuse. Private-display rapid Open, close/reopen and Quit checks pass; optimized daemon sampling confirms one fewer WebKit process |
+| Paused wheel triggers | Pause survives restart. The tray shows a pause badge, “Entropy — paused” and Resume; Settings shows a Resume banner. On X11, Wayland and Windows a qualifying drag or supported modifier hold must not open the wheel or take the drop. A desktop notice explains how to resume, at most once every five minutes. Short holds, clicks and sub-threshold motion stay silent. |
 | Wheel rendering | Website glass SVG, icons and spring loop reused; native placement and overflow fixes tested. Native show waits for frontend listener/settings readiness; navigation revokes readiness and hides the session |
 | Native hold/drag state machines | Shared `entropy-desktop` extraction; gesture FSMs unchanged. X11 category and hostile XDND probes pass; bounded Copy-offer authorization is rechecked for acceptance and at drop. Complete cross-platform end-to-end parity is not accepted |
 | Settings General/Wheel/Actions/Output/Shortcuts/Advanced | Native numeric typing/bounds, sliders, switch Save/Cancel/reopen, live pause, modifier rejection, compression/collision policies, typed/native output directory, Light/Dark/System, native accent/text choosers, rendered font/text-colour attributes, accessibility readiness, per-kind visibility and complete Reset persistence pass on X11. Legacy/unknown shortcuts and earlier hidden actions survive unrelated saves. Human appearance and native Windows runtime remain open. Dead GTK activation/sticky controls remain stored, not presented as functional |
@@ -217,6 +222,11 @@ and incremental compilation disabled. No installed binary, user service or live
 desktop was replaced. No screenshot, recording or pixel inspection was performed.
 
 ### Additional wheel and processing checks
+
+- With more than ten actions, release the held modifier over **More actions**
+  (X11 or Windows) or drop files there (X11, Windows or Wayland). The next
+  page accepts a click without another gesture and uses the original selection.
+  Escape, a click in the hub or a click outside cancels without running an action.
 
 - Three native wheel regressions pass: cursor-centered placement at scales 1/2,
   overflow mapping and displayed slice centers for every supported wedge count.

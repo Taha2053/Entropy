@@ -24,6 +24,7 @@ mod shortcuts;
 mod sound;
 mod startup;
 mod state;
+mod tool_window;
 mod trigger;
 #[cfg(target_os = "linux")]
 mod wayland;
@@ -32,7 +33,7 @@ mod wheel;
 mod wheel_drop_win32;
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{Emitter, Manager, WindowEvent};
 
 use state::AppState;
@@ -221,21 +222,90 @@ pub fn run() {
         });
 }
 
+struct PauseMenu(MenuItem<tauri::Wry>);
+
+fn pause_label(paused: bool) -> &'static str {
+    if paused {
+        "Resume"
+    } else {
+        "Pause wheel triggers"
+    }
+}
+
+fn tray_tooltip(paused: bool) -> &'static str {
+    if paused {
+        "Entropy — paused"
+    } else {
+        "Entropy"
+    }
+}
+
+/// Draw a high-contrast pause badge on the bundled icon, including Windows'
+/// DPI-specific resource. The original window icon stays untouched.
+fn tray_image(app: &tauri::AppHandle, paused: bool) -> tauri::Result<tauri::image::Image<'_>> {
+    let icon = app
+        .default_window_icon()
+        .ok_or_else(|| tauri::Error::AssetNotFound("default window icon".into()))?;
+    if !paused {
+        return Ok(icon.clone());
+    }
+    let (width, height) = (icon.width(), icon.height());
+    let mut rgba = icon.rgba().to_vec();
+    let radius = (width.min(height) * 5 / 16) as i32;
+    for y in -radius..radius {
+        for x in -radius..radius {
+            let distance = x * x + y * y;
+            if distance > radius * radius {
+                continue;
+            }
+            let bars = (radius / 5..=radius / 2).contains(&x.abs()) && y.abs() <= radius * 3 / 5;
+            let rim = distance >= (radius * 9 / 10).pow(2);
+            let value = if bars || rim { 255 } else { 0 };
+            let row = height - (radius - y) as u32;
+            let col = width - (radius - x) as u32;
+            let offset = ((row * width + col) * 4) as usize;
+            rgba[offset..offset + 4].copy_from_slice(&[value, value, value, 255]);
+        }
+    }
+    Ok(tauri::image::Image::new_owned(rgba, width, height))
+}
+
+fn set_tray_tooltip(tray: &TrayIcon, paused: bool) -> tauri::Result<()> {
+    let text = tray_tooltip(paused);
+    // Tauri's GTK tooltip is a no-op, and set_title changes the panel label.
+    // Set the StatusNotifier Title used by Ayatana hosts for hover text.
+    #[cfg(target_os = "linux")]
+    return tray.with_inner_tray_icon(move |inner| {
+        // SAFETY: tray-icon keeps the indicator alive on this GTK thread.
+        // libappindicator's handle wraps a GObject pointer; borrow a temporary
+        // handle without moving, mutating or dropping the tray's Rust wrapper.
+        let mut indicator = std::mem::ManuallyDrop::new(unsafe { inner.app_indicator().read() });
+        indicator.set_title(text);
+    });
+    #[cfg(not(target_os = "linux"))]
+    tray.set_tooltip(Some(text))
+}
+
+fn update_tray(app: &tauri::AppHandle, paused: bool) -> tauri::Result<()> {
+    app.state::<PauseMenu>().0.set_text(pause_label(paused))?;
+    if let Some(tray) = app.tray_by_id("entropy-tray") {
+        set_tray_tooltip(&tray, paused)?;
+        tray.set_icon(Some(tray_image(app, paused)?))?;
+    }
+    Ok(())
+}
+
 fn install_tray(app: &mut tauri::App) -> tauri::Result<()> {
+    let paused = app.state::<AppState>().is_paused();
     let open = MenuItem::with_id(app, "open", "Open Entropy", true, None::<&str>)?;
-    let pause = MenuItem::with_id(app, "pause", "Pause wheel triggers", true, None::<&str>)?;
+    let pause = MenuItem::with_id(app, "pause", pause_label(paused), true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Entropy", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[&open, &pause, &separator, &quit])?;
 
-    let icon = app
-        .default_window_icon()
-        .cloned()
-        .ok_or_else(|| tauri::Error::AssetNotFound("default window icon".into()))?;
-
-    TrayIconBuilder::with_id("entropy-tray")
-        .icon(icon)
-        .tooltip("Entropy")
+    app.manage(PauseMenu(pause));
+    let tray = TrayIconBuilder::with_id("entropy-tray")
+        .icon(tray_image(app.handle(), paused)?)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -245,7 +315,12 @@ fn install_tray(app: &mut tauri::App) -> tauri::Result<()> {
                     let state = app.state::<AppState>();
                     !state.is_paused()
                 };
-                commands::set_triggers_paused(app.clone(), paused);
+                if let Err(error) = commands::set_triggers_paused(app.clone(), paused) {
+                    actions::status_error(
+                        app,
+                        &format!("Could not change wheel triggers: {error}"),
+                    );
+                }
             }
             "quit" => {
                 // Keep the event loop available while native workers drain UI replies.
@@ -275,7 +350,7 @@ fn install_tray(app: &mut tauri::App) -> tauri::Result<()> {
             }
         })
         .build(app)?;
-    Ok(())
+    set_tray_tooltip(&tray, paused)
 }
 
 /// Closing or cancelling the main window discards unsaved settings edits and
@@ -290,7 +365,7 @@ pub(crate) fn discard_and_hide_main(app: &tauri::AppHandle) {
 fn show_main(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         if let Err(error) = native_window::present(&window) {
-            main_window_error(app, &error);
+            show_error_dialog(app, "Could not open Entropy", &error);
         }
         return;
     }
@@ -326,33 +401,32 @@ fn show_main(app: &tauri::AppHandle) {
             match created {
                 Ok(window) => {
                     if let Err(error) = native_window::present(&window) {
-                        main_window_error(&handle, &error);
+                        show_error_dialog(&handle, "Could not open Entropy", &error);
                     }
                 }
-                Err(error) => main_window_error(&handle, &error),
+                Err(error) => show_error_dialog(&handle, "Could not open Entropy", &error),
             }
         });
     if let Err(error) = started {
         app.state::<AppState>()
             .main_opening
             .store(false, std::sync::atomic::Ordering::Release);
-        main_window_error(app, &error.to_string());
+        show_error_dialog(app, "Could not open Entropy", &error.to_string());
     }
 }
 
-fn main_window_error(app: &tauri::AppHandle, error: &str) {
-    eprintln!("Could not open Entropy: {error}");
+fn show_error_dialog(app: &tauri::AppHandle, title: &'static str, error: &str) {
+    eprintln!("{title}: {error:?}");
     #[cfg(target_os = "linux")]
     {
         let message = error.to_owned();
         if let Err(error) = app.run_on_main_thread(move || {
             use gtk::prelude::*;
             let dialog = gtk::MessageDialog::builder()
-                .title("Could not open Entropy")
+                .title(title)
                 .message_type(gtk::MessageType::Error)
                 .buttons(gtk::ButtonsType::Close)
                 .text(message)
-                .modal(true)
                 .build();
             dialog.connect_response(|dialog, _| {
                 // SAFETY: this is a main-thread-owned native alert with no
@@ -372,7 +446,7 @@ fn main_window_error(app: &tauri::AppHandle, error: &str) {
         use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
         app.dialog()
             .message(error)
-            .title("Could not open Entropy")
+            .title(title)
             .kind(MessageDialogKind::Error)
             .show(|_| {});
     }

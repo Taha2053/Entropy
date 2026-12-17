@@ -9,10 +9,10 @@
 //! chosen, validated and consumed natively.
 //!
 //! There is at most one organizer session. Opening the organizer again while
-//! it is running appends the new PDFs to it. Closing the window (or a failed
-//! load) revokes the session, cancels previews and drops queued imports and any
-//! pending password. A window is never closed while an export or split is
-//! writing, so no work is orphaned.
+//! it is running appends the new PDFs unless exporting or splitting. Closing
+//! the window (or a failed load) revokes the session, cancels previews and
+//! drops queued imports and any pending password. A window is never closed
+//! while an export or split is writing, so no work is orphaned.
 //!
 //! Lock order is always `document` then `ctl`; `thumbs` is never held together
 //! with either of them.
@@ -41,6 +41,7 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 use crate::actions;
+use crate::tool_window::{self, WindowGate};
 
 /// Window label; the renderer-facing commands only work from this window.
 pub const LABEL: &str = "pdf-organizer";
@@ -94,6 +95,16 @@ enum BusyKind {
     Importing,
     Exporting,
     Splitting,
+}
+
+impl BusyKind {
+    fn write_name(self) -> Option<&'static str> {
+        match self {
+            Self::Exporting => Some("PDF export"),
+            Self::Splitting => Some("PDF split"),
+            Self::Choosing | Self::Importing => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -377,7 +388,9 @@ impl Session {
     }
 
     fn publish(&self) {
-        let _ = self.app.emit_to(LABEL, EVENT_VIEW, self.snapshot());
+        if !self.is_closed() {
+            let _ = self.app.emit_to(LABEL, EVENT_VIEW, self.snapshot());
+        }
     }
 
     fn is_closed(&self) -> bool {
@@ -399,13 +412,13 @@ impl Session {
         self.snapshot()
     }
 
-    fn write_in_flight(&self) -> bool {
+    fn write_in_flight(&self) -> Option<&'static str> {
         self.ctl
             .lock()
             .expect("organizer control lock")
             .busy
             .as_ref()
-            .is_some_and(|busy| matches!(busy.kind, BusyKind::Exporting | BusyKind::Splitting))
+            .and_then(|busy| busy.kind.write_name())
     }
 
     /// Claim the single operation slot, or say why it is taken.
@@ -1024,6 +1037,7 @@ fn read_thumbnail(path: &Path) -> Result<Vec<u8>, String> {
 #[derive(Default)]
 pub struct PdfOrganizerState {
     session: Mutex<Option<Arc<Session>>>,
+    window: WindowGate,
 }
 
 impl PdfOrganizerState {
@@ -1052,9 +1066,9 @@ impl PdfOrganizerState {
     }
 }
 
-/// Open the organizer with validated PDFs. When it is already running the files
-/// are appended to it and its window is brought forward. Window construction
-/// failures are reported through the status channel.
+/// Only Organize PDF reaches this window. Keep the open document and append
+/// validated PDFs, except during a write. Other PDF actions use their own
+/// operation dialog and never append to this document.
 pub fn open(app: &AppHandle, paths: &[PathBuf], detected: &[DetectedFile]) -> Result<(), String> {
     if paths.is_empty()
         || detected.len() != paths.len()
@@ -1072,28 +1086,27 @@ pub fn open(app: &AppHandle, paths: &[PathBuf], detected: &[DetectedFile]) -> Re
     }
 
     let state = app.state::<PdfOrganizerState>();
-    let id = JobId::new().as_uuid().to_string();
-    let session = {
+    let id = {
         let mut slot = state.session.lock().expect("organizer session lock");
-        if let Some(existing) = slot.clone() {
-            drop(slot);
-            if existing.is_closed() {
-                return Err("The PDF organizer is still closing; try again".into());
+        if let Some(existing) = slot.as_ref().filter(|session| !session.is_closed()) {
+            if let Some(name) = existing.write_in_flight() {
+                drop(slot);
+                tool_window::focus(app, LABEL);
+                return Err(format!(
+                    "{name} is still running. Wait for it to finish before adding files."
+                ));
             }
             existing.enqueue(validated, None, false);
-            if existing.snapshot_ready()
-                && let Some(window) = app.get_webview_window(LABEL)
-            {
+            let ready = existing.snapshot_ready();
+            drop(slot);
+            if ready && let Some(window) = app.get_webview_window(LABEL) {
                 crate::native_window::present(&window)?;
             }
             return Ok(());
         }
-        if app.get_webview_window(LABEL).is_some() {
-            return Err("The PDF organizer is still closing; try again".into());
-        }
-        let session = new_session(app, id.clone(), validated)?;
-        *slot = Some(Arc::clone(&session));
-        session
+        let id = JobId::new().as_uuid().to_string();
+        *slot = Some(new_session(app, id.clone(), validated)?);
+        id
     };
 
     // WebView2 creation inside an event callback can deadlock; build on a worker.
@@ -1102,8 +1115,15 @@ pub fn open(app: &AppHandle, paths: &[PathBuf], detected: &[DetectedFile]) -> Re
     let started = std::thread::Builder::new()
         .name("entropy-pdf-organizer-window".into())
         .spawn(move || {
-            if let Err(error) = build_window(&handle, &worker_id) {
-                handle.state::<PdfOrganizerState>().revoke(&worker_id);
+            let state = handle.state::<PdfOrganizerState>();
+            if let Err(error) = state.window.build(
+                &handle,
+                LABEL,
+                &worker_id,
+                || state.current(&worker_id).is_some(),
+                || build_window(&handle, &worker_id),
+            ) {
+                state.revoke(&worker_id);
                 actions::status_error(
                     &handle,
                     &format!("Could not open the PDF organizer: {error}"),
@@ -1111,7 +1131,7 @@ pub fn open(app: &AppHandle, paths: &[PathBuf], detected: &[DetectedFile]) -> Re
             }
         });
     if let Err(error) = started {
-        state.revoke(&session.id);
+        state.revoke(&id);
         return Err(format!("Could not open the PDF organizer: {error}"));
     }
     Ok(())
@@ -1202,10 +1222,12 @@ fn build_window(app: &AppHandle, id: &str) -> Result<(), String> {
         match event {
             WindowEvent::CloseRequested { api, .. } => {
                 if let Some(session) = state.current(&window_session)
-                    && session.write_in_flight()
+                    && let Some(name) = session.write_in_flight()
                 {
                     api.prevent_close();
-                    session.fail("Wait for the export to finish before closing.");
+                    session.fail(format!(
+                        "{name} is still running. Wait for it to finish before closing."
+                    ));
                     session.publish();
                 } else {
                     state.revoke(&window_session);
@@ -1300,7 +1322,7 @@ pub fn pdf_organizer_payload(
         .lock()
         .expect("organizer session lock")
         .clone()
-        .filter(|session| !session.is_closed())
+        .filter(|session| state.window.owns(&session.id) && !session.is_closed())
         .ok_or("No PDF organizer is active")?;
     Ok(Payload {
         session: session.id.clone(),
@@ -1784,6 +1806,14 @@ pub async fn pdf_organizer_thumbnail(
 mod tests {
     use super::*;
     use std::io::{Cursor, Write};
+
+    #[test]
+    fn adding_pdfs_waits_only_for_writes_and_names_the_operation() {
+        assert_eq!(BusyKind::Choosing.write_name(), None);
+        assert_eq!(BusyKind::Importing.write_name(), None);
+        assert_eq!(BusyKind::Exporting.write_name(), Some("PDF export"));
+        assert_eq!(BusyKind::Splitting.write_name(), Some("PDF split"));
+    }
 
     fn png_header(width: u32, height: u32) -> Vec<u8> {
         let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
