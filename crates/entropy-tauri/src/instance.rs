@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use interprocess::ConnectWaitMode;
 use interprocess::local_socket::{ConnectOptions, Name, prelude::*};
-#[cfg(unix)]
-use interprocess::local_socket::{GenericNamespaced, ListenerOptions};
+#[cfg(target_os = "linux")]
+use interprocess::local_socket::{GenericFilePath, ListenerOptions};
 
 const MAGIC: &[u8; 8] = b"ENTRCLI1";
 const MAX_FRAME: usize = 4 * 1024 * 1024;
@@ -30,6 +30,11 @@ pub enum Instance {
     Forwarded,
 }
 
+enum Claim {
+    Listen(LocalSocketListener),
+    Forward(LocalSocketStream),
+}
+
 pub struct Primary {
     listener: LocalSocketListener,
     name: Name<'static>,
@@ -45,17 +50,24 @@ pub struct Server {
 pub fn claim_or_forward(invocation: &Invocation) -> Result<Instance, String> {
     let identity = Identity::current().map_err(|error| error.to_string())?;
     let name = identity.name().map_err(|error| error.to_string())?;
-    let options = identity.listener_options(name.clone())?;
-    match options.create_sync() {
-        Ok(listener) => Ok(Instance::Primary(Primary {
+    #[cfg(target_os = "linux")]
+    let outcome = identity
+        .claim(&name)
+        .map_err(|error| format!("Cannot open the Entropy instance: {error}"))?;
+    #[cfg(windows)]
+    let outcome = match identity.listener_options(name.clone())?.create_sync() {
+        Ok(listener) => Claim::Listen(listener),
+        Err(bind_error) => Claim::Forward(connect(name.clone()).map_err(|error| {
+            format!("Cannot open the Entropy instance: {error} (bind: {bind_error})")
+        })?),
+    };
+    match outcome {
+        Claim::Listen(listener) => Ok(Instance::Primary(Primary {
             listener,
             name,
             identity,
         })),
-        Err(bind_error) => {
-            let mut stream = connect(name).map_err(|error| {
-                format!("Cannot open the Entropy instance: {error} (bind: {bind_error})")
-            })?;
+        Claim::Forward(mut stream) => {
             identity
                 .check_server(&stream)
                 .map_err(|error| error.to_string())?;
@@ -311,32 +323,94 @@ fn take_os(cursor: &mut &[u8]) -> io::Result<OsString> {
 }
 
 #[cfg(target_os = "linux")]
-struct Identity(u32);
+struct Identity {
+    uid: u32,
+    path: PathBuf,
+}
+
 #[cfg(target_os = "linux")]
 impl Identity {
     fn current() -> io::Result<Self> {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or(io::ErrorKind::NotFound)?;
+        let scope = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
         // SAFETY: geteuid has no preconditions and does not change credentials.
-        Ok(Self(unsafe { libc::geteuid() }))
+        Self::prepare(
+            unsafe { libc::geteuid() },
+            runtime.as_ref(),
+            scope.as_deref().unwrap_or(&runtime),
+        )
     }
-    fn name(&self) -> io::Result<Name<'static>> {
-        use std::os::unix::ffi::OsStrExt;
-        let scope = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
-            .or_else(|| std::env::var_os("XDG_RUNTIME_DIR"))
-            .or_else(|| std::env::var_os("DISPLAY"))
-            .unwrap_or_default();
+
+    fn prepare(uid: u32, runtime: &std::path::Path, scope: &OsStr) -> io::Result<Self> {
+        use std::os::unix::{
+            ffi::OsStrExt,
+            fs::{DirBuilderExt, MetadataExt},
+        };
+        let check = |dir: &std::path::Path| -> io::Result<()> {
+            let meta = dir.symlink_metadata()?;
+            if !dir.is_absolute()
+                || !meta.is_dir()
+                || meta.uid() != uid
+                || meta.mode() & 0o7777 != 0o700
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        };
+        let runtime = runtime.components().collect::<PathBuf>();
+        check(&runtime)?;
+        let dir = runtime.join("entropy");
+        if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(&dir)
+            && error.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(error);
+        }
+        check(&dir)?;
         let mut hash = 0xcbf29ce484222325_u64;
-        for byte in scope.as_os_str().as_bytes() {
+        for byte in scope.as_bytes() {
             hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
         }
-        format!("entropy-tauri-v1-{}-{hash:x}", self.0)
-            .to_ns_name::<GenericNamespaced>()
+        Ok(Self {
+            uid,
+            path: dir.join(format!("instance-{hash:x}.sock")),
+        })
+    }
+
+    fn name(&self) -> io::Result<Name<'static>> {
+        self.path
+            .as_path()
+            .to_fs_name::<GenericFilePath>()
             .map(Name::into_owned)
     }
-    fn listener_options(&self, name: Name<'static>) -> Result<ListenerOptions<'static>, String> {
-        Ok(ListenerOptions::new().name(name))
+
+    fn claim(&self, name: &Name<'static>) -> io::Result<Claim> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        // Serialize stale recovery with bind/listen across concurrent launches.
+        let directory = std::fs::File::open(self.path.parent().unwrap())?;
+        directory.lock()?;
+        let bind = || ListenerOptions::new().name(name.clone()).create_sync();
+        match bind() {
+            Ok(listener) => return Ok(Claim::Listen(listener)),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => (),
+            Err(error) => return Err(error),
+        }
+        match connect(name.clone()) {
+            Ok(stream) => return Ok(Claim::Forward(stream)),
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                let meta = self.path.symlink_metadata()?;
+                if !meta.file_type().is_socket() || meta.uid() != self.uid {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                std::fs::remove_file(&self.path)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        bind().map(Claim::Listen)
     }
+
     fn check_client(&self, stream: &LocalSocketStream) -> io::Result<()> {
-        if stream.peer_creds()?.euid() == Some(self.0) {
+        if stream.peer_creds()?.euid() == Some(self.uid) {
             Ok(())
         } else {
             Err(io::ErrorKind::PermissionDenied.into())
@@ -344,6 +418,68 @@ impl Identity {
     }
     fn check_server(&self, stream: &LocalSocketStream) -> io::Result<()> {
         self.check_client(stream)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::{
+        fs::{MetadataExt, PermissionsExt, symlink},
+        net::UnixListener,
+    };
+
+    fn runtime() -> (tempfile::TempDir, u32) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = dir.path().metadata().unwrap().uid();
+        (dir, uid)
+    }
+
+    #[test]
+    fn instance_path_is_private_and_session_scoped() {
+        let (dir, uid) = runtime();
+        let path = |scope: &str| {
+            Identity::prepare(uid, dir.path(), scope.as_ref())
+                .unwrap()
+                .path
+        };
+        let first = path("bus/a");
+        let parent = first.parent().unwrap();
+        assert_eq!(parent, dir.path().join("entropy"));
+        assert_eq!(parent.metadata().unwrap().mode() & 0o777, 0o700);
+        assert_eq!(first, path("bus/a"));
+        assert_ne!(first, path("bus/b"));
+    }
+
+    #[test]
+    fn refuses_foreign_shared_and_redirected_runtime_directories() {
+        let (dir, uid) = runtime();
+        let scope = OsStr::new("session");
+        assert!(Identity::prepare(uid ^ 1, dir.path(), scope).is_err());
+        let link = dir.path().join("redirect");
+        symlink(dir.path(), &link).unwrap();
+        assert!(Identity::prepare(uid, &link, scope).is_err());
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(Identity::prepare(uid, dir.path(), scope).is_err());
+        assert!(!dir.path().join("entropy").exists());
+    }
+
+    #[test]
+    fn only_stale_sockets_are_replaced() {
+        let (dir, uid) = runtime();
+        let id = Identity::prepare(uid, dir.path(), OsStr::new("session")).unwrap();
+        let name = id.name().unwrap();
+        fs::write(&id.path, b"keep").unwrap();
+        assert!(id.claim(&name).is_err());
+        assert_eq!(fs::read(&id.path).unwrap(), b"keep");
+        fs::remove_file(&id.path).unwrap();
+        drop(UnixListener::bind(&id.path).unwrap());
+        let Claim::Listen(_listener) = id.claim(&name).unwrap() else {
+            panic!("expected primary")
+        };
+        assert!(matches!(id.claim(&name).unwrap(), Claim::Forward(_)));
     }
 }
 

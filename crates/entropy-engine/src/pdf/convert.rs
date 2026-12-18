@@ -301,18 +301,16 @@ impl PdfBackend {
                 };
 
                 let parent_dir = dest.parent().unwrap_or(Path::new("."));
-                let stage_dir = match tempfile::Builder::new()
-                    .prefix(".entropy-render-")
-                    .tempdir_in(parent_dir)
-                {
-                    Ok(d) => d,
-                    Err(e) => {
-                        errors.push(JobError::EngineFailed {
-                            message: format!("failed creating staging directory: {e}"),
-                        });
-                        continue;
-                    }
-                };
+                let stage_dir =
+                    match crate::secure_fs::private_tempdir_in(parent_dir, ".entropy-render-") {
+                        Ok(d) => d,
+                        Err(e) => {
+                            errors.push(JobError::EngineFailed {
+                                message: format!("failed creating staging directory: {e}"),
+                            });
+                            continue;
+                        }
+                    };
 
                 let pattern = stage_dir.path().join(format!("page-%03d.{target_ext}"));
                 let out_arg = format!("-sOutputFile={}", pattern.display());
@@ -680,8 +678,8 @@ fn export_pdf_text_table(pages: &[String], format: ConvertFormat) -> Result<Vec<
     };
     match format {
         ConvertFormat::Ods => crate::spreadsheet_backend::export_to_ods(&data),
-        ConvertFormat::Csv => crate::spreadsheet_backend::export_to_csv(&data),
-        ConvertFormat::Tsv => crate::spreadsheet_backend::export_to_tsv(&data),
+        ConvertFormat::Csv => crate::spreadsheet_backend::export_text_table(&data, ','),
+        ConvertFormat::Tsv => crate::spreadsheet_backend::export_text_table(&data, '\t'),
         _ => Err(JobError::InvalidRequest {
             message: "unsupported PDF spreadsheet destination".into(),
         }),

@@ -106,6 +106,15 @@ pub(super) async fn extract_frames(
         OutputLocation::Directory(d) => d.as_path(),
     };
 
+    #[cfg(windows)]
+    let private = {
+        fs::create_dir_all(parent_dir).map_err(EngineError::Io)?;
+        crate::secure_fs::private_tempdir_in(parent_dir, ".entropy-stage-frames-")
+            .map_err(EngineError::Io)?
+    };
+    #[cfg(windows)]
+    let stage_dir = private.path().join("frames");
+    #[cfg(not(windows))]
     let stage_dir = parent_dir.join(format!(".entropy-stage-frames-{}", uuid::Uuid::new_v4()));
     if let Err(e) = fs::create_dir_all(&stage_dir) {
         return Err(EngineError::Io(e).into());

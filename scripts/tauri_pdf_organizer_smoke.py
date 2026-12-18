@@ -3,7 +3,6 @@
 from collections import deque
 import hashlib
 import json
-import math
 from pathlib import Path
 import subprocess
 import time
@@ -57,8 +56,16 @@ def check_pdf_organizer(xdo, wait_for, environment, source_window, wheel, app_pi
 
     command([qpdf, "--check", source])
 
-    def nodes(start=None):
-        queue = deque([start if start is not None else Atspi.get_desktop(0)])
+    def nodes(start=None, pid=app_pid):
+        if start is None:
+            desktop = Atspi.get_desktop(0)
+            queue = deque(
+                app for index in range(desktop.get_child_count())
+                if (app := desktop.get_child_at_index(index)) is not None
+                and app.get_process_id() == pid
+            )
+        else:
+            queue = deque([start])
         visited = 0
         while queue and visited < 2048:
             node = queue.popleft()
@@ -99,9 +106,10 @@ def check_pdf_organizer(xdo, wait_for, environment, source_window, wheel, app_pi
     def picker(title):
         window = wait_for(lambda: xdo("search", "--onlyvisible", "--name", f"^{title}$"), title, 8).splitlines()[0]
         wait_for(lambda: xdo("getwindowfocus") == window, f"{title} focus", 5)
-        # The portal's empty proxy precedes the actual native chooser.
+        # The native chooser belongs to the portal, not Entropy.
+        picker_pid = int(xdo("getwindowpid", window))
         return wait_for(
-            lambda: next((node for node, name, role in nodes()
+            lambda: next((node for node, name, role in nodes(pid=picker_pid)
                           if name.startswith(title) and role in ("dialog", "frame", "file chooser")
                           and any(kind == "combo box" for _, _, kind in nodes(node))), None),
             f"{title} populated chooser", 5,
@@ -173,19 +181,33 @@ def check_pdf_organizer(xdo, wait_for, environment, source_window, wheel, app_pi
     xdo("key", "Return")
     wait_for(lambda: xdo("getwindowname", source_window).startswith(input_dir.name), "PDF source directory", 5)
     time.sleep(1)
-    xdo("key", "Escape")
-    xdo("key", "ctrl+a")
-    xdo("mousemove", "400", "300")
-    xdo("keydown", "Control_L")
-    shown = wait_for(lambda: xdo("search", "--onlyvisible", "--name", "^Entropy Wheel$"), "PDF tools wheel", 5)
-    assert shown.splitlines() == [wheel]
-    geometry = dict(line.split("=", 1) for line in xdo("getwindowgeometry", "--shell", wheel).splitlines() if "=" in line)
-    cx = int(geometry["X"]) + int(geometry["WIDTH"]) // 2
-    cy = int(geometry["Y"]) + 62 + int(geometry["WIDTH"]) // 2
-    angle = 0.5 * math.tau / 5
-    xdo("mousemove", str(cx + round(80 * math.sin(angle))), str(cy - round(80 * math.cos(angle))))
-    time.sleep(0.08)
-    xdo("keyup", "Control_L")
+
+    def open_wedge(label):
+        def wedge_point():
+            for panel, name, _ in nodes():
+                if name != "Entropy actions" or not panel.get_state_set().contains(Atspi.StateType.SHOWING):
+                    continue
+                for node, action, _ in nodes(panel):
+                    if action == label and node.get_role() == Atspi.Role.IMAGE:
+                        bounds = node.get_component_iface().get_extents(Atspi.CoordType.SCREEN)
+                        if bounds.width > 0 and bounds.height > 0:
+                            return bounds.x + bounds.width // 2, bounds.y + bounds.height // 2
+            return None
+
+        xdo("key", "Escape")
+        xdo("key", "ctrl+a")
+        xdo("mousemove", "400", "300")
+        xdo("keydown", "Control_L")
+        try:
+            shown = wait_for(lambda: xdo("search", "--onlyvisible", "--name", "^Entropy Wheel$"), "PDF tools wheel", 5)
+            assert shown.splitlines() == [wheel]
+            point = wait_for(wedge_point, f"accessible {label} wedge", 5)
+            xdo("mousemove", *point)
+            time.sleep(0.08)
+        finally:
+            xdo("keyup", "Control_L")
+
+    open_wedge("Organize PDF")
     def organizer_window():
         windows = xdo("search", "--onlyvisible", "--pid", str(app_pid)).splitlines()
         return next((identifier for identifier in windows if identifier != wheel and xdo("getwindowname", identifier) == "Organize PDF"), None)
@@ -226,8 +248,9 @@ def check_pdf_organizer(xdo, wait_for, environment, source_window, wheel, app_pi
         entry = next(node for node, _, role in nodes(location) if role in ("text", "entry"))
         assert entry.get_component_iface().grab_focus()
         xdo("key", "ctrl+a")
-        xdo("type", "--clearmodifiers", "--delay", "0", str(split_dir))
-        wait_for(lambda: Atspi.Text.get_text(entry, 0, -1) == str(split_dir), "explicit folder location", 5)
+        folder = f"{split_dir}/"
+        xdo("type", "--clearmodifiers", "--delay", "0", folder)
+        wait_for(lambda: Atspi.Text.get_text(entry, 0, -1) == folder, "explicit folder location", 5)
         xdo("key", "Return")
         time.sleep(0.3)
         if xdo("search", "--onlyvisible", "--name", "^Choose split output folder$"):
@@ -254,9 +277,9 @@ def check_pdf_organizer(xdo, wait_for, environment, source_window, wheel, app_pi
         add("Add PDFs", added)
         pages(4)
         click_page(2)
-        add("Insert after selection", inserted)
+        add("Insert PDFs after the last selected page", inserted)
         pages(5)
-        assert find("Page 3, inserted.pdf page 1") is not None
+        assert find("Page 3, inserted.pdf page 1, 0 degrees") is not None
         start = card(5).get_component_iface().get_extents(Atspi.CoordType.SCREEN)
         target = card(1).get_component_iface().get_extents(Atspi.CoordType.SCREEN)
         sx, sy = start.x + start.width // 2, start.y + start.height // 2
@@ -268,7 +291,7 @@ def check_pdf_organizer(xdo, wait_for, environment, source_window, wheel, app_pi
             xdo("mousemove", str(round(sx + (tx - sx) * step / 12)), str(round(sy + (ty - sy) * step / 12)))
             time.sleep(0.03)
         xdo("mouseup", "1")
-        wait_for(lambda: find("Page 1, added.pdf page 1"), "native page drag reorder", 5)
+        wait_for(lambda: find("Page 1, added.pdf page 1, 0 degrees"), "native page drag reorder", 5)
         add("Add PDFs", encrypted)
         field = wait_for(lambda: find("Password for encrypted.pdf"), "password prompt", 15)
         assert field.get_component_iface().grab_focus()

@@ -73,9 +73,8 @@ impl ArchiveBackend {
                 let staging_path = tx.staging_path().to_path_buf();
 
                 let parent_dest = abs_dest.parent().unwrap_or_else(|| Path::new("."));
-                let temp_parent = tempfile::Builder::new()
-                    .prefix(".entropy-convert-")
-                    .tempdir_in(parent_dest)?;
+                let temp_parent =
+                    crate::secure_fs::private_tempdir_in(parent_dest, ".entropy-convert-")?;
                 let extracted_dir = temp_parent.path().join("extracted");
 
                 let extract_req = JobRequest {

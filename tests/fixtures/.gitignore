@@ -5,3 +5,5 @@
 !generate.py
 !manifest.json
 !README.md
+# The organizer import test runs without the fixture generator.
+!sample.pdf

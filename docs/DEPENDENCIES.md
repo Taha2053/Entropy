@@ -97,7 +97,7 @@ runtime when installed or run.
 | BLAKE3 | 1.6.1 | Apache-2.0 OR CC0-1.0 | duplicate detection |
 | zbus | 6.2.1 | MIT | pure-Rust AT-SPI D-Bus client for Dolphin selection resolution; no libatspi C dependency |
 | x11rb | 0.14.0 | MIT OR Apache-2.0 | pure-Rust X11 state queries, window properties, and XDND destination protocol; no global input grab |
-| little_exif | 0.6.23 | MIT OR Apache-2.0 | in-process EXIF read/write for Edit Metadata on JPEG, PNG and TIFF (WebP excluded: its rewrite produced undecodable files in tests) |
+| little_exif | 0.6.23 + upstream fixes (`2c86b66d`) | MIT OR Apache-2.0 | in-process EXIF read/write for Edit Metadata on JPEG, PNG and TIFF (WebP excluded: its rewrite produced undecodable files in tests) |
 
 PDF engine roles follow source, not package inventory: `lopdf` performs structural edits and validation; QPDF is an optional lossless-optimization path; Ghostscript performs lossy compression and page rasterization; LibreOffice performs PDF→PPTX/DOCX. PDFium is packaged but has no runtime caller.
 
@@ -148,6 +148,32 @@ hardware, which no recorded test exercised.
 On Windows the equivalent is built in: Send via Bluetooth uses the WinRT device
 picker and RFCOMM `StreamSocket` (no external helper) plus the in-process OBEX
 Object Push client in `crates/entropy-desktop/src/obex.rs`, shared by both frontends.
+
+## Dependency audits
+
+Run `cargo audit` at the workspace root (also run by Linux CI) and
+`npm audit --omit=dev` in `crates/entropy-tauri/ui`. The audit tool is not shipped.
+
+The published `little_exif` 0.6.23 uses vulnerable `quick-xml` 0.37 when editing
+PNG XMP attributes. We pin [upstream revision `2c86b66d`](https://github.com/TechnikTobi/little_exif/commit/2c86b66d2feeb1498180ec33cca5aab60239dfbd)
+for `quick-xml` 0.41 (RUSTSEC-2026-0194 and RUSTSEC-2026-0195). Return to
+crates.io when a release containing those fixes is available.
+
+`.cargo/audit.toml` exempts only the IDs below. Revisit each exception when
+updating its parent dependency. The maintenance notices identify no specific
+vulnerability; new advisories for the same crates are still checked.
+
+| RustSec ID | Reason |
+|---|---|
+| RUSTSEC-2024-0429 | GTK 3 requires `glib` 0.18. Neither Entropy nor its GTK dependencies use `Variant::array_iter_str`, which creates the unsound iterator fixed in 0.20. |
+| RUSTSEC-2024-0370 | `proc-macro-error` runs at build time in GTK macros, not on user files. |
+| RUSTSEC-2024-0436 | `paste` runs at build time in the `rav1e` AVIF encoder, not on user images. |
+| RUSTSEC-2026-0543 | All `chrono` versions are unmaintained. No exploit is reported for spreadsheet dates or export timestamps; `calamine` and `lopdf` also depend on it. |
+| RUSTSEC-2026-0206 | `rustybuzz` is unmaintained. Document shaping uses bundled Noto faces; `usvg` also requires this shaper. |
+| RUSTSEC-2026-0192 | `ttf-parser` is unmaintained. The shaper uses bundled fonts and Entropy does not add user font files to the SVG font database. |
+| RUSTSEC-2026-0371 | `zbus_names` moved into `zbus` 6. Tauri notifications still require `zbus` 5 for local D-Bus names. |
+| RUSTSEC-2026-0370 | `zvariant` moved into `zbus` 6. Tauri notifications still use the version 5 wire implementation on the local bus. |
+| RUSTSEC-2026-0372 | `zvariant_derive` moved into `zbus` 6. The version 5 macros run only at build time. |
 
 ## Reproducibility and updates
 

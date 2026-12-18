@@ -1406,7 +1406,7 @@ fn export_delimited(
     let mut total = 0usize;
     let mut documents = Vec::with_capacity(data.sheets.len());
     for sheet in &data.sheets {
-        let bytes = export_sheet_delimited(sheet, delimiter, control)?;
+        let bytes = export_sheet_delimited(sheet, delimiter, control, TableSource::Spreadsheet)?;
         total = total.saturating_add(bytes.len());
         if total > MAX_EXPANDED {
             return Err(failed("workbook output exceeds byte budget"));
@@ -1415,10 +1415,31 @@ fn export_delimited(
     }
     Ok(documents)
 }
+
+#[derive(Clone, Copy)]
+enum TableSource {
+    Spreadsheet,
+    ExtractedText,
+}
+
+/// Unlike existing spreadsheets, a table built from document text never
+/// contains intentional formulas. Escape those cells only at serialization.
+pub(crate) fn export_text_table(
+    data: &SpreadsheetData,
+    delimiter: char,
+) -> Result<Vec<u8>, JobError> {
+    let [sheet] = data.sheets.as_slice() else {
+        return Err(failed("expected one text table"));
+    };
+    validate_data(data, Control(None))?;
+    export_sheet_delimited(sheet, delimiter, Control(None), TableSource::ExtractedText)
+}
+
 fn export_sheet_delimited(
     sheet: &WorksheetData,
     delimiter: char,
     control: Control<'_>,
+    source: TableSource,
 ) -> Result<Vec<u8>, JobError> {
     let mut out = String::new();
     // Iteration is output-bounded even for a sparse sheet with huge extents.
@@ -1434,9 +1455,21 @@ fn export_sheet_delimited(
                 append(&mut out, &delimiter.to_string())?;
             }
             let text = sheet.cells.get(&(row, col)).map_or("", CellValue::text);
-            if text.contains([delimiter, '"', '\r', '\n']) || text.is_empty() && width == 1 {
-                append(&mut out, "\"")?;
-                append(&mut out, &text.replace('"', "\"\""))?;
+            let escape_formula = matches!(source, TableSource::ExtractedText)
+                && text
+                    .trim_start_matches([' ', '\u{feff}'])
+                    .starts_with(['=', '+', '-', '@', '\t', '\r', '\n']);
+            if escape_formula
+                || text.contains([delimiter, '"', '\r', '\n'])
+                || text.is_empty() && width == 1
+            {
+                append(&mut out, if escape_formula { "\"'" } else { "\"" })?;
+                for part in text.split_inclusive('"') {
+                    append(&mut out, part)?;
+                    if part.ends_with('"') {
+                        append(&mut out, "\"")?;
+                    }
+                }
                 append(&mut out, "\"")?;
             } else {
                 append(&mut out, text)?;
@@ -2266,7 +2299,7 @@ mod tests {
     }
     #[test]
     fn strings_whitespace_empty_records_and_large_identifiers_roundtrip() {
-        let source = b"\"  account  \",1e3,123456789012345678901234567890\r\n,,\r\n\"\"\r\n";
+        let source = b"\"  account  \",1e3,123456789012345678901234567890,=SUM(A2),+123,-5,@user,\"\ttext\"\r\n,,\r\n\"\"\r\n";
         let data = parse_csv(source).unwrap();
         assert_eq!(data.sheets[0].row_count, 3);
         assert_eq!(data.sheets[0].cells[&(0, 0)].text(), "  account  ");

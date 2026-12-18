@@ -137,6 +137,7 @@ struct Owner<Seat> {
     gesture: DragGesture,
     client: Option<Client>,
     active_uid: Seat,
+    seat_cache: Option<(Instant, Option<libc::uid_t>)>,
 }
 
 impl<Seat: FnMut() -> Option<libc::uid_t>> Owner<Seat> {
@@ -152,6 +153,7 @@ impl<Seat: FnMut() -> Option<libc::uid_t>> Owner<Seat> {
             gesture: DragGesture::new(DEFAULT_THRESHOLD),
             client: None,
             active_uid,
+            seat_cache: None,
         }
     }
 
@@ -315,7 +317,12 @@ impl<Seat: FnMut() -> Option<libc::uid_t>> Owner<Seat> {
         let Some(uid) = socket::peer_uid(&stream) else {
             return false;
         };
-        if (self.active_uid)() != Some(uid) {
+        // A cached answer can only deny access, never authorize a client.
+        if self
+            .seat_cache
+            .is_some_and(|(until, active)| Instant::now() < until && active != Some(uid))
+            || self.refresh_seat() != Some(uid)
+        {
             return false;
         }
         let Ok(reader) = stream.try_clone() else {
@@ -333,11 +340,18 @@ impl<Seat: FnMut() -> Option<libc::uid_t>> Owner<Seat> {
         self.client.is_some()
     }
 
+    fn refresh_seat(&mut self) -> Option<libc::uid_t> {
+        let active = (self.active_uid)();
+        self.seat_cache = Some((Instant::now() + SEAT_CHECK_INTERVAL, active));
+        active
+    }
+
     fn check_seat(&mut self) -> bool {
         let Some(client) = &self.client else {
             return false;
         };
-        if !socket::peer_connected(&client.stream) || (self.active_uid)() != Some(client.uid) {
+        let uid = client.uid;
+        if !socket::peer_connected(&client.stream) || self.refresh_seat() != Some(uid) {
             self.detach();
             return false;
         }
@@ -424,6 +438,25 @@ mod tests {
     }
 
     #[test]
+    fn foreign_connections_share_a_seat_lookup_but_matches_require_fresh_authorization() {
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let (peer, _other) = UnixStream::pair().unwrap();
+        let uid = socket::peer_uid(&peer).unwrap();
+        let calls = Cell::new(0);
+        let mut owner = Owner::new(tx, false, || {
+            calls.set(calls.get() + 1);
+            Some(uid ^ 1)
+        });
+        for _ in 0..32 {
+            assert!(!owner.attach(peer.try_clone().unwrap()));
+        }
+        assert_eq!(calls.get(), 1);
+        owner.seat_cache = Some((Instant::now() + SEAT_CHECK_INTERVAL, Some(uid)));
+        assert!(!owner.attach(peer));
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
     fn wayland_peer_must_own_the_active_seat_before_devices_open() {
         let (tx, _rx) = mpsc::sync_channel(8);
         let (rejected, mut rejected_peer) = UnixStream::pair().unwrap();
@@ -443,6 +476,7 @@ mod tests {
         assert_eq!(scans.get(), 0);
 
         active.set(Some(uid));
+        owner.seat_cache.as_mut().unwrap().0 = Instant::now();
         let (accepted, accepted_peer) = UnixStream::pair().unwrap();
         assert!(owner.attach(accepted));
         accepted_peer

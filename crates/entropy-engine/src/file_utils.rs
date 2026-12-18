@@ -653,10 +653,15 @@ impl FileUtilitiesBackend {
         if metadata.len() > MAX_FILE_BYTES {
             return Err(io::Error::other("cross-device rename exceeds 64 GiB").into());
         }
-        let staging = to
+        let parent = to
             .parent()
-            .ok_or_else(|| io::Error::other("missing destination parent"))?
-            .join(format!(".entropy-stage-{}", uuid::Uuid::new_v4()));
+            .ok_or_else(|| io::Error::other("missing destination parent"))?;
+        #[cfg(windows)]
+        let private = crate::secure_fs::private_tempdir_in(parent, ".entropy-stage-")?;
+        #[cfg(windows)]
+        let staging = private.path().join("copy");
+        #[cfg(not(windows))]
+        let staging = parent.join(format!(".entropy-stage-{}", uuid::Uuid::new_v4()));
         let mut destination = create_regular(&staging)?;
         let mut published = false;
         let result = (|| -> io::Result<()> {

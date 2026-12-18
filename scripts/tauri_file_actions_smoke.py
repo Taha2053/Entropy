@@ -99,53 +99,80 @@ def check_file_actions(xdo, wait_for, environment, source_window, wheel, scratch
     assert collision.read_bytes() == b"Existing destination must survive"
     assert not list(root.iterdir())
 
-    rename_root = Path(scratch) / "rename-input"
-    rename_root.mkdir()
-    rename_source = rename_root / "original.txt"
-    rename_source.write_bytes(b"Rename must preserve native bytes\x00\xff\n")
-    rename_digest = hashlib.sha256(rename_source.read_bytes()).digest()
-    navigate(rename_root)
+    def closed(dialog, reason):
+        wait_for(lambda: not xdo("getwindowgeometry", "--shell", dialog), f"{reason} Rename destruction", 5)
 
-    def rename_dialog():
-        return wait_for(lambda: xdo("search", "--onlyvisible", "--name", "^Rename$"), "native Rename dialog", 8).splitlines()[0]
+    def rename_windows():
+        return xdo("search", "--onlyvisible", "--name", "^Rename$").splitlines()
 
-    def fill(label, value):
+    def open_rename(replacing=None):
+        if replacing is not None:
+            assert rename_windows() == [replacing], "draft closed before replacement was requested"
+        choose("Rename")
+        if replacing is not None:
+            closed(replacing, "replaced")
+        [dialog] = wait_for(rename_windows, "native Rename dialog", 8)
+        wait_for(lambda: xdo("getwindowfocus") == dialog, "Rename focus", 5)
+        return dialog
+
+    def entry(label):
         def editable():
             for role in (Atspi.Role.ENTRY, Atspi.Role.TEXT, Atspi.Role.SPIN_BUTTON):
                 found = named(label, role)
                 if found is not None:
                     return found
             return None
-        field = wait_for(editable, f"Rename {label} field", 5)
+        return wait_for(editable, f"Rename {label} field", 5)
+
+    def fill(label, value):
+        field = entry(label)
         assert field.get_component_iface().grab_focus(), label
         xdo("key", "ctrl+a")
         xdo("type", "--clearmodifiers", "--delay", "0", value)
+        wait_for(lambda: Atspi.Text.get_text(field, 0, -1) == value, f"Rename {label} edit", 5)
 
     def activate(label):
         button = wait_for(lambda: named(label, Atspi.Role.PUSH_BUTTON), f"Rename {label}", 5)
         assert button.get_action_iface().do_action(0), label
 
-    choose("Rename")
-    cancelled = rename_dialog()
-    fill("Pattern", "must_not_run_{n}")
-    activate("Cancel")
-    wait_for(lambda: not xdo("getwindowgeometry", "--shell", cancelled), "cancelled Rename destruction", 5)
-    assert list(rename_root.iterdir()) == [rename_source]
-    assert hashlib.sha256(rename_source.read_bytes()).digest() == rename_digest
+    # Leave a real draft open, then request Rename for a different selection.
+    old_root = Path(scratch) / "rename-replaced"
+    old_root.mkdir()
+    old_source = old_root / "untouched.txt"
+    old_bytes = b"Discarding a draft must not rename this file"
+    old_source.write_bytes(old_bytes)
+    navigate(old_root)
+    pending = open_rename()
+    initial_pattern = Atspi.Text.get_text(entry("Filename pattern"), 0, -1)
+    fill("Filename pattern", "must_not_run_{n}")
 
-    choose("Rename")
-    submitted = rename_dialog()
+    rename_root = Path(scratch) / "rename-input"
+    rename_root.mkdir()
+    rename_source = rename_root / "original.txt"
+    rename_source.write_bytes(b"Rename must preserve native bytes\x00\xff\n")
+    rename_digest = hashlib.sha256(rename_source.read_bytes()).digest()
+    navigate(rename_root)
+    submitted = open_rename(replacing=pending)
+    assert Atspi.Text.get_text(entry("Filename pattern"), 0, -1) == initial_pattern, "draft survived replacement"
     # Introduce the collision after native selection is frozen, so the existing
     # destination is not itself part of the operation's input selection.
     rename_collision = rename_root / "kept_4.txt"
     rename_collision.write_bytes(b"Existing rename destination must survive")
-    fill("Pattern", "kept_{n}")
+    fill("Filename pattern", "kept_{n}")
     fill("Start number", "4")
-    activate("Run")
+    activate("Rename")
     wait_for(lambda: not rename_source.exists(), "Rename publication", 8)
-    wait_for(lambda: not xdo("getwindowgeometry", "--shell", submitted), "submitted Rename destruction", 5)
+    closed(submitted, "submitted")
     renamed = [path for path in rename_root.iterdir() if path != rename_collision]
     assert len(renamed) == 1 and renamed[0].name.startswith("kept_4") and renamed[0].suffix == ".txt"
     assert hashlib.sha256(renamed[0].read_bytes()).digest() == rename_digest
     assert rename_collision.read_bytes() == b"Existing rename destination must survive"
-    print("PASS: real Duplicate, Terminal working directory, Move Cancel/Run and Rename Cancel/Run preserve bytes and existing destination collisions")
+    assert list(old_root.iterdir()) == [old_source] and old_source.read_bytes() == old_bytes
+
+    navigate(old_root)
+    cancelled = open_rename()
+    fill("Filename pattern", "cancelled_{n}")
+    activate("Cancel")
+    closed(cancelled, "cancelled")
+    assert list(old_root.iterdir()) == [old_source] and old_source.read_bytes() == old_bytes
+    print("PASS: real Duplicate, Terminal working directory, Move Cancel/Run and Rename Replace/Run/Cancel preserve bytes and existing destination collisions")

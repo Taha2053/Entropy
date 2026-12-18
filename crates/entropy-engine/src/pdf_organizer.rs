@@ -862,6 +862,10 @@ impl OrganizerDocument {
         let parent = dest.parent().unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent)?;
 
+        #[cfg(windows)]
+        let staging = crate::secure_fs::private_tempdir_in(parent, ".entropy-organizer-")?;
+        #[cfg(windows)]
+        let parent = staging.path();
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         let mut writer = BufWriter::new(tmp.as_file_mut());
         doc.save_to(&mut writer)
@@ -2608,10 +2612,11 @@ mod repository_fixture_tests {
 
     #[test]
     fn imports_repository_pdf_fixture() {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/sample.pdf");
+        // Cargo runs tests from the crate root, even after moving a cached build.
+        let fixture = Path::new("../../tests/fixtures/sample.pdf");
         let mut organizer = OrganizerDocument::new();
         organizer
-            .import(&fixture, &HashMap::new())
+            .import(fixture, &HashMap::new())
             .expect("repository PDF fixture must import");
         assert_eq!(organizer.page_count(), 3);
     }

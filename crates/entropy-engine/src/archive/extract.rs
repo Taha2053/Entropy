@@ -219,10 +219,16 @@ impl ArchiveBackend {
         let parent = dest_dir.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
 
-        let staging_dir = tempfile::Builder::new()
-            .prefix(".entropy-extract-")
-            .tempdir_in(parent)?;
+        let staging_dir = crate::secure_fs::private_tempdir_in(parent, ".entropy-extract-")?;
+        #[cfg(not(windows))]
         let staging_path = staging_dir.path().to_path_buf();
+        // The private Windows root stays pinned through publication.
+        #[cfg(windows)]
+        let staging_path = {
+            let tree = staging_dir.path().join("tree");
+            fs::create_dir(&tree)?;
+            tree
+        };
 
         let (inspection, links_skipped) =
             self.process_archive(input_path, Some(&staging_path), Some(&context.cancellation))?;
@@ -230,7 +236,6 @@ impl ArchiveBackend {
         // TempDir is created 0700; publish a conventional, owner-writable tree root.
         set_safe_permissions(&staging_path, 0o755)?;
         publish_directory(&staging_path, &dest_dir)?;
-        // The old staging name no longer exists; TempDir cleanup is harmless.
         Ok(ArchiveOutcome {
             outputs: vec![dest_dir],
             size_delta: inspection.total_uncompressed_bytes as i64

@@ -8,8 +8,6 @@ use entropy_core::jobs::{
     OutputLocation, OutputSpec, validate_request,
 };
 use std::ffi::OsString;
-#[cfg(unix)]
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -225,15 +223,7 @@ async fn process_presentation(
     }
 
     let parent = destination.parent().unwrap_or(Path::new("."));
-    let mut temporary = tempfile::Builder::new();
-    temporary.prefix(".entropy-slide-render-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        temporary.permissions(fs::Permissions::from_mode(0o700));
-    }
-    let temporary = temporary
-        .tempdir_in(parent)
+    let temporary = crate::secure_fs::private_tempdir_in(parent, ".entropy-slide-render-")
         .map_err(|error| JobError::EngineFailed {
             message: error.to_string(),
         })?;

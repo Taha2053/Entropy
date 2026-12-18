@@ -102,6 +102,29 @@ async fn test_images_to_pdf_conversion_with_svg() {
         .unwrap();
 }
 
+#[test]
+fn pdf_text_escapes_formula_cells_only_in_delimited_tables() {
+    let pages =
+        ["=SUM(1,2)\n+1\n-2\n@name\n\tstart\n\rfirst\n =\"a\"\nplain\n1+2\n'already".into()];
+    let expected = concat!(
+        "\"'=SUM(1,2)\"\r\n\"'+1\"\r\n\"'-2\"\r\n\"'@name\"\r\n",
+        "\"'\tstart\"\r\n\"'\rfirst\"\r\n\"' =\"\"a\"\"\"\r\n",
+        "plain\r\n1+2\r\n'already\r\n"
+    );
+    for format in [ConvertFormat::Csv, ConvertFormat::Tsv] {
+        assert_eq!(
+            super::export_pdf_text_table(&pages, format).unwrap(),
+            expected.as_bytes()
+        );
+    }
+    let ods = super::export_pdf_text_table(&pages, ConvertFormat::Ods).unwrap();
+    let workbook = crate::spreadsheet_backend::parse_ods(&ods).unwrap();
+    assert_eq!(
+        workbook.sheets[0].cells[&(0, 0)],
+        crate::spreadsheet_backend::CellValue::String("=SUM(1,2)".into())
+    );
+}
+
 #[tokio::test]
 async fn test_convert_pdf_to_document_formats() {
     let temp = tempdir().unwrap();

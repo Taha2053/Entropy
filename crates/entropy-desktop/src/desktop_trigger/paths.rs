@@ -172,7 +172,7 @@ fn validate_local_path(path: &Path) -> Result<(), UriListError> {
     // Only plain `C:` drive prefixes: UNC shares, `\\?\` verbatim paths and
     // `\\.\` device namespaces are never local regular files.
     let mut current = match components.next() {
-        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)) => {
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(letter) if entropy_engine::secure_fs::is_local_drive(letter)) => {
             PathBuf::from(prefix.as_os_str())
         }
         _ => return Err(UriListError::UnsupportedPath),
@@ -648,6 +648,8 @@ mod tests {
                 r"\\?\C:\Windows\notepad.exe",
                 r"\\?\UNC\server\share\file.txt",
                 r"\\.\C:\file.txt",
+                r"\\?\GLOBALROOT\Device\HarddiskVolume1\file.txt",
+                r"C:\Windows\notepad.exe:stream",
                 r"C:file.txt",
                 r"\Windows\notepad.exe",
                 r"relative\file.txt",

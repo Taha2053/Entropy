@@ -81,7 +81,11 @@ impl ArchiveBackend {
 
         let mut items = Vec::new();
         let abs_dest_canon = fs::canonicalize(&abs_dest).ok();
+        #[cfg(not(windows))]
         let staging_canon = fs::canonicalize(&staging_path).ok();
+        // Windows transactions allocate a private directory before discovery.
+        #[cfg(windows)]
+        let staging_canon = Some(fs::canonicalize(staging_path.parent().unwrap())?);
         let mut namespace = Namespace::default();
         let mut total_input_bytes = 0u64;
         let mut visited = 0u64;

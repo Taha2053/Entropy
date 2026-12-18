@@ -1,0 +1,13 @@
+[advisories]
+# Reassess these IDs with their parent dependencies; see docs/DEPENDENCIES.md.
+ignore = [
+    "RUSTSEC-2024-0429", # GTK 3 requires glib 0.18; neither Entropy nor its GTK stack calls Variant::array_iter_str.
+    "RUSTSEC-2024-0370", # proc-macro-error runs only while compiling GTK macros, never on user files.
+    "RUSTSEC-2024-0436", # paste runs only while compiling rav1e, never on user images.
+    "RUSTSEC-2026-0543", # chrono: maintenance notice only, no known exploit in spreadsheet dates or export timestamps.
+    "RUSTSEC-2026-0206", # rustybuzz: maintenance notice only; document shaping uses bundled Noto faces.
+    "RUSTSEC-2026-0192", # ttf-parser: maintenance notice only; Entropy does not load user font files into the shaper.
+    "RUSTSEC-2026-0371", # zbus_names: crate consolidation only; Tauri notifications use zbus 5 for local D-Bus names.
+    "RUSTSEC-2026-0370", # zvariant: crate consolidation only; the notification plugin uses the local zbus 5 wire format.
+    "RUSTSEC-2026-0372", # zvariant_derive runs only while compiling zbus 5 bindings, never on user data.
+]

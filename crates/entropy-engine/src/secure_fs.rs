@@ -7,11 +7,9 @@
 //! - Unix: every ancestor is walked with `openat(O_NOFOLLOW)`; entries are
 //!   addressed relative to that verified directory descriptor, and renames use
 //!   `renameat2(RENAME_NOREPLACE)` on Linux.
-//! - Windows: ancestors are rejected if any is a reparse point (symlink,
-//!   junction, mount point); entries are opened with
-//!   `FILE_FLAG_OPEN_REPARSE_POINT` and checked through their handle; renames
-//!   use `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`, which is atomic
-//!   and fails when the destination exists.
+//! - Windows: pin plain directory handles, reject reparse points, create
+//!   staging with a protected DACL where supported and publish by handle relative to
+//!   the verified destination directory, without replacement.
 
 use std::fs;
 use std::io;
@@ -219,53 +217,124 @@ mod imp {
     }
 }
 
+#[cfg(unix)]
+pub(crate) type PrivateDir = tempfile::TempDir;
+
+#[cfg(unix)]
+pub(crate) fn private_tempdir_in(parent: &Path, prefix: &str) -> io::Result<PrivateDir> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+}
+
+/// FAT/exFAT have no per-user permissions. Keep exclusive random-name
+/// staging there, but never silently fall back on ACL-capable volumes.
+#[cfg(any(windows, test))]
+fn restrict_staging(volume_flags: u32) -> bool {
+    const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
+    volume_flags & FILE_PERSISTENT_ACLS != 0
+}
+
+#[cfg(windows)]
+pub use imp::{PrivateDir, is_local_drive, private_tempdir_in};
+
 #[cfg(windows)]
 mod imp {
     use super::{FileState, absolute_entry};
     use std::fs;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use std::os::windows::io::AsRawHandle;
-    use std::path::Path;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::path::{Component, Path, PathBuf, Prefix};
+    use std::ptr::{null, null_mut};
 
-    use windows_sys::Win32::Foundation::{ERROR_NOT_SAME_DEVICE, HANDLE};
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT,
+        FILE_RENAME_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation, NtCreateFile,
+        NtSetInformationFile,
+    };
+    use windows_sys::Win32::Foundation::{
+        ERROR_NOT_SAME_DEVICE, HANDLE, LocalFree, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
+        UNICODE_STRING,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_BASIC_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        MoveFileExW,
+        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileBasicInfo, FileDispositionInfo,
+        GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        GetVolumeInformationByHandleW, SYNCHRONIZE, SetFileInformationByHandle,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    use windows_sys::Win32::System::WindowsProgramming::{
+        DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE,
     };
 
-    /// Reject any ancestor that is not a plain directory. Windows has no
-    /// `openat`, so ancestors are checked by path immediately before use.
-    pub fn secure_parent(path: &Path) -> io::Result<()> {
+    /// A drive letter may be mapped to a network share.
+    pub fn is_local_drive(letter: u8) -> bool {
+        let root = [u16::from(letter), b':' as u16, b'\\' as u16, 0];
+        matches!(
+            unsafe { GetDriveTypeW(root.as_ptr()) },
+            DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK | DRIVE_CDROM
+        )
+    }
+
+    const DIRECTORY_ACCESS: u32 = FILE_READ_ATTRIBUTES | FILE_TRAVERSE;
+    const NO_FOLLOW: u32 = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+
+    /// Keep each directory open without write/delete sharing until the
+    /// operation finishes. Checking attributes by path alone races junctions.
+    pub fn secure_parent(path: &Path) -> io::Result<Vec<fs::File>> {
+        if path.components().any(|part| {
+            matches!(part, Component::Normal(s)
+            if s.as_encoded_bytes().contains(&b':') || s.as_encoded_bytes().contains(&0))
+        }) {
+            return Err(io::Error::other("invalid name or alternate data stream"));
+        }
         let path = absolute_entry(path)?;
+        if !path.is_absolute() {
+            return Err(io::Error::other("drive-relative paths are not allowed"));
+        }
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
+            return Err(io::Error::other("expected a local drive"));
+        };
+        if !matches!(prefix.kind(), Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) if is_local_drive(drive))
+        {
+            return Err(io::Error::other("expected a local drive"));
+        }
         let parent = path
             .parent()
             .ok_or_else(|| io::Error::other("missing parent"))?;
-        let mut current = std::path::PathBuf::new();
+        let mut current = PathBuf::new();
+        let mut guards = Vec::new();
         for component in parent.components() {
             current.push(component);
-            if !matches!(component, std::path::Component::Normal(_)) {
+            if matches!(component, Component::Prefix(_)) {
                 continue;
             }
-            let metadata = fs::symlink_metadata(&current)?;
-            let attributes = metadata.file_attributes();
-            if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err(io::Error::other(format!(
-                    "{} is a link or junction",
-                    current.display()
-                )));
-            }
-            if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotADirectory,
-                    format!("{} is not a directory", current.display()),
+            let directory = fs::OpenOptions::new()
+                .access_mode(DIRECTORY_ACCESS)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(NO_FOLLOW)
+                .open(&current)?;
+            let attributes = handle_info(&directory)?.dwFileAttributes;
+            if attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)
+                != FILE_ATTRIBUTE_DIRECTORY
+            {
+                return Err(io::Error::other(
+                    "expected a plain directory, not a link or junction",
                 ));
             }
+            guards.push(directory);
         }
-        Ok(())
+        Ok(guards)
     }
 
     fn handle_info(file: &fs::File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
@@ -276,50 +345,225 @@ mod imp {
         Ok(info)
     }
 
-    pub fn open_entry(path: &Path, create: bool) -> io::Result<fs::File> {
-        secure_parent(path)?;
-        let mut options = fs::OpenOptions::new();
-        if create {
-            options.write(true).create_new(true);
-        } else {
-            options.read(true);
+    fn nt_result(status: i32) -> io::Result<()> {
+        if status < 0 {
+            return Err(io::Error::from_raw_os_error(
+                unsafe { RtlNtStatusToDosError(status) } as i32,
+            ));
         }
-        options
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        let file = options.open(path)?;
-        let info = handle_info(&file)?;
-        if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        Ok(())
+    }
+
+    fn entry_name(path: &Path) -> io::Result<Vec<u16>> {
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("missing filename"))?;
+        let units: Vec<_> = name.encode_wide().take(256).collect();
+        if units.len() > 255 {
+            return Err(io::Error::other("filename too long"));
+        }
+        Ok(units)
+    }
+
+    /// Create and acquire the handle in one operation. A shared parent must
+    /// neither contribute inherited ACEs nor permit a swap before we pin it.
+    fn create_private(parent: &fs::File, path: &Path, directory: bool) -> io::Result<fs::File> {
+        let mut flags = 0;
+        if unsafe {
+            GetVolumeInformationByHandleW(
+                parent.as_raw_handle(),
+                null_mut(),
+                0,
+                null_mut(),
+                null_mut(),
+                &mut flags,
+                null_mut(),
+                0,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut units = entry_name(path)?;
+        let length = (units.len() * size_of::<u16>()) as u16;
+        let name = UNICODE_STRING {
+            Length: length,
+            MaximumLength: length,
+            Buffer: units.as_mut_ptr(),
+        };
+        // Protected DACL: only the object's owner, inherited by child files
+        // and directories. Never create first and tighten permissions later.
+        let mut descriptor = null_mut();
+        if super::restrict_staging(flags)
+            && unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    windows_sys::w!("D:P(A;OICI;FA;;;OW)"),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    null_mut(),
+                )
+            } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: parent.as_raw_handle(),
+            ObjectName: &name,
+            Attributes: OBJ_CASE_INSENSITIVE,
+            SecurityDescriptor: descriptor.cast(),
+            ..Default::default()
+        };
+        let (access, sharing, kind) = if directory {
+            (DIRECTORY_ACCESS, FILE_SHARE_READ, FILE_DIRECTORY_FILE)
+        } else {
+            (
+                FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_NON_DIRECTORY_FILE,
+            )
+        };
+        let mut handle = null_mut();
+        // SAFETY: all buffers and the parent handle outlive this synchronous call.
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                access | SYNCHRONIZE,
+                &attributes,
+                &mut IO_STATUS_BLOCK::default(),
+                null(),
+                0,
+                sharing,
+                FILE_CREATE,
+                kind | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                null(),
+                0,
+            )
+        };
+        if !descriptor.is_null() {
+            unsafe { LocalFree(descriptor) };
+        }
+        nt_result(status)?;
+        // SAFETY: FILE_CREATE returned a fresh, owned file handle.
+        Ok(unsafe { fs::File::from_raw_handle(handle) })
+    }
+
+    #[derive(Debug)]
+    pub struct PrivateDir {
+        path: PathBuf,
+        guards: Vec<fs::File>,
+    }
+
+    impl PrivateDir {
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for PrivateDir {
+        fn drop(&mut self) {
+            // Remove children while the private root is still pinned. Never
+            // recursively delete by name after releasing that handle.
+            if let Ok(entries) = fs::read_dir(&self.path) {
+                for entry in entries.flatten() {
+                    let _ = match entry.file_type() {
+                        Ok(kind) if kind.is_dir() => fs::remove_dir_all(entry.path()),
+                        _ => fs::remove_file(entry.path()),
+                    };
+                }
+            }
+            self.guards.pop();
+            let _ = fs::remove_dir(&self.path);
+        }
+    }
+
+    pub fn private_tempdir_in(parent: &Path, prefix: &str) -> io::Result<PrivateDir> {
+        let path = absolute_entry(parent)?.join(format!("{prefix}{}", uuid::Uuid::new_v4()));
+        let mut guards = secure_parent(&path)?;
+        let directory = create_private(guards.last().unwrap(), &path, true)?;
+        guards.push(directory);
+        Ok(PrivateDir { path, guards })
+    }
+
+    pub fn open_entry(path: &Path, create: bool) -> io::Result<fs::File> {
+        let guards = secure_parent(path)?;
+        if create {
+            return create_private(guards.last().unwrap(), path, false);
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        if handle_info(&file)?.dwFileAttributes
+            & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)
+            != 0
+        {
             return Err(io::Error::other("expected regular file"));
         }
         Ok(file)
     }
 
-    pub fn remove_entry(path: &Path) -> io::Result<()> {
-        secure_parent(path)?;
-        let attributes = fs::symlink_metadata(path)?.file_attributes();
-        if attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
-            return Err(io::Error::other("expected regular file"));
+    fn open_for_delete(path: &Path, allow_directory: bool) -> io::Result<fs::File> {
+        let file = fs::OpenOptions::new()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(NO_FOLLOW)
+            .open(path)?;
+        let attributes = handle_info(&file)?.dwFileAttributes;
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || !allow_directory && attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+        {
+            return Err(io::Error::other("refusing linked or unexpected entry"));
         }
-        fs::remove_file(path)
+        Ok(file)
     }
 
-    fn wide(path: &Path) -> Vec<u16> {
-        path.as_os_str().encode_wide().chain(Some(0)).collect()
-    }
-
-    pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-        secure_parent(from)?;
-        secure_parent(to)?;
-        let from = wide(&absolute_entry(from)?);
-        let to = wide(&absolute_entry(to)?);
-        // Flags 0: no MOVEFILE_REPLACE_EXISTING (fails if `to` exists) and no
-        // MOVEFILE_COPY_ALLOWED (cross-volume moves fail, then are copied and
-        // verified by the caller).
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+    pub fn remove_entry(path: &Path) -> io::Result<()> {
+        let _guards = secure_parent(path)?;
+        let file = open_for_delete(path, false)?;
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        if unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                (&raw const disposition).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        } == 0
+        {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+        let _source_guards = secure_parent(from)?;
+        let destination = secure_parent(to)?;
+        let file = open_for_delete(from, true)?;
+        let name = entry_name(to)?;
+        // Aligned storage for the variable-length UTF-16 name. Zero flags
+        // mean no replacement; only the last component is resolved by name.
+        let bytes = size_of::<FILE_RENAME_INFORMATION>() + size_of_val(name.as_slice());
+        let mut buffer = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+        // SAFETY: storage covers the header and name, and we own both handles
+        // and the backing buffer for the duration of this synchronous rename.
+        unsafe {
+            (*info).RootDirectory = destination.last().unwrap().as_raw_handle();
+            (*info).FileNameLength = size_of_val(name.as_slice()) as u32;
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                (&raw mut (*info).FileName).cast(),
+                name.len(),
+            );
+            nt_result(NtSetInformationFile(
+                file.as_raw_handle(),
+                &mut IO_STATUS_BLOCK::default(),
+                info.cast(),
+                bytes as u32,
+                FileRenameInformation,
+            ))
+        }
     }
 
     pub fn is_cross_device_code(error: &io::Error) -> bool {
@@ -384,6 +628,96 @@ mod tests {
         rename_noreplace(&a, &c).unwrap();
         assert!(!a.exists());
         assert_eq!(fs::read(&c).unwrap(), b"a");
+    }
+
+    #[test]
+    fn staging_restricts_only_volumes_with_persistent_acls() {
+        assert!(restrict_staging(0x0000_0008));
+        assert!(restrict_staging(0x0004_000f));
+        assert!(!restrict_staging(0));
+        assert!(!restrict_staging(0x0004_0007));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn private_staging_pins_ancestors_and_inherits_only_owner_access() {
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{
+            ACCESS_ALLOWED_ACE, DACL_SECURITY_INFORMATION, EqualSid, GetAce, IsWellKnownSid,
+            OWNER_SECURITY_INFORMATION, WinCreatorOwnerRightsSid,
+        };
+        use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("shared");
+        fs::create_dir(&parent).unwrap();
+        let private = private_tempdir_in(&parent, ".stage-").unwrap();
+        let staged = private.path().join("payload");
+        fs::write(&staged, b"private").unwrap();
+        assert!(fs::rename(&parent, temp.path().join("redirected")).is_err());
+        assert!(fs::rename(private.path(), parent.join("swapped")).is_err());
+        for path in [private.path(), &staged] {
+            let name: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let mut owner = null_mut();
+            let mut acl = null_mut();
+            let mut descriptor = null_mut();
+            // SAFETY: the returned owner, DACL and ACE borrow the descriptor
+            // until the final LocalFree.
+            unsafe {
+                assert_eq!(
+                    GetNamedSecurityInfoW(
+                        name.as_ptr(),
+                        SE_FILE_OBJECT,
+                        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                        &mut owner,
+                        null_mut(),
+                        &mut acl,
+                        null_mut(),
+                        &mut descriptor
+                    ),
+                    0
+                );
+                assert!(!acl.is_null());
+                assert_eq!((*acl).AceCount, 1);
+                let mut ace = null_mut();
+                assert_ne!(GetAce(acl, 0, &mut ace), 0);
+                let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+                assert_eq!(u32::from((*ace).Header.AceType), ACCESS_ALLOWED_ACE_TYPE);
+                let sid = (&raw mut (*ace).SidStart).cast();
+                assert!(
+                    IsWellKnownSid(sid, WinCreatorOwnerRightsSid) != 0 || EqualSid(owner, sid) != 0
+                );
+                LocalFree(descriptor);
+            }
+        }
+        let published = parent.join("done");
+        rename_noreplace(&staged, &published).unwrap();
+        drop(private);
+        assert_eq!(fs::read(&published).unwrap(), b"private");
+        fs::rename(&parent, temp.path().join("released")).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_publish_rejects_streams_and_reparse_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let target = dir.path().join("target");
+        fs::write(&source, b"unchanged").unwrap();
+        fs::create_dir(&target).unwrap();
+        assert!(rename_noreplace(&source, &dir.path().join("source:stream")).is_err());
+        let link = dir.path().join("redirect");
+        // Developer mode or the symlink privilege is required on Windows.
+        if std::os::windows::fs::symlink_dir(&target, &link).is_ok() {
+            assert!(rename_noreplace(&source, &link.join("out")).is_err());
+            assert!(rename_noreplace(&link, &dir.path().join("published")).is_err());
+            assert!(private_tempdir_in(&link, ".stage-").is_err());
+            assert!(!target.join("out").exists());
+        }
+        assert_eq!(fs::read(source).unwrap(), b"unchanged");
     }
 
     #[cfg(unix)]

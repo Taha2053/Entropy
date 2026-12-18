@@ -103,6 +103,8 @@ impl<V: OutputValidator + ?Sized> OutputValidator for ShrinkValidator<'_, V> {
 pub struct OutputTransaction {
     destination: PathBuf,
     staging_path: PathBuf,
+    #[cfg(windows)]
+    _staging_dir: crate::secure_fs::PrivateDir,
     policy: CollisionPolicy,
     source: Option<PathBuf>,
     committed: bool,
@@ -204,13 +206,20 @@ impl OutputTransaction {
         }
 
         // 7. Hidden sibling staging path
-        let unique_id = uuid::Uuid::new_v4();
-        let staging_name = format!(".entropy-stage-{}", unique_id);
-        let staging_path = parent.join(staging_name);
+        #[cfg(not(windows))]
+        let staging_path = parent.join(format!(".entropy-stage-{}", uuid::Uuid::new_v4()));
+        // Writers (including external engines) create the file themselves.
+        // On Windows they must inherit a private DACL even in a shared folder.
+        #[cfg(windows)]
+        let staging_dir = crate::secure_fs::private_tempdir_in(parent, ".entropy-stage-")?;
+        #[cfg(windows)]
+        let staging_path = staging_dir.path().join("output");
 
         Ok(Self {
             destination,
             staging_path,
+            #[cfg(windows)]
+            _staging_dir: staging_dir,
             policy,
             source,
             committed: false,
@@ -534,8 +543,7 @@ impl OutputTransaction {
 
         #[cfg(windows)]
         {
-            // MoveFileExW without REPLACE_EXISTING: atomic, never overwrites,
-            // and works on FAT/exFAT where hard links are unavailable.
+            // Rename relative to the pinned destination directory, without replacement.
             match crate::secure_fs::rename_noreplace(src, dst) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {

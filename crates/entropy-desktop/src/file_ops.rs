@@ -124,7 +124,18 @@ fn copy_with_unique_name(
     for index in 0..10_000_u32 {
         let candidate = unique_destination(source, destination, duplicate, index)?;
         let mut budget = CopyBudget::default();
-        match copy_entry_new(source, &candidate, 0, &mut budget) {
+        #[cfg(windows)]
+        let result = {
+            // Pin one private parent for the entire tree, including cleanup.
+            let private =
+                entropy_engine::secure_fs::private_tempdir_in(destination, ".entropy-stage-")?;
+            let staged = private.path().join("copy");
+            copy_entry_new(source, &staged, 0, &mut budget)?;
+            rename_noreplace(&staged, &candidate)
+        };
+        #[cfg(unix)]
+        let result = copy_entry_new(source, &candidate, 0, &mut budget);
+        match result {
             Ok(()) => return Ok(candidate),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -420,7 +431,7 @@ fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
     }
 }
 
-/// `MoveFileExW` without replace-existing, after rejecting linked ancestors.
+/// Rename by handle relative to a pinned, link-free destination.
 #[cfg(windows)]
 fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
     entropy_engine::secure_fs::rename_noreplace(source, destination)

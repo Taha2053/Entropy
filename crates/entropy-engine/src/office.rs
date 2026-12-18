@@ -120,14 +120,8 @@ impl OfficeRenderer {
             .ok_or_else(|| JobError::InvalidRequest {
                 message: "office staging destination has no parent".into(),
             })?;
-        let mut temporary = tempfile::Builder::new();
-        temporary.prefix(".entropy-office-");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            temporary.permissions(fs::Permissions::from_mode(0o700));
-        }
-        let directory = temporary.tempdir_in(parent).map_err(office_io)?;
+        let directory =
+            crate::secure_fs::private_tempdir_in(parent, ".entropy-office-").map_err(office_io)?;
         let extension = if format.is_some() {
             "pdf"
         } else {

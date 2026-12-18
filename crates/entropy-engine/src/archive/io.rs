@@ -329,8 +329,7 @@ pub(super) fn publish_directory(source: &Path, destination: &Path) -> Result<(),
     }
     #[cfg(windows)]
     {
-        // MoveFileExW without REPLACE_EXISTING is atomic on one volume and
-        // fails when the destination exists, directories included.
+        // Handle-relative rename refuses existing destinations, directories included.
         match crate::secure_fs::rename_noreplace(source, destination) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {

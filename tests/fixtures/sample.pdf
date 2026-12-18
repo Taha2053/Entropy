@@ -1,0 +1,65 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>
+endobj
+6 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+7 0 obj
+<< /Length 79 >>
+stream
+BT /F1 24 Tf 72 700 Td (ENTROPY_PAGE_1_VECTOR_ALPHA) Tj ET 100 100 200 200 re S
+endstream
+endobj
+8 0 obj
+<< /Length 78 >>
+stream
+BT /F1 24 Tf 72 700 Td (ENTROPY_PAGE_2_VECTOR_BETA) Tj ET 150 150 100 100 re f
+endstream
+endobj
+9 0 obj
+<< /Length 78 >>
+stream
+BT /F1 24 Tf 72 700 Td (ENTROPY_PAGE_3_VECTOR_GAMMA) Tj ET 50 50 m 250 250 l S
+endstream
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R
+   /MediaBox [0 0 612 792]
+   /Resources << /Font << /F1 6 0 R >> >>
+   /Contents 7 0 R >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R
+   /MediaBox [0 0 612 792]
+   /Resources << /Font << /F1 6 0 R >> >>
+   /Contents 8 0 R >>
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R
+   /MediaBox [0 0 612 792]
+   /Resources << /Font << /F1 6 0 R >> >>
+   /Contents 9 0 R >>
+endobj
+xref
+0 10
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000133 00000 n 
+0000000203 00000 n 
+0000000332 00000 n 
+0000000460 00000 n 
+0000000588 00000 n 
+0000000723 00000 n 
+0000000858 00000 n 
+trailer
+<< /Size 10
+   /Root 1 0 R >>
+startxref
+993
+%%EOF
